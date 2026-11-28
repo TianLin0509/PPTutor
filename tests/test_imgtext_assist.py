@@ -122,3 +122,57 @@ def test_build_native_text_font_triple_and_revision(seeded, monkeypatch):
     second = imgtext_assist.build(work, {})
     assert first["pptx"] != second["pptx"] and second["mode"] == "image_fallback"
     assert second["reviewItems"]
+
+
+def _tight_lines(tmp_path, monkeypatch, *, pitch, rows):
+    """Two dense lines; OCR boxes padded like the real detector (about 30% taller than ink)."""
+    source = tmp_path / "dense.png"
+    image = Image.new("RGB", (700, 200), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype(str(font_path()[0]), 20)
+    draw.text((20, 40), "第一行文字密集排版", fill="black", font=font)
+    draw.text((20, 40 + pitch), "第二行文字紧跟其后", fill="black", font=font)
+    image.save(source)
+    monkeypatch.setattr(imgtext_ocr, "recognize_one", lambda _: rows)
+    imgtext_assist.seed(source, tmp_path / "work")
+    return json.loads((tmp_path / "work/elements.seed.json").read_text("utf-8"))["elements"]
+
+
+def test_seed_ink_box_ignores_neighbour_strokes(tmp_path, monkeypatch, qapp):
+    font = ImageFont.truetype(str(font_path()[0]), 20)
+    ink = font.getbbox("第一行文字密集排版")
+    top, bottom = 40 + ink[1], 40 + ink[3]
+    # The detector pads each line by ~5px, so with a 24px pitch each box reaches
+    # into the strokes of the neighbouring line.
+    rows = [{"text": "第一行文字密集排版", "box": [18, top - 5, 210, bottom + 5], "score": 0.99},
+            {"text": "第二行文字紧跟其后", "box": [18, top + 24 - 5, 210, bottom + 24 + 5], "score": 0.99}]
+    first, second = _tight_lines(tmp_path, monkeypatch, pitch=24, rows=rows)
+    assert abs(first["bbox"][1] - top) <= 1 and abs(first["bbox"][3] - bottom) <= 1, first["bbox"]
+    assert abs(second["bbox"][1] - (top + 24)) <= 1, second["bbox"]
+    assert first["bbox"][3] <= second["bbox"][1]
+
+
+def test_seed_keeps_gapped_glyph_rows_inside_one_line(tmp_path, monkeypatch, qapp):
+    """A glyph such as 「二」 has blank rows inside it; those are not a neighbour line."""
+    source = tmp_path / "two.png"
+    image = Image.new("RGB", (300, 120), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype(str(font_path()[0]), 40)
+    draw.text((20, 30), "二三", fill="black", font=font)
+    image.save(source)
+    ink = draw.textbbox((20, 30), "二三", font=font)
+    monkeypatch.setattr(imgtext_ocr, "recognize_one", lambda _: [
+        {"text": "二三", "box": [ink[0] - 4, ink[1] - 6, ink[2] + 4, ink[3] + 6], "score": 0.99}])
+    imgtext_assist.seed(source, tmp_path / "work")
+    box = json.loads((tmp_path / "work/elements.seed.json").read_text("utf-8"))["elements"][0]["bbox"]
+    assert abs(box[1] - ink[1]) <= 1 and abs(box[3] - ink[3]) <= 1, (box, ink)
+
+
+def test_seed_drops_a_duplicate_detection_of_the_same_pixels(tmp_path, monkeypatch, qapp):
+    font = ImageFont.truetype(str(font_path()[0]), 20)
+    ink = font.getbbox("第一行文字密集排版")
+    whole = [18, 40 + ink[1] - 3, 210, 40 + ink[3] + 3]
+    rows = [{"text": "第一行文字密集排版", "box": whole, "score": 0.95},
+            {"text": "第一行", "box": [18, whole[1], 80, whole[3]], "score": 0.97}]
+    elements = _tight_lines(tmp_path, monkeypatch, pitch=60, rows=rows)
+    assert [e["text"] for e in elements] == ["第一行文字密集排版"]
