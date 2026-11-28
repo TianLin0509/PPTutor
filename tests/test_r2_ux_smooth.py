@@ -399,10 +399,14 @@ def test_health_vault_card_redraw_is_idempotent(qtbot, monkeypatch):
                     timeout=4000)
     old = {"available": True, "vault_bytes": 1024, "docs": 2}
     new = {"available": True, "vault_bytes": 4096, "docs": 3}
+    from PySide6.QtWidgets import QApplication
     win._vault_payload = old
     win.set_theme({"win": "#000000"})       # 复用旧统计
-    win._on_vault_probed(new)               # 在途统计到达
+    QApplication.processEvents()            # 占位标签已被 deleteLater 真正销毁
+    win._on_vault_probed(new)               # 在途统计到达，必须换成新数字
+    QApplication.processEvents()
     win._on_vault_probed(new)               # 重复到达
+    QApplication.processEvents()
     qtbot.wait(50)
     texts = [lbl.text() for lbl in win.findChildren(QLabel) if "版本库当前占用" in lbl.text()]
     assert len(texts) == 1 and "受管文档 3 份" in texts[0], texts

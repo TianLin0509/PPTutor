@@ -507,7 +507,9 @@ class HealthWindow(QWidget):
     def _on_vault_probed(self, payload: object) -> None:
         self._vault_payload = payload
         lay = getattr(self, "_vault_lines", None)
-        if lay is None or not _qt_is_valid(getattr(self, "_vault_placeholder", None)):
+        # 只看明细布局本身还在不在：占位标签第一次结果到达时就被清掉了，
+        # 拿它判断会让之后到达的新统计被丢掉
+        if lay is None or not _qt_is_valid(lay):
             return
         try:
             self._clear(lay)       # 幂等：清掉占位和上一组数字再画
