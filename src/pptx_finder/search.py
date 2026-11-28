@@ -373,12 +373,23 @@ def _recall(
     if ext_values:
         predicates.append(f"lower(f.ext) IN ({','.join('?' * len(ext_values))})")
         params.extend(ext_values)
+    # Rank only lightweight hit identifiers, then fetch the 3000 selected texts.
+    # The hidden FTS rank column streams the global top hits. Filtered cold
+    # queries can be slower with that stream (it traverses unrelated hits), so
+    # retain bm25 sorting for scope/type-filtered queries, still without texts.
+    score = "bm25(pages_fts)" if scope or ext_values else "pages_fts.rank"
+    order = "score" if scope or ext_values else "pages_fts.rank"
     sql = (
-        "SELECT pages_fts.file_id, pages_fts.page_no, bm25(pages_fts) AS rank, "
-        "       pr.raw_text AS raw_text "
+        "WITH hits AS MATERIALIZED ("
+        f"SELECT pages_fts.file_id, pages_fts.page_no, {score} AS score "
         "FROM pages_fts JOIN files AS f ON f.id=pages_fts.file_id "
-        "JOIN pages_raw AS pr ON pr.file_id=pages_fts.file_id AND pr.page_no=pages_fts.page_no "
-        f"WHERE {' AND '.join(predicates)} ORDER BY rank LIMIT 3000"
+        f"WHERE {' AND '.join(predicates)} "
+        "AND EXISTS (SELECT 1 FROM pages_raw AS p "
+        "WHERE p.file_id=pages_fts.file_id AND p.page_no=pages_fts.page_no) "
+        f"ORDER BY {order} LIMIT 3000) "
+        "SELECT h.file_id, h.page_no, h.score AS rank, pr.raw_text "
+        "FROM hits AS h JOIN pages_raw AS pr "
+        "ON pr.file_id=h.file_id AND pr.page_no=h.page_no ORDER BY h.score"
     )
     try:
         for r in conn.execute(sql, tuple(params)):
@@ -932,15 +943,15 @@ def search_names(store, query: str, *, limit: int = 200,
     explicit_sort = bool(keys and keys[0] != "relevance")
 
     # Later stores (the live overlay) replace older metadata/name state even if
-    # the new name no longer matches the query.  Build only the small suffix
-    # override sets; never materialize the 2M-entry main index.
-    suffix_overrides: list[set[str]] = [set() for _ in stores]
-    running: set[str] = set()
+    # the new name no longer matches the query. Reuse compact exact membership
+    # indices; copying their full paths into suffix sets defeats the memory bound.
+    suffix_overrides = [() for _ in stores]
+    running = ()
     for pos in range(len(stores) - 1, -1, -1):
-        suffix_overrides[pos] = set(running)
+        suffix_overrides[pos] = running
         if pos > 0:
             st = stores[pos]
-            running.update(st.path_keys())
+            running = (*running, st.path_keys())
 
     def row_from(st, i):
         path, name, size, mtime, is_dir = st.entry(i)
@@ -971,7 +982,7 @@ def search_names(store, query: str, *, limit: int = 200,
                 if row is None:
                     continue
                 path_key = os.path.normcase(row[0])
-                if path_key in suffix_overrides[pos]:
+                if any(path_key in index for index in suffix_overrides[pos]):
                     continue
                 yield row
 

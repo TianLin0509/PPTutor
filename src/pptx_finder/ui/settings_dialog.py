@@ -1869,9 +1869,8 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001 diagnostics must stay available
             lines.append(f"autostart: unavailable ({type(exc).__name__}: {exc})")
         try:
-            own = db.connect(db_path())
+            own = db.connect_readonly(db_path())
             try:
-                db.init_db(own)
                 s = db.stats(own, exts=enabled_index_exts())
             finally:
                 own.close()

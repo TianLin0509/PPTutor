@@ -637,7 +637,7 @@ class DashboardView(QWidget):
         own_conn = False
         if conn_path:
             from .. import db
-            conn = db.connect(conn_path)
+            conn = db.connect_readonly(conn_path)
             own_conn = True
         else:
             conn = fallback_conn

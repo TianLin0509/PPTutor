@@ -9,7 +9,7 @@ import time
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from ..config import CONTENT_EXTS, PPTX_EXT, data_dir
+from ..config import CONTENT_EXTS, EXCLUDE_DIR_NAMES, PPTX_EXT, data_dir
 from ..path_policy import (
     explicit_project_output_roots,
     is_project_output_path,
@@ -21,11 +21,14 @@ DEBOUNCE_SEC = 1.5
 SAVE_RETRY_DELAYS_SEC = (0.75, 2.0, 5.0)
 log = logging.getLogger(__name__)
 
-_SKIP_SEGS = (
-    "\\windows\\", "\\program files", "\\programdata\\", "\\$recycle.bin\\",
-    "\\appdata\\local\\temp\\", "\\node_modules\\", "\\.git\\", "\\__pycache__\\",
-    "\\.venv\\", "\\venv\\", "\\env\\", "\\.selftest\\", "\\.arena\\", "\\.ai-team\\",
-)
+_SKIP_SEGS = EXCLUDE_DIR_NAMES
+
+
+def _has_skip_segment(path: str) -> bool:
+    low = _norm_path(path).replace("\\", "/").lower().rstrip("/") + "/"
+    # Temp is path-specific, unlike the shared excluded directory names.
+    return (not _SKIP_SEGS.isdisjoint(low.split("/"))
+            or "/appdata/local/temp/" in low)
 
 
 class _PendingCall:
@@ -83,7 +86,7 @@ class _Handler(FileSystemEventHandler):
         self._on_name_changed = on_name_changed
         self._explicit_skip_roots = [
             _norm_path(r) for r in (roots or [])
-            if any(seg in _norm_path(r).lower() for seg in _SKIP_SEGS)
+            if _has_skip_segment(r)
         ]
         self._explicit_project_output_roots = list(
             explicit_project_output_roots(roots)
@@ -115,8 +118,7 @@ class _Handler(FileSystemEventHandler):
             explicit_output_roots=self._explicit_project_output_roots,
         ):
             return True
-        low = _norm_path(path).lower()
-        if not any(seg in low for seg in _SKIP_SEGS):
+        if not _has_skip_segment(path):
             return False
         return not any(_under(path, root) for root in self._explicit_skip_roots)
 

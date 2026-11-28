@@ -78,6 +78,10 @@ def find_duplicate_groups(conn: sqlite3.Connection, exts: tuple[str, ...] | None
         "SELECT path, name, size, mtime, content_hash FROM files "
         "WHERE content_hash LIKE 'sha256:%'" + ef, ex
     ).fetchall()
+    return _duplicate_groups_from_rows(rows)
+
+
+def _duplicate_groups_from_rows(rows) -> list[DuplicateGroup]:
     by_hash: dict[str, dict[str, sqlite3.Row]] = defaultdict(dict)
     for r in rows:
         h = r["content_hash"]
@@ -159,7 +163,7 @@ def scan_health(conn: sqlite3.Connection, *, now: float | None = None,
     ).fetchall()
     deck_count = len(rows)
 
-    dup_groups = find_duplicate_groups(conn, exts=exts)
+    dup_groups = _duplicate_groups_from_rows(rows)
     dup_reclaim = sum(g.reclaimable for g in dup_groups)
     dup_redundant = sum(g.redundant for g in dup_groups)
 

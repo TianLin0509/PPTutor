@@ -141,6 +141,72 @@ def test_directory_rename_still_invalidates_all_file_paths(fixture):
     assert journal.calls[2] == 2
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_known_directory_rename_only_invalidates_its_subtree(fixture, monkeypatch, split):
+    feed, volume, journal, _changed, _dirty, _events = fixture
+    volume.dirs.update({1: "C:/work", 3: "C:/work/old", 4: "C:/work/old/sub",
+                        5: "C:/work/older", 6: None})
+    volume.paths.update({10: "C:/work/old/a.pptx", 11: "C:/work/old/sub/b.txt",
+                         12: "C:/work/older/c.pptx", 13: "C:/work/other.txt"})
+    volume.files.update({10: "C:/work/old/a.pptx", 12: "C:/work/older/c.pptx"})
+    moved = []
+    monkeypatch.setattr(feed, "_dir_moved", lambda old, new: moved.append((old, new)))
+    journal.paths[3] = "C:/work/new"
+    old = (3, 1, 0, 0, usn.USN_REASON_RENAME_OLD_NAME, usn.FILE_ATTRIBUTE_DIRECTORY)
+    new = (3, 1, 0, 0, usn.USN_REASON_RENAME_NEW_NAME, usn.FILE_ATTRIBUTE_DIRECTORY)
+    if split:
+        feed._process_dir_events(volume, [old])
+        assert 4 not in volume.dirs and 11 not in volume.paths
+        # Unrelated directory events while the pair is pending must not clear it.
+        feed._process_dir_events(volume, [])
+        assert volume.dirs[5] == "C:/work/older"
+    feed._process_dir_events(volume, [new] if split else [old, new])
+    assert moved == [("C:/work/old", "C:/work/new")]
+    assert volume.dirs == {1: "C:/work", 5: "C:/work/older", 3: "C:/work/new"}
+    assert volume.paths == {12: "C:/work/older/c.pptx", 13: "C:/work/other.txt"}
+    assert volume.files == {12: "C:/work/older/c.pptx"}
+
+
+def test_directory_delete_invalidates_descendant_paths(fixture):
+    feed, volume, journal, _changed, _dirty, _events = fixture
+    volume.dirs.update({1: "C:/work", 3: "C:/work/gone", 4: "C:/work/gone/sub"})
+    volume.paths[2] = "C:/work/gone/sub/a.txt"
+    feed._process_dir_events(volume, [(3, 1, 0, 0, usn.USN_REASON_FILE_DELETE,
+                                      usn.FILE_ATTRIBUTE_DIRECTORY)])
+    assert volume.dirs == {1: "C:/work"}
+    assert not volume.paths
+
+
+def test_parent_bucket_index_survives_mixed_cache_mutations():
+    import os
+    import random
+    from collections import OrderedDict
+    rng = random.Random(20261128)
+    cache, expected = module._PathCache(), OrderedDict()
+    paths = [None, "C:/work/A/x", "C:/work/A/sub/y", "C:/work/Ab/z", "C:/else/b"]
+    for _ in range(500):
+        action, fid = rng.randrange(7), rng.randrange(30)
+        if action < 3:
+            path = rng.choice(paths)
+            cache[fid] = expected[fid] = path
+        elif action == 3:
+            assert cache.pop(fid, None) == expected.pop(fid, None)
+        elif action == 4 and expected:
+            last = bool(rng.randrange(2))
+            assert cache.popitem(last=last) == expected.popitem(last=last)
+        elif action == 5:
+            directory = rng.choice(["C:/work/A", "C:/else", "c:/WORK/a/sub"])
+            key = os.path.normcase(directory).rstrip("\\/")
+            expected = OrderedDict((k, p) for k, p in expected.items()
+                if p is not None and os.path.normcase(p) != key
+                and not os.path.normcase(p).startswith(key + os.sep))
+            cache.invalidate_subtree(directory)
+        elif action == 6 and rng.randrange(10) == 0:
+            cache.clear()
+            expected.clear()
+        assert list(cache.items()) == list(expected.items())
+
+
 def test_journal_gap_invalidates_paths_renamed_during_missing_history(fixture):
     feed, volume, journal, changed, _dirty, _events = fixture
     process(feed, volume)

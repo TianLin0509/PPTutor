@@ -481,6 +481,42 @@ class NameStoreError(RuntimeError):
     """索引文件缺失、版本不符或结构损坏。调用方据此降级，不要当致命错误。"""
 
 
+def _path_hash(key: str) -> int:
+    return hash(key)
+
+
+class _PathKeyIndex:
+    """12 bytes/row, with exact mmap path verification after hash lookup.
+
+    Full Python strings in a set cost ~60 MiB for a 200k-row overlay.
+    Hashes are process-local accelerators only; collisions never decide
+    membership and are deliberately tested with every key hashing to zero.
+    """
+
+    def __init__(self, store: "NameStore") -> None:
+        self._store = store
+        pairs = sorted((_path_hash(os.path.normcase(store.entry(i)[0])), i)
+                       for i in range(store.count))
+        self._hashes = array("q", (value for value, _i in pairs))
+        self._indices = array("I", (i for _value, i in pairs))
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __contains__(self, key: str) -> bool:
+        value = _path_hash(key)
+        pos = bisect.bisect_left(self._hashes, value)
+        while pos < len(self._hashes) and self._hashes[pos] == value:
+            if os.path.normcase(self._store.entry(self._indices[pos])[0]) == key:
+                return True
+            pos += 1
+        return False
+
+    def __iter__(self):
+        for i in range(self._store.count):
+            yield os.path.normcase(self._store.entry(i)[0])
+
+
 class NameStore:
     """只读打开一个索引文件；线性扫描搜索。
 
@@ -502,7 +538,7 @@ class NameStore:
         self._dir_offsets = array("I")
         self._dirnorm_offsets = array("I")
         self._name_offs: array | None = None
-        self._path_keys_cache: set[str] | None = None
+        self._path_keys_cache: _PathKeyIndex | None = None
         self.count = 0
         self.built_at = 0
         self._open()
@@ -624,12 +660,10 @@ class NameStore:
         return (os.path.join(directory, name) if directory else name,
                 name, int(size), int(mtime), bool(flags & FLAG_DIR))
 
-    def path_keys(self) -> set[str]:
-        """Cached case-insensitive paths, intended for the small overlay store."""
+    def path_keys(self) -> _PathKeyIndex:
+        """Exact case-insensitive membership, without retaining full path strings."""
         if self._path_keys_cache is None:
-            self._path_keys_cache = {
-                os.path.normcase(self.entry(i)[0]) for i in range(self.count)
-            }
+            self._path_keys_cache = _PathKeyIndex(self)
         return self._path_keys_cache
 
     # ---------------------------------------------------------------- 搜索

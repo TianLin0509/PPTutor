@@ -971,6 +971,7 @@ class MainWindow(QMainWindow):
     _INVENTORY_DIRS_MAX = 20_000   # 脏目录集合上限；溢出即放弃增量，交给下次完整扫描
     _INVENTORY_DIRS_PER_ROUND = 300  # 每轮最多对账多少个目录（有界后台任务）
     _HOT_WRITE_DEBOUNCE_MS = 1000    # 热层落盘防抖：存盘风暴合成一次写
+    _HOT_METADATA_DEBOUNCE_MS = 30_000  # 已可搜的普通文件，仅大小/时间变化合并刷新
     _HOT_FOLD_MIN_ENTRIES = 2000     # 没有脏目录时，热层攒到这么多也开一轮并入增量层
     # 脏目录溢出后补一次全盘校准，但离上次完整扫描至少隔这么久。v2.0.3 及以前
     # 溢出就立刻重扫：一轮全盘扫描要 8 分钟，这期间临时目录、浏览器缓存照样在变，
@@ -2112,7 +2113,7 @@ class MainWindow(QMainWindow):
             conn_path = _sqlite_file_path(self._conn)
             if conn_path:
                 if self._type_conn is None:
-                    self._type_conn = db.connect(conn_path)
+                    self._type_conn = db.connect_readonly(conn_path)
                 conn = self._type_conn
             else:
                 conn = self._conn
@@ -2768,7 +2769,7 @@ class MainWindow(QMainWindow):
         db_path = self._health_db_path()
 
         def _scan():
-            conn = db.connect(db_path)
+            conn = db.connect_readonly(db_path)
             try:
                 return health.scan_health(conn)
             finally:
@@ -3453,13 +3454,22 @@ class MainWindow(QMainWindow):
         """流水账/目录监听逐条报上来的新文件路径（主线程槽，每条 O(1)）。"""
         if not self._index_all_files_enabled or self._closing:
             return
+        urgent = False
+        received = False
         for path in paths or ():
-            self._hot_names.note(str(path))
-        if not self._hot_write_timer.isActive():
+            path = str(path)
+            received = True
+            unpublished = self._hot_names.note(path)
+            urgent = urgent or unpublished or os.path.splitext(path)[1].lower() in SUPPORTED_EXTS
+        if not received:
+            return
+        delay = (max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5)
+                 if urgent else self._HOT_METADATA_DEBOUNCE_MS)
+        if (not self._hot_write_timer.isActive()
+                or self._hot_write_timer.remainingTime() > delay):
             # 热层越大一次写越久（每条要 stat）：几百条 1 秒，2 万条放宽到 4 秒，
             # churn 再凶也不会让后台一直在重写
-            self._hot_write_timer.setInterval(
-                max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5))
+            self._hot_write_timer.setInterval(delay)
             self._hot_write_timer.start()
 
     def _write_hot_layer(self) -> None:
@@ -3471,24 +3481,32 @@ class MainWindow(QMainWindow):
         self._hot_write_inflight = True
         self._hot_write_again = False
         snap = self._hot_names.snapshot()
-        task = BackgroundTask(lambda snap=snap: hot_names.write_hot_layer(snap), "hot-names")
+        self._hot_write_snapshot = snap
+        task = BackgroundTask(lambda snap=snap: hot_names.refresh_hot_layer(snap), "hot-names")
         self._bg_tasks.append(task)
         task.done.connect(self._on_hot_written)
         task.finished.connect(lambda task=task: self._finish_hot_write(task))
         task.start()
 
     def _on_hot_written(self, result) -> None:
+        snapshot = getattr(self, "_hot_write_snapshot", ())
         # BackgroundTask 出异常时回 None：写失败要自己重试，否则没有新事件就再也不写
         if result is None:
             self._hot_write_failures += 1
             self._hot_write_again = True
         else:
             self._hot_write_failures = 0
-            if self._all_files_scope():
-                self._after_name_index_update()
+            if self._hot_names.mark_written(snapshot, result.missing):
+                # A missing path was recreated while stat/publication ran.
+                self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
+            if result.changed:
+                self._invalidate_name_store()
+                if self._all_files_scope():
+                    self._after_name_index_update()
 
     def _finish_hot_write(self, task) -> None:
         self._hot_write_inflight = False
+        self._hot_write_snapshot = ()
         if task in self._bg_tasks:
             self._bg_tasks.remove(task)
         if self._hot_write_again and not self._closing:
@@ -3689,6 +3707,8 @@ class MainWindow(QMainWindow):
     def _on_inventory_reconciled(self, payload: object) -> None:
         if not isinstance(payload, dict):
             return
+        if not payload.get("unchanged"):
+            self._invalidate_name_store()
         if self._all_files_scope() and not payload.get("unchanged"):
             self._after_name_index_update()
         if bool(payload.get("overflowed")):
@@ -4061,7 +4081,7 @@ class MainWindow(QMainWindow):
     def _load_recent_files(self, conn_path: str | None) -> list[FileResult]:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 return list(db.recent_files(own, limit=20, exts=exts))
             finally:
@@ -4437,7 +4457,7 @@ class MainWindow(QMainWindow):
 
     def _load_query_suggestions(self, conn_path: str | None, query: str) -> list[str]:
         if conn_path:
-            conn = db.connect(conn_path)
+            conn = db.connect_readonly(conn_path)
             try:
                 return search_mod.suggest_queries(conn, query, limit=1)
             finally:
@@ -5511,7 +5531,7 @@ class MainWindow(QMainWindow):
                 versions = []
         titles = []
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 titles = db.page_titles(own, r.file_id)
             except Exception:  # noqa: BLE001
@@ -6783,7 +6803,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _load_page_text(conn_path: str, file_id: int, page: int) -> str:
-        conn = db.connect(conn_path)
+        conn = db.connect_readonly(conn_path)
         try:
             return db.get_page_text(conn, file_id, page)
         finally:
@@ -7603,6 +7623,10 @@ class MainWindow(QMainWindow):
         """后台 live 线程索引完一个文件（信号已切回主线程）→ 刷新状态 / 结果。"""
         self._after_live_index()
 
+    def _invalidate_name_store(self) -> None:
+        if self._search_worker is not None:
+            self._search_worker.invalidate_name_store()
+
     def _after_name_index_update(self) -> None:
         """文件名层更新后刷新「全部文件」结果。开发机上热层每秒都在重写，若每次都把
         2.5 秒去抖计时器往后推，刷新就永远轮不到；已经排上了就不再推迟。"""
@@ -7853,6 +7877,7 @@ class MainWindow(QMainWindow):
         self._index_search_ready = True
         self._index_last_summary = dict(summary or {})
         self._remember_name_index_result(summary)
+        self._invalidate_name_store()
         if self._welcome is not None:
             self._welcome.finish_index(summary)
         self._index_status_cache = None
@@ -7919,7 +7944,7 @@ class MainWindow(QMainWindow):
     def _load_status_stats(self, conn_path: str | None) -> dict:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 stats = dict(db.stats(own, exts=exts))
                 stats["index_rebuild_reason"] = db.meta_value(own, db.META_INDEX_REBUILD_REASON)

@@ -303,6 +303,7 @@ class _FeatureRuntime:
     """
 
     _STOP = object()
+    _NAMES_BATCH_SEC = 0.3
 
     def __init__(self, win, manager, bridge) -> None:
         self._win = win
@@ -314,6 +315,10 @@ class _FeatureRuntime:
         self._watcher = None
         self._names_lock = threading.Lock()
         self._names_pending: list[str] = []
+        self._names_event = threading.Event()
+        self._names_thread: threading.Thread | None = None
+        self._feed_conn_lock = threading.Lock()
+        self._feed_conn = None
         self._transition_q: queue.Queue = queue.Queue()
         self._transition_thread = threading.Thread(
             target=self._version_transition_loop,
@@ -439,10 +444,12 @@ class _FeatureRuntime:
         from . import db, indexer
         from .config import db_path
 
-        conn = getattr(self, "_feed_conn", None)
-        if conn is None:
-            conn = self._feed_conn = db.connect(db_path())
-        return indexer.known_rows_under(conn, directory, recursive=recursive)
+        with self._feed_conn_lock:
+            if self._stop_requested.is_set():
+                return []
+            if self._feed_conn is None:
+                self._feed_conn = db.connect_readonly(db_path())
+            return indexer.known_rows_under(self._feed_conn, directory, recursive=recursive)
 
     def _on_journal_gap(self, root: str, reason: str) -> None:
         emit = getattr(self._bridge, "emit_journal_gap", None)
@@ -473,18 +480,29 @@ class _FeatureRuntime:
     def _on_name_changed(self, path: str) -> None:
         """流水账线程逐条报上来的路径：攒成一批再投递主线程，churn 时不刷爆信号队列。"""
         with self._names_lock:
+            if self._stop_requested.is_set():
+                return
             self._names_pending.append(path)
-            first = len(self._names_pending) == 1
-        if first:
-            timer = threading.Timer(0.3, self._flush_names)
-            timer.daemon = True
-            timer.start()
+            if self._names_thread is None:
+                self._names_thread = threading.Thread(
+                    target=self._names_loop, name="PPTDoctorNameBatch", daemon=True)
+                self._names_thread.start()
+            self._names_event.set()
+
+    def _names_loop(self) -> None:
+        while not self._stop_requested.is_set():
+            self._names_event.wait()
+            self._names_event.clear()
+            if self._stop_requested.wait(self._NAMES_BATCH_SEC):
+                return
+            self._flush_names()
 
     def _flush_names(self) -> None:
         with self._names_lock:
             batch, self._names_pending = self._names_pending, []
+            self._names_event.clear()
         emit = getattr(self._bridge, "emit_names_changed", None)
-        if batch and callable(emit):
+        if batch and callable(emit) and not self._stop_requested.is_set():
             emit(batch)
 
     def _on_moved(self, old_path: str, new_path: str) -> None:
@@ -593,12 +611,21 @@ class _FeatureRuntime:
 
     def stop(self) -> None:
         self._stop_requested.set()
+        self._names_event.set()
+        if self._names_thread is not None and threading.current_thread() is not self._names_thread:
+            self._names_thread.join(timeout=1)
+        with self._names_lock:
+            self._names_pending.clear()
         with self._lifecycle_lock:
             watcher = self._watcher
             self._watcher = None
             started = self._started
         if watcher is not None:
             watcher.stop()
+        with self._feed_conn_lock:
+            if self._feed_conn is not None:
+                self._feed_conn.close()
+                self._feed_conn = None
         fallback_stop = not started
         if started:
             self._transition_q.put(self._STOP)

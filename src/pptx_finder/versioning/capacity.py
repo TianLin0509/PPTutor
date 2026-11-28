@@ -17,22 +17,32 @@ def db_bytes(root: Path) -> int:
 
 def usage() -> dict:
     root = vault._vault_dir_no_create()
-    total = temporary = 0
-    stack = [(root, False)]
+    total = temporary = database = relevant = 0
+    stack = [(root, False, False)]
     try:
         root.stat()
     except FileNotFoundError:
-        return {'saved_bytes': 0, 'temporary_bytes': 0, 'total_bytes': 0, 'directory': str(root)}
+        return {'saved_bytes': 0, 'temporary_bytes': 0, 'total_bytes': 0,
+                'database_bytes': 0, 'budget_relevant_bytes': 0, 'directory': str(root)}
     while stack:
-        directory, is_temporary = stack.pop()
+        directory, is_temporary, is_backup = stack.pop()
         # Permission and I/O failures must surface, not turn an unknown size into zero.
         with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append((Path(entry.path), is_temporary or (directory == root and entry.name == '_tmp')))
+                    stack.append((Path(entry.path),
+                                  is_temporary or (directory == root and entry.name == '_tmp'),
+                                  is_backup or (directory == root and entry.name == 'backups')))
                 elif entry.is_file(follow_symlinks=False):
                     size = os.stat(entry.path).st_size if entry.name.startswith('versions.db') else entry.stat().st_size
                     total += size
                     if is_temporary:
                         temporary += size
-    return {'saved_bytes': total-temporary, 'temporary_bytes': temporary, 'total_bytes': total, 'directory': str(root)}
+                    is_database = (directory == root and entry.name in
+                                   ('versions.db', 'versions.db-wal', 'versions.db-shm'))
+                    if is_database:
+                        database += size
+                    if not (is_temporary or is_backup or is_database):
+                        relevant += size
+    return {'saved_bytes': total-temporary, 'temporary_bytes': temporary, 'total_bytes': total,
+            'database_bytes': database, 'budget_relevant_bytes': relevant, 'directory': str(root)}
