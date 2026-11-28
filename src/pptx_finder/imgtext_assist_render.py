@@ -21,6 +21,7 @@ def measure_ink(image, box):
     Group nearby gradient/JPEG colors before counting. White-on-red and
     black-on-white follow the same rule; no assumption that text is dark.
     """
+    own_min = MIN_OWN_SHARE * (box[3] - box[1])
     box = [max(0, box[0] - 2), max(0, box[1] - 2),
            min(image.width, box[2] + 2), min(image.height, box[3] + 2)]
     crop = image.crop(box).convert("RGB")
@@ -38,7 +39,7 @@ def measure_ink(image, box):
     core = [p for p, distance in zip(pixels, distances) if distance >= far * 0.65]
     ink = tuple(round(median(p[c] for p in core)) for c in range(3))
     foreground = [(i % crop.width, i // crop.width) for i, distance in enumerate(distances) if distance > far * 0.3]
-    top, bottom = _own_rows([y for _, y in foreground], crop.height)
+    top, bottom = _own_rows([y for _, y in foreground], crop.height, own_min)
     foreground = [(x, y) for x, y in foreground if top <= y < bottom]
     tight = [box[0] + min(x for x, _ in foreground), box[1] + min(y for _, y in foreground),
              box[0] + max(x for x, _ in foreground) + 1, box[1] + max(y for _, y in foreground) + 1]
@@ -53,8 +54,14 @@ def measure_ink(image, box):
 #: 识别框自带的留白，不贴边，不受影响。
 NEIGHBOUR_BAND_RATIO = 0.6
 
+#: 切掉邻行笔画后，本行至少还要占识别框高度的这个比例，否则不切。
+#: 字小又糊、行距只有一两像素时，邻行笔画和本行上半截连成一条贴边墨迹带，
+#: 照切会把本行切掉一半（实测 16 像素高的框只剩 5 像素，字号从 5 掉到 4，回图读不出）。
+#: 正常的墨高约为框高的 0.74，切掉邻行后也在 0.6 以上。
+MIN_OWN_SHARE = 0.5
 
-def _own_rows(rows, height):
+
+def _own_rows(rows, height, min_span=0):
     """Return [top, bottom) of the ink rows that belong to this line."""
     if not rows:
         return 0, height
@@ -69,9 +76,11 @@ def _own_rows(rows, height):
         def rest(b):
             return b[-1][1] - b[0][0]
         first, last = bands[0], bands[-1]
-        if first[0] == 0 and first[1] - first[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[1:]):
+        if (first[0] == 0 and first[1] - first[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[1:])
+                and rest(bands[1:]) >= min_span):
             bands.pop(0)
-        elif last[1] == height and last[1] - last[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[:-1]):
+        elif (last[1] == height and last[1] - last[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[:-1])
+                and rest(bands[:-1]) >= min_span):
             bands.pop()
         else:
             break
@@ -104,13 +113,19 @@ def font_path(family="Microsoft YaHei", bold=False):
     raise ValueError("未找到微软雅黑字体，请安装字体后重试")
 
 
+#: 按墨迹高度定字号时多给的 1 像素。原稿字体和微软雅黑的下沉部分、取整不同，
+#: 墨迹量出来 9 像素的一行西文，雅黑 8 号就画 10 像素高；不给这 1 像素，
+#: 字号会被压到 7，小字回图后读不出（实测 HANDBOOK_MANIFEST.sha256 整行丢）。
+FIT_SLACK_PX = 1
+
+
 def _fit(text, path, width, height):
     low, high = 1, max(4, int(height * 4))
     while low < high:
         mid = (low + high + 1) // 2
         font = ImageFont.truetype(str(path), mid)
         b = font.getbbox(text or "字")
-        if b[2] - b[0] <= width and b[3] - b[1] <= height:
+        if b[2] - b[0] <= width and b[3] - b[1] <= height + FIT_SLACK_PX:
             low = mid
         else:
             high = mid - 1

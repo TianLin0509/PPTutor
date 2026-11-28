@@ -223,3 +223,19 @@ def test_turned_line_shape_is_rotated_about_the_ink_centre():
     assert abs(centre_y - 150) <= 2
     assert 100 - 15 <= centre_x <= 122 + 15
     assert abs(cx / 6350 - 202) <= 2
+
+
+def test_neighbour_trim_never_leaves_less_than_half_the_line():
+    from pptx_finder.imgtext_assist_render import _own_rows
+    # Small blurry text: only a faint 5-row sliver of the line passes the ink
+    # threshold below a 3-row edge band. Trimming would shrink a 16 px line to 5.
+    rows = [0, 1, 2] + list(range(10, 15))
+    assert _own_rows(rows, 20) == (10, 15)
+    assert _own_rows(rows, 20, min_span=8) == (0, 15)
+
+
+def test_font_fit_allows_one_pixel_for_a_different_source_font(tmp_path):
+    from pptx_finder.imgtext_assist_render import _fit, font_path
+    path, _ = font_path()
+    # Measured ink of a 9-10 px source line is 9 rows; YaHei 8 draws it 10 rows tall.
+    assert _fit("HANDBOOK_MANIFEST.sha256", path, 148, 9).size >= 8
