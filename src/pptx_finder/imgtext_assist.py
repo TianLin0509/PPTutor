@@ -65,6 +65,7 @@ def seed(image, workdir, *, progress=lambda *a, **kw: None):
               "font": "Microsoft YaHei", "sourceHash": _hash_file(source),
               "originalSourceHash": _hash_file(image), "elements": []}
     reviews = []
+    runs = []
     pt_per_px = 13.3333 * 72 / width
     for index, row in enumerate(rows, 1):
         text = str(row.get("text", "")).strip()
@@ -102,7 +103,11 @@ def seed(image, workdir, *, progress=lambda *a, **kw: None):
               "seed_confidence": score, "candidateStatus": "needs_confirmation" if reasons else "ready",
               "reviewReasons": reasons}
         result["elements"].append(el)
-        reviews.extend({"id": el["id"], "reason": reason, "text": text} for reason in reasons)
+        runs.append(run)
+    _settle_overlaps(result["elements"], runs, pt_per_px)
+    for el in result["elements"]:
+        reviews.extend({"id": el["id"], "reason": reason, "text": el["text"]}
+                       for reason in el["reviewReasons"])
     result["seedHash"] = _seed_hash(result)
     _json(workdir / "elements.seed.json", result)
     _json(workdir / "ocr-rows.json", {"rows": rows})
@@ -124,6 +129,23 @@ def seed(image, workdir, *, progress=lambda *a, **kw: None):
             "sourceHash": result["sourceHash"], "seedHash": result["seedHash"],
             "candidateCount": len(result["elements"]), "reviewItems": reviews,
             "timing": {"seedSeconds": round(time.monotonic() - start, 3)}}
+
+
+def _settle_overlaps(elements, runs, pt_per_px):
+    """Same two clean-ups the one-shot converter applies before layout.
+
+    Duplicate detections of one patch of pixels are dropped (otherwise the
+    same text is typed twice on top of itself), and slightly overlapping
+    neighbouring lines are split at the overlap midline so each text box
+    starts at its own line instead of on top of the line above.
+    """
+    from . import imgtext
+    kept = {id(r) for r in imgtext.drop_nested_duplicates(runs)}
+    pairs = [(e, r) for e, r in zip(elements, runs) if id(r) in kept]
+    elements[:] = [e for e, _ in pairs]
+    imgtext.resolve_vertical_overlaps([r for _, r in pairs], pt_per_px)
+    for e, r in pairs:
+        e["bbox"] = [int(v) for v in r.box]
 
 
 def build(workdir, ops, *, seed_hash=None, output=None, progress=lambda *a, **kw: None):

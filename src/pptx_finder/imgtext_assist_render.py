@@ -38,9 +38,44 @@ def measure_ink(image, box):
     core = [p for p, distance in zip(pixels, distances) if distance >= far * 0.65]
     ink = tuple(round(median(p[c] for p in core)) for c in range(3))
     foreground = [(i % crop.width, i // crop.width) for i, distance in enumerate(distances) if distance > far * 0.3]
+    top, bottom = _own_rows([y for _, y in foreground], crop.height)
+    foreground = [(x, y) for x, y in foreground if top <= y < bottom]
     tight = [box[0] + min(x for x, _ in foreground), box[1] + min(y for _, y in foreground),
              box[0] + max(x for x, _ in foreground) + 1, box[1] + max(y for _, y in foreground) + 1]
     return tight, ink, background
+
+
+#: 贴着裁剪框上下边、和本行之间隔着空白行的墨迹带，高度不超过本行这个比例时，
+#: 判为邻行（或邻近图形）探进来的笔画，不算本行。
+#: 识别框普遍比字高出两三成（实测墨高/框高中位 0.74），行距紧时上下行的笔画会
+#: 探进框里；连同它们一起量，墨迹框就被撑高，文字按撑高后的顶边落位，整行上移、
+#: 压住上一行，回图后两行都读不出来。字内的空白行（「二」「三」）离裁剪边有
+#: 识别框自带的留白，不贴边，不受影响。
+NEIGHBOUR_BAND_RATIO = 0.6
+
+
+def _own_rows(rows, height):
+    """Return [top, bottom) of the ink rows that belong to this line."""
+    if not rows:
+        return 0, height
+    filled = sorted(set(rows))
+    bands = [[filled[0], filled[0] + 1]]
+    for y in filled[1:]:
+        if y == bands[-1][1]:
+            bands[-1][1] = y + 1
+        else:
+            bands.append([y, y + 1])
+    while len(bands) > 1:
+        def rest(b):
+            return b[-1][1] - b[0][0]
+        first, last = bands[0], bands[-1]
+        if first[0] == 0 and first[1] - first[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[1:]):
+            bands.pop(0)
+        elif last[1] == height and last[1] - last[0] <= NEIGHBOUR_BAND_RATIO * rest(bands[:-1]):
+            bands.pop()
+        else:
+            break
+    return bands[0][0], bands[-1][1]
 
 
 def font_path(family="Microsoft YaHei", bold=False):
