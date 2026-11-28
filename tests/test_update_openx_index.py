@@ -311,3 +311,31 @@ def test_manual_check_does_not_wait_for_running_edge_session():
     assert done.wait(0.5)            # 界面线程调 clear 不被浏览器会话卡住
     release.set()
     th.join(5)
+
+
+def test_login_mode_find_skips_releases_without_details():
+    """借登录只带回最新几版的附件；更早的版本不再匿名查（必 401），找不到就如实说找不到。"""
+    lister = openx_login_list.LoginLister([8214], run=lambda js: _login_result(), active=lambda: True)
+    op = Opener(RELS, FILES, index=RELS, list_mode="auth401", byid_auth=True)
+    ix = openx_source.OpenxIndex(api=API, opener=op, index_id=IDX, project_id=8214, login_lister=lister)
+    assert ix.find("manifest-Base.json") == F + "m20"
+    n = len(op.calls)
+    with pytest.raises(openx_source.OpenxUnavailable) as e:
+        ix.find("not-there.bin")
+    assert "没有" in str(e.value) and len(op.calls) == n
+
+
+def test_cancel_running_kills_only_own_browsers(monkeypatch):
+    from pptx_finder import openx_recorder
+    killed = []
+    monkeypatch.setattr(openx_recorder, "_kill_pid_tree", killed.append)
+    monkeypatch.setattr(openx_login_list, "_OWN_PIDS", {111})
+    monkeypatch.setattr(openx_recorder, "_RUNNING_PIDS", {111, 222})
+    openx_login_list.cancel_running()
+    assert killed == [111]
+
+
+def test_list_js_keeps_one_project_when_other_fails_and_checks_status_first():
+    js = openx_login_list.build_list_js([8214, 7938])
+    assert "r.status === 401" in js and js.index("r.status === 401") < js.index("await r.json()")
+    assert "lastErr = e" in js and "removeItem('token')" in js

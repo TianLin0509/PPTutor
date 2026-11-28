@@ -395,6 +395,8 @@ class OpenxIndex:
             with self._lock:
                 cached = rec["id"] in self._details
             if not cached:
+                if self.login_mode:
+                    continue    # 借登录查到的版本只有最新几版带附件；其余匿名查必 401，不白查
                 if queries >= MAX_DETAIL_QUERIES:
                     break
                 queries += 1

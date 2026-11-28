@@ -227,6 +227,11 @@ class UpdateController(QObject):
             openx_recorder.RECORDER.remove_listener(self._recorded_cb)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from .. import openx_login_list
+            openx_login_list.cancel_running()   # 借登录查版本正开着无头 Edge 时，关窗不卡、不留进程
+        except Exception:  # noqa: BLE001
+            pass
         dialog = self._dialog
         self._dialog = None
         if dialog is not None:

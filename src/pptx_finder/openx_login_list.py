@@ -27,7 +27,9 @@ API_PATH = "/openxApi/project/version/release/query/"
 SESSION_TIMEOUT_SEC = 60.0
 OK_TTL = 10 * 60
 FAIL_TTL = 10 * 60
-PER_GROUP = 3            # 每类版本（程序更新、各组件）取最新几版的附件
+PER_GROUP = 5            # 每类版本（程序更新、各组件）取最新几版的附件（与发版保留的上 5 版一致）
+LOGIN_PAGE_GIVEUP_SEC = 5.0   # 跳到登录页（密码框 / 扫码）这么久就放弃：无头浏览器没法输密码
+_OWN_PIDS: set[int] = set()   # 本模块起的浏览器（关窗时只杀这些，不碰下载记录器的会话）
 
 
 def build_list_js(project_ids, per_group: int = PER_GROUP) -> str:
@@ -40,6 +42,7 @@ def build_list_js(project_ids, per_group: int = PER_GROUP) -> str:
   const H = {{ Authorization: 'Bearer ' + token }};
   const get = async url => {{
     const r = await fetch(url, {{ headers: H, credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000) }});
+    if (r.status === 401 || r.status === 403) {{ const e = new Error('auth'); e.auth = true; throw e; }}
     const j = await r.json();
     if (String(j.code) === '401' || String(j.code) === '403') {{ const e = new Error('auth'); e.auth = true; throw e; }}
     if (String(j.code) !== '0') throw new Error('code ' + j.code);
@@ -47,8 +50,9 @@ def build_list_js(project_ids, per_group: int = PER_GROUP) -> str:
   }};
   const semver = v => {{ const m = /^(.*?)(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(String(v || '').trim()); return m ? [m[1], +m[2], +m[3], +m[4]] : null; }};
   const out = {{ ok: true, projects: {{}} }};
-  try {{
-    for (const pid of cfg.projectIds) {{
+  let lastErr = null;
+  for (const pid of cfg.projectIds) {{
+    try {{
       const data = await get(cfg.apiPath + 'by_project_id?projectId=' + pid + '&currentPage=1&pageSize=100');
       const recs = ((data || {{}}).records || []).filter(r => r && r.id != null)
         .map(r => ({{ id: r.id, version: String(r.version || ''), releaseTime: String(r.releaseTime || '') }}));
@@ -69,12 +73,14 @@ def build_list_js(project_ids, per_group: int = PER_GROUP) -> str:
           id: p.id, url: p.url, originalFileName: p.originalFileName, tag: p.tag, urlSource: p.urlSource }})) }};
       }}).catch(() => {{}})));
       out.projects[pid] = {{ records: recs, details }};
-    }}
-  }} catch (e) {{
-    if (e && e.auth) return {{ ok: false, needsLogin: true, reason: 'token-401' }};
-    return {{ ok: false, reason: String((e && e.message) || e).slice(0, 80) }};
+    }} catch (e) {{ lastErr = e; }}     // 一个项目失败不丢另一个项目的结果
   }}
-  return out;
+  if (Object.keys(out.projects).length) return out;
+  if (lastErr && lastErr.auth) {{
+    try {{ localStorage.removeItem('token'); sessionStorage.removeItem('token'); }} catch (_) {{}}   // 过期口令清掉，让页面重新单点登录
+    return {{ ok: false, needsLogin: true, reason: 'token-401' }};
+  }}
+  return {{ ok: false, reason: String((lastErr && lastErr.message) || lastErr).slice(0, 80) }};
 }})()"""
 
 
@@ -106,10 +112,13 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
         with rec._LOCK:
             if pid:
                 rec._RUNNING_PIDS.add(pid)
+                _OWN_PIDS.add(pid)
         deadline = started + timeout_sec
         port = 0
         port_file = tmp_dir / "DevToolsActivePort"
         while time.monotonic() < min(deadline, started + rec.START_WAIT_SEC) and not port:
+            if proc.poll() is not None:
+                break
             try:
                 p = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
                 rec._http_json(f"http://127.0.0.1:{p}/json/version", timeout=2.0)
@@ -120,6 +129,8 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
             return {"ok": False, "reason": "无头 Edge 没有启动"}
         ws = ""
         for _ in range(20):
+            if proc.poll() is not None:
+                break
             try:
                 pages = rec._http_json(f"http://127.0.0.1:{port}/json/list", timeout=2.0)
                 pg = next((x for x in pages if isinstance(x, dict) and x.get("type") == "page"), None)
@@ -136,6 +147,8 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
         cdp.send("Page.navigate", {"url": page_url})
         clicked_login = False
         anon_since = 0.0
+        login_since = 0.0
+        expired = 0
         last = "内源页面打开超时"
         while time.monotonic() < deadline:
             time.sleep(0.7)
@@ -146,7 +159,14 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
             if not isinstance(st, dict) or st.get("errorPage"):
                 last = "内源页面没有打开"
                 continue
-            if str(st.get("host") or "").lower().split(":")[0] != host or st.get("ready") != "complete":
+            on_target = str(st.get("host") or "").lower().split(":")[0] == host
+            if st.get("hasPassword") or (st.get("hasQr") and not on_target):
+                login_since = login_since or time.monotonic()
+                if time.monotonic() - login_since >= LOGIN_PAGE_GIVEUP_SEC:
+                    return {"ok": False, "reason": "本机 Edge 没有登录内源"}
+                continue
+            login_since = 0.0
+            if not on_target or st.get("ready") != "complete":
                 last = "等待单点登录"
                 continue
             if not st.get("hasToken"):
@@ -162,7 +182,11 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
                 val["took_ms"] = int((time.monotonic() - started) * 1000)
                 return val
             if isinstance(val, dict) and val.get("needsLogin"):
+                expired += 1
+                if expired >= 2:      # 清掉旧口令重新单点登录后还是不行，不再空刷接口
+                    return {"ok": False, "reason": "本机 Edge 的内源登录已过期"}
                 last = "本机 Edge 的内源登录已过期"
+                anon_since, clicked_login = 0.0, False
                 continue
             return {"ok": False, "reason": str((val or {}).get("reason") if isinstance(val, dict) else "查询脚本没有返回")[:120]}
         return {"ok": False, "reason": last}
@@ -179,11 +203,21 @@ def run_login_eval(js: str, *, page_url: str = PAGE_URL, timeout_sec: float = SE
             rec._kill_pid_tree(pid)
             with rec._LOCK:
                 rec._RUNNING_PIDS.discard(pid)
+                _OWN_PIDS.discard(pid)
         for _ in range(5):
             shutil.rmtree(tmp_dir, ignore_errors=True)
             if not tmp_dir.exists():
                 break
             time.sleep(0.25)
+
+
+def cancel_running() -> None:
+    """关窗退出时调：杀掉本模块正在用的无头 Edge，CDP 立刻断开，查询线程几秒内收尾（不碰下载记录器）。"""
+    from . import openx_recorder as rec
+    with rec._LOCK:
+        pids = list(_OWN_PIDS)
+    for pid in pids:
+        rec._kill_pid_tree(pid)
 
 
 class LoginLister:
