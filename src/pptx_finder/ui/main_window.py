@@ -2088,7 +2088,7 @@ class MainWindow(QMainWindow):
             conn_path = _sqlite_file_path(self._conn)
             if conn_path:
                 if self._type_conn is None:
-                    self._type_conn = db.connect(conn_path)
+                    self._type_conn = db.connect_readonly(conn_path)
                 conn = self._type_conn
             else:
                 conn = self._conn
@@ -2742,7 +2742,7 @@ class MainWindow(QMainWindow):
         db_path = self._health_db_path()
 
         def _scan():
-            conn = db.connect(db_path)
+            conn = db.connect_readonly(db_path)
             try:
                 return health.scan_health(conn)
             finally:
@@ -3416,8 +3416,10 @@ class MainWindow(QMainWindow):
             if self._hot_names.mark_written(snapshot, result.missing):
                 # A missing path was recreated while stat/publication ran.
                 self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
-            if result.changed and self._all_files_scope():
-                self._after_name_index_update()
+            if result.changed:
+                self._invalidate_name_store()
+                if self._all_files_scope():
+                    self._after_name_index_update()
 
     def _finish_hot_write(self, task) -> None:
         self._hot_write_inflight = False
@@ -3622,6 +3624,8 @@ class MainWindow(QMainWindow):
     def _on_inventory_reconciled(self, payload: object) -> None:
         if not isinstance(payload, dict):
             return
+        if not payload.get("unchanged"):
+            self._invalidate_name_store()
         if self._all_files_scope() and not payload.get("unchanged"):
             self._after_name_index_update()
         if bool(payload.get("overflowed")):
@@ -3994,7 +3998,7 @@ class MainWindow(QMainWindow):
     def _load_recent_files(self, conn_path: str | None) -> list[FileResult]:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 return list(db.recent_files(own, limit=20, exts=exts))
             finally:
@@ -4370,7 +4374,7 @@ class MainWindow(QMainWindow):
 
     def _load_query_suggestions(self, conn_path: str | None, query: str) -> list[str]:
         if conn_path:
-            conn = db.connect(conn_path)
+            conn = db.connect_readonly(conn_path)
             try:
                 return search_mod.suggest_queries(conn, query, limit=1)
             finally:
@@ -5444,7 +5448,7 @@ class MainWindow(QMainWindow):
                 versions = []
         titles = []
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 titles = db.page_titles(own, r.file_id)
             except Exception:  # noqa: BLE001
@@ -6716,7 +6720,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _load_page_text(conn_path: str, file_id: int, page: int) -> str:
-        conn = db.connect(conn_path)
+        conn = db.connect_readonly(conn_path)
         try:
             return db.get_page_text(conn, file_id, page)
         finally:
@@ -7536,6 +7540,10 @@ class MainWindow(QMainWindow):
         """后台 live 线程索引完一个文件（信号已切回主线程）→ 刷新状态 / 结果。"""
         self._after_live_index()
 
+    def _invalidate_name_store(self) -> None:
+        if self._search_worker is not None:
+            self._search_worker.invalidate_name_store()
+
     def _after_name_index_update(self) -> None:
         """文件名层更新后刷新「全部文件」结果。开发机上热层每秒都在重写，若每次都把
         2.5 秒去抖计时器往后推，刷新就永远轮不到；已经排上了就不再推迟。"""
@@ -7786,6 +7794,7 @@ class MainWindow(QMainWindow):
         self._index_search_ready = True
         self._index_last_summary = dict(summary or {})
         self._remember_name_index_result(summary)
+        self._invalidate_name_store()
         if self._welcome is not None:
             self._welcome.finish_index(summary)
         self._index_status_cache = None
@@ -7852,7 +7861,7 @@ class MainWindow(QMainWindow):
     def _load_status_stats(self, conn_path: str | None) -> dict:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 stats = dict(db.stats(own, exts=exts))
                 stats["index_rebuild_reason"] = db.meta_value(own, db.META_INDEX_REBUILD_REASON)
