@@ -57,11 +57,13 @@ def test_edge_exit_during_startup_does_not_wait_for_deadline(monkeypatch, tmp_pa
     monkeypatch.setattr(openx_recorder, "_kill_pid_tree", killed.append)
     sleeps = []
     monkeypatch.setattr(openx_recorder.time, "sleep", lambda seconds: sleeps.append(seconds))
-    result = openx_recorder.default_run_session({"page_url": "http://openx.example/download"})
+    lifecycle = []
+    result = openx_recorder.default_run_session({"page_url": "http://openx.example/download"},
+        process_callback=lambda proc, started: lifecycle.append((proc.pid, started)))
     assert result["ok"] is False
     assert sleeps == []
     assert killed == []  # Child already exited; its PID must not be targeted again.
-    assert Process.pid not in openx_recorder._RUNNING_PIDS
+    assert lifecycle == [(Process.pid, True), (Process.pid, False)]
 
 
 def test_dispose_only_cancels_its_own_session_and_keeps_pending(tmp_path, monkeypatch):

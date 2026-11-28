@@ -40,7 +40,7 @@ class SearchWorker(QThread):
     _SLOW_DIAG_MS = 1000.0
     _DIAG_SAMPLE_LIMIT = 64
     _READ_BUSY_TIMEOUT_MS = 400
-    _NAME_STORE_IDLE_SEC = 30.0
+    _NAME_STORE_IDLE_SEC = 600.0
 
     def __init__(self, db_path: str | None = None, parent=None, conn=None) -> None:
         super().__init__(parent)

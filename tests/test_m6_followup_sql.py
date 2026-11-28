@@ -14,11 +14,37 @@ def _file(conn, i, *, ext=".pptx", mtime=10, page_count=1):
                           page_count=page_count,status="ok",error="",indexed_at=0)
 
 
-def test_index_supports_recent_extension_queries(tmp_path):
+def test_new_database_has_no_additional_mtime_write_index(tmp_path):
     conn = db.connect(tmp_path / "index.db")
     try:
         db.init_db(conn)
-        assert "idx_files_ext_mtime" in {r[1] for r in conn.execute("PRAGMA index_list(files)")}
+        names = {r[1] for r in conn.execute("PRAGMA index_list(files)")}
+        assert "idx_files_ext_mtime" not in names
+        assert "idx_files_ext_status" in names
+    finally:
+        conn.close()
+
+
+def test_candidate_index_upgrade_removes_only_new_index_without_data_loss(tmp_path):
+    conn = db.connect(tmp_path / "candidate.db")
+    try:
+        db.init_db(conn)
+        fid = _file(conn, "presentation")
+        _file(conn, "ordinary-log", ext=".log")
+        db.replace_pages(conn, fid, [(1, "needle", "needle")])
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_files_ext_mtime ON files(lower(ext),mtime DESC)")
+        conn.execute("CREATE INDEX idx_custom_name_mtime ON files(name,mtime)")
+        conn.commit()
+        before_indices = {r[1] for r in conn.execute("PRAGMA index_list(files)")}
+        before = {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                  for table in ("files", "pages_raw", "pages_fts", "file_names_fts")}
+        db.init_db(conn)
+        db.init_db(conn)  # Reopening after the candidate migration is idempotent.
+        after = {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                 for table in before}
+        assert after == before
+        assert {r[1] for r in conn.execute("PRAGMA index_list(files)")} == (
+            before_indices - {"idx_files_ext_mtime"})
     finally:
         conn.close()
 
