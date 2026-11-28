@@ -16,7 +16,7 @@ from collections import deque
 import sys
 import time
 
-from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QPropertyAnimation, QRect, QSize, Qt, QStringListModel, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt, QStringListModel, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDrag, QFontMetrics, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QComboBox, QCompleter, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -891,7 +891,7 @@ class ResultItem(QWidget):
         self._sel = sel
         self._apply("sel" if sel else "normal", active)
 
-    def _apply(self, state: str, active: bool) -> None:
+    def _state_colors(self, state: str, active: bool) -> tuple[str, str]:
         t = self._tok
         if state == "sel":
             bg = t["sel"] if active else t["selblur"]
@@ -900,8 +900,33 @@ class ResultItem(QWidget):
             bg, bar = t["hover"], "transparent"
         else:
             bg, bar = "transparent", "transparent"
-        # HUB-H 列表项：12px 圆角 + 细描边（原 3px 左粗线在 Qt 里会把圆角切出尖角）
-        self.setStyleSheet(f"ResultItem{{background:{bg};border-radius:12px;border:1px solid {bar};}}")
+        return bg, bar
+
+    def _apply(self, state: str, active: bool) -> None:
+        bg, bar = self._state_colors(state, active)
+        # HUB-H 列表项：12px 圆角 + 细描边（原 3px 左粗线在 Qt 里会把圆角切出尖角）。
+        # 四种状态的样式一次写进卡片自己的样式表，切换时只改动态属性、只重新套用卡片本身：
+        # 以前每次 setStyleSheet 会让卡片连同十来个子标签整棵重新解析样式（实测每次约 4 ms，
+        # 上下键切一条要两张卡、鼠标划过列表每张卡两次），快速翻列表时明显发黏。画法仍走样式表，像素不变。
+        key = (bg, bar)
+        if key == getattr(self, "_paint_key", None):
+            return
+        self._paint_key = key
+        sheets = getattr(self, "_state_sheets", None)
+        if sheets is None or key not in sheets:
+            sheets = dict(sheets or {})
+            for st_key in (key, *(self._state_colors(n, a) for n, a in
+                                  (("normal", True), ("hover", True), ("sel", True), ("sel", False)))):
+                sheets.setdefault(st_key, f"s{len(sheets)}")
+            self._state_sheets = sheets
+            self.setStyleSheet("".join(
+                f'ResultItem[rstate="{name}"]{{background:{b};border-radius:12px;border:1px solid {c};}}'
+                for (b, c), name in sheets.items()))
+        self.setProperty("rstate", sheets[key])
+        st = self.style()
+        st.unpolish(self)
+        st.polish(self)
+        self.update()
 
 
 class _PopupHideFilter(QObject):
@@ -2592,7 +2617,9 @@ class MainWindow(QMainWindow):
         if key == "health":
             win = self._health_page_win
             if win is not None:
-                win.refresh()  # 进入健康页即重新体检（构造内的首次扫描有 _scan_inflight 挡重）
+                # 进入健康页：库没变就沿用上次体检，不再每次闪「正在体检…」、锁按钮；
+                # 变了在后台静默重扫。「重新体检」按钮仍是立即重扫。
+                win.refresh_if_stale()
             self._refresh_health_diagnostics()
         if key == "material":
             tab = self._material_tab
@@ -2747,26 +2774,45 @@ class MainWindow(QMainWindow):
             finally:
                 conn.close()
 
+        def _fingerprint():
+            # 体检报告只取决于 files 表：条数、最大行号、各列合计任何一项变了都会重扫。
+            # 一条聚合查询走 C 层，几千份 PPT 不到几毫秒，远比整份体检便宜。
+            conn = db.connect(db_path)
+            try:
+                return tuple(conn.execute(
+                    "SELECT count(*), coalesce(max(id), 0), total(mtime), total(size),"
+                    " total(indexed_at), total(page_count), sum(coalesce(status, 'ok') != 'ok')"
+                    " FROM files").fetchone())
+            finally:
+                conn.close()
+
         win = HealthWindow(
             self._tok, _scan, self._recycle_health_paths_and_sync_index, self,
-            embedded=True,
+            embedded=True, fingerprint_fn=_fingerprint,
         )
         self._health_page_lay.addWidget(win)
         self._health_page_win = win
         self._refresh_health_diagnostics()
         return win
 
-    def _refresh_health_diagnostics(self) -> None:
-        """健康页底部 4 盏离线诊断灯：只读已有状态，不联网、不启动 PowerPoint。"""
+    def _refresh_health_diagnostics(self, *, fetch: bool = True) -> None:
+        """健康页底部 4 盏离线诊断灯：只读已有状态，不联网、不启动 PowerPoint。
+
+        索引统计要扫整张 files 表，以前每次切进健康页都在界面线程同步算（大库几十毫秒）。
+        现在先用上次的数字立即画灯，统计放后台重算，数字真变了才再画一遍。"""
         win = getattr(self, "_health_page_win", None)
         if win is None or not hasattr(win, "set_diagnostics"):
             return
+        if fetch:
+            self._start_health_index_stats()
         items = []
-        try:
-            st = db.stats(self._conn, exts=PPT_EXTS)
-            items.append(("索引", "ok", f"{st['file_count']:,} 份 PPT · {st['page_count']:,} 页", "", None))
-        except Exception:  # noqa: BLE001
+        st = getattr(self, "_health_index_stats", None)
+        if st is None:
+            items.append(("索引", "idle", "正在统计索引…", "", None))
+        elif st == "error":
             items.append(("索引", "warn", "暂时读不到索引统计", "重新扫描", self._request_full_rescan))
+        else:
+            items.append(("索引", "ok", f"{st[0]:,} 份 PPT · {st[1]:,} 页", "", None))
         if self._version_feature_enabled():
             items.append(("版本库", "ok", "版本留存已开启", "", None))
         else:
@@ -2788,6 +2834,43 @@ class MainWindow(QMainWindow):
             else:
                 items.append(("内源更新", "ok", "当前已是最新", "检查", self._open_update_center))
         win.set_diagnostics(items, copy_fn=lambda: self.open_settings_page("健康诊断"))
+
+    def _start_health_index_stats(self) -> None:
+        if getattr(self, "_health_stats_inflight", False) or getattr(self, "_closing", False):
+            return
+        db_path = self._health_db_path()
+
+        def run():
+            try:
+                conn = db.connect(db_path)
+                try:
+                    st = db.stats(conn, exts=PPT_EXTS)
+                finally:
+                    conn.close()
+                return (int(st["file_count"]), int(st["page_count"]))
+            except Exception:  # noqa: BLE001
+                _log.warning("health index stats failed", exc_info=True)
+                return "error"
+
+        self._health_stats_inflight = True
+        task = BackgroundTask(run, "health-index-stats")
+        self._bg_tasks.append(task)
+        task.done.connect(self._on_health_index_stats)
+        task.finished.connect(lambda task=task: self._finish_health_index_stats(task))
+        task.start()
+
+    def _finish_health_index_stats(self, task) -> None:
+        self._health_stats_inflight = False
+        if task in self._bg_tasks:
+            self._bg_tasks.remove(task)
+
+    def _on_health_index_stats(self, stats: object) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if stats == getattr(self, "_health_index_stats", None):
+            return
+        self._health_index_stats = stats
+        self._refresh_health_diagnostics(fetch=False)
 
     def _on_rail_page_clicked(self, key: str) -> None:
         """导航轨点页：这是用户显式选页，选了哪页就稳稳停在哪页。
@@ -4883,7 +4966,7 @@ class MainWindow(QMainWindow):
             now_ts = datetime.datetime.now().timestamp()
             idx = 0
             for label, items in group_by_time(results, now_ts):
-                plan.append(("h", f"{label} 路 {len(items)}"))
+                plan.append(("h", f"{label} · {len(items)}"))
                 for r in items:
                     plan.append(("i", idx, r, None))
                     idx += 1

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import os
+import time
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import (
@@ -95,8 +96,17 @@ class HealthWindow(QWidget):
 
     recycle_progress = Signal(int, int)  # 分块回收进度 (done, total)，后台线程 emit，跨线程安全
 
-    def __init__(self, tok: dict, scan_fn, recycle_fn, parent=None, *, embedded: bool = False):
+    # 切进健康页时，库指纹没变且上次体检不到这么久，就直接沿用上次结果（僵尸文件按年算，10 分钟足够新）
+    REUSE_SEC = 600
+
+    def __init__(self, tok: dict, scan_fn, recycle_fn, parent=None, *, embedded: bool = False,
+                 fingerprint_fn=None):
         super().__init__(parent)
+        # fingerprint_fn() -> 可比较的值（后台调）：索引库内容的廉价摘要，变了才需要重新体检
+        self._fingerprint_fn = fingerprint_fn
+        self._report_fp = None
+        self._report_at = 0.0
+        self._scan_quiet = False
         self._embedded = embedded  # 嵌入主窗健康页时跳过顶层窗语义（Window flag/标题/尺寸/纯色窗底）
         self._tok = tok or {}
         self._scan_fn = scan_fn
@@ -283,7 +293,8 @@ class HealthWindow(QWidget):
         self._tok = tok or self._tok
         self._apply_window_bg()
         if self._report is not None:
-            self._render(self._report)
+            # 换肤只是换颜色：版本库占用沿用上次统计，不再为此把整个版本库目录再遍历一遍
+            self._render(self._report, reuse_vault=True)
 
     # ---------- 生命周期 ----------
     def _ui_alive(self) -> bool:
@@ -314,24 +325,100 @@ class HealthWindow(QWidget):
         super().closeEvent(event)
 
     # ---------- 扫描 ----------
-    def refresh(self) -> None:
-        if self._scan_inflight or self._recycle_inflight or not self._ui_alive():
+    def refresh(self, *_signal_args) -> None:
+        """立即重新体检（「重新体检」按钮、回收之后）：显示「正在体检…」并锁住按钮。"""
+        if self._recycle_inflight or not self._ui_alive():
+            return
+        if self._scan_inflight:
+            if self._scan_quiet:
+                # 静默复检途中用户点了「重新体检」：转成可见状态，结果到了照常渲染
+                self._scan_quiet = False
+                self._summary.setText("正在体检…")
+                self._set_controls_enabled(False)
+            return
+        self._start_scan(quiet=False)
+
+    def refresh_if_stale(self) -> None:
+        """切进健康页用：已有结果时不闪「正在体检…」、不锁按钮，后台比对库指纹；
+        指纹没变且结果够新就原样沿用，变了才静默重扫、拿到新结果再换上。"""
+        if self._recycle_inflight or self._scan_inflight or not self._ui_alive():
+            return
+        if self._report is None or self._fingerprint_fn is None:
+            if self._report is None:
+                self._start_scan(quiet=False)
+            else:
+                self._start_scan(quiet=True)
+            return
+        if time.monotonic() - self._report_at >= self.REUSE_SEC:
+            self._start_scan(quiet=True)
             return
         self._scan_inflight = True
-        self._summary.setText("正在体检…")
-        self._set_controls_enabled(False)
-        scan_fn = self._scan_fn
-        task = BackgroundTask(scan_fn, "health-scan", self)
+        self._scan_quiet = True
+        task = BackgroundTask(self._safe_fingerprint, "health-fingerprint", self)
         self._track(task, self._scan_tasks)
-        task.done.connect(self._on_scanned)
+        task.done.connect(self._on_fingerprint)
         task.finished.connect(lambda t=task: self._forget(t, self._scan_tasks))
         task.start()
+
+    def _safe_fingerprint(self):
+        fn = self._fingerprint_fn
+        if fn is None:
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001 —— 指纹取不到就当作「变了」，走一次完整体检
+            return None
+
+    def _on_fingerprint(self, fp: object) -> None:
+        if not self._ui_alive():
+            return
+        self._scan_inflight = False
+        quiet = self._scan_quiet
+        self._scan_quiet = False
+        if fp is not None and fp == self._report_fp and quiet:
+            return  # 库没变：沿用上次体检，界面一动不动
+        self._start_scan(quiet=quiet)
+
+    def _start_scan(self, *, quiet: bool) -> None:
+        self._scan_inflight = True
+        self._scan_quiet = quiet
+        if not quiet:
+            self._summary.setText("正在体检…")
+            self._set_controls_enabled(False)
+        scan_fn = self._scan_fn
+        fp_fn = self._safe_fingerprint if self._fingerprint_fn is not None else None
+
+        def run():
+            fp = fp_fn() if fp_fn is not None else None  # 先取指纹再扫：扫的途中再变，下次一定重扫
+            return fp, scan_fn()
+
+        task = BackgroundTask(run, "health-scan", self)
+        self._track(task, self._scan_tasks)
+        task.done.connect(self._on_scan_payload)
+        task.finished.connect(lambda t=task: self._forget(t, self._scan_tasks))
+        task.start()
+
+    def _on_scan_payload(self, payload: object) -> None:
+        fp, report = payload if isinstance(payload, tuple) and len(payload) == 2 else (None, payload)
+        if not self._ui_alive():
+            return
+        quiet = self._scan_quiet
+        self._scan_quiet = False
+        if isinstance(report, health.HealthReport):
+            self._report_fp = fp
+            self._report_at = time.monotonic()
+        elif quiet and self._report is not None:
+            # 静默复检失败：保留上次结果，不把好好的页面换成失败提示
+            self._scan_inflight = False
+            return
+        self._on_scanned(report)
 
     def _on_scanned(self, report: object) -> None:
         if not self._ui_alive():
             return
         self._scan_inflight = False
         if not isinstance(report, health.HealthReport):
+            self._report_fp = None
             self._summary.setText("体检失败，请点「重新体检」重试")
             self._set_controls_enabled(True)
             return
@@ -354,7 +441,7 @@ class HealthWindow(QWidget):
                     setattr(self, attr, None)
 
     # ---------- 渲染 ----------
-    def _render(self, r: health.HealthReport) -> None:
+    def _render(self, r: health.HealthReport, *, reuse_vault: bool = False) -> None:
         self._score_lab.setText(str(r.score) if r.deck_count else "—")
         self._score_lab.setStyleSheet(f"color:{self._score_color(r.score)}; font-weight:800;")
         if getattr(self, "_ring", None) is not None:
@@ -383,7 +470,11 @@ class HealthWindow(QWidget):
         grid.setColumnStretch(1, 1)
         self._body.addWidget(grid_host)
         self._body.addStretch(1)
-        self._start_vault_probe()
+        cached = getattr(self, "_vault_payload", None)
+        if reuse_vault and cached is not None:
+            self._on_vault_probed(cached)
+        else:
+            self._start_vault_probe()
 
     # ---------- 版本库占用（异步填充：要遍历整个版本库目录，不能阻塞体检渲染） ----------
     def _vault_card(self) -> QFrame:
@@ -408,6 +499,7 @@ class HealthWindow(QWidget):
         self._forget(task, self._scan_tasks)
 
     def _on_vault_probed(self, payload: object) -> None:
+        self._vault_payload = payload
         lay = getattr(self, "_vault_lines", None)
         if lay is None or not _qt_is_valid(getattr(self, "_vault_placeholder", None)):
             return
