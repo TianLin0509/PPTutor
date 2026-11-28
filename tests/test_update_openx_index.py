@@ -30,8 +30,9 @@ def _http_error(url, code, ctype):
 class Opener:
     """index=None 表示索引不存在；list_mode: ok / auth401 / auth_code / proxy403。"""
 
-    def __init__(self, releases, files, *, index=None, list_mode="ok", offline=False, versions=None):
+    def __init__(self, releases, files, *, index=None, list_mode="ok", offline=False, versions=None, byid_auth=False):
         self.releases, self.files, self.index = releases, files, index
+        self.byid_auth = byid_auth
         self.list_mode, self.offline = list_mode, offline
         self.versions = versions or {}
         self.calls = []
@@ -51,6 +52,8 @@ class Opener:
             data = {"records": [{"id": i, "version": v} for i, v in self.releases]}
             return _Resp(json.dumps({"code": "0", "data": data}).encode())
         rid = int(url.rsplit("=", 1)[1])
+        if self.byid_auth:
+            return _Resp(json.dumps({"code": 401, "message": "登录状态过期或未登录", "data": ""}).encode())
         if rid == IDX:
             if self.index is None:
                 return _Resp(json.dumps({"code": "0", "data": {"description": "随便写的说明"}}).encode())
@@ -215,3 +218,77 @@ def test_login_required_hides_external_button_and_says_not_network(monkeypatch):
     rep = updater.check_sources("https://me.lt-stockpartner.tech/pptutor")
     assert rep.best is None and not rep.openx_only_failed            # 不给「改用外网更新源」
     assert "不是网络问题" in rep.error and "连不上" not in rep.error
+
+
+# ---- 2026-11-28 晚：by_id 匿名也要登录 → 借本机 Edge 登录查（与 AI HUB-H R63 一致） ----
+from pptx_finder import openx_login_list  # noqa: E402
+
+
+def _login_result(pid=8214):
+    return {"ok": True, "projects": {str(pid): {
+        "records": [{"id": i, "version": v} for i, v in RELS],
+        "details": {"3": {"version": "ppt-doctor-update-2.1.20",
+                          "binaryPackages": [{"id": 30, "url": F + "m20", "originalFileName": "manifest-Base.json", "urlSource": 1}]}}}}}
+
+
+class _Clock:
+    t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_byid_and_list_both_401_falls_back_to_edge_login():
+    runs = []
+    lister = openx_login_list.LoginLister([8214], run=lambda js: runs.append(js) or _login_result(), active=lambda: True)
+    op = Opener(RELS, FILES, index=RELS, list_mode="auth401", byid_auth=True)
+    ix = openx_source.OpenxIndex(api=API, opener=op, index_id=IDX, project_id=8214, login_lister=lister)
+    assert ix.latest_file("manifest-Base.json") == (F + "m20", "2.1.20")
+    assert ix.login_mode is True and len(runs) == 1 and "Bearer" in runs[0]
+    n = len(op.calls)
+    meta = ix.find_meta("ppt-doctor-update-2.1.20", "manifest-Base.json")
+    assert meta["release_id"] == 3 and meta["package_id"] == 30 and len(op.calls) == n   # 附件列表已带回，不再匿名查
+
+
+def test_edge_login_failure_says_why_and_is_not_retried_for_10_minutes():
+    clock, runs = _Clock(), []
+    lister = openx_login_list.LoginLister([8214], run=lambda js: runs.append(1) or {"ok": False, "reason": "本机 Edge 没有登录内源"},
+                                          active=lambda: True, clock=clock)
+    op = Opener(RELS, FILES, index=RELS, list_mode="auth401", byid_auth=True)
+    ix = openx_source.OpenxIndex(api=API, opener=op, index_id=IDX, project_id=8214, login_lister=lister, clock=clock)
+    with pytest.raises(openx_source.OpenxUnavailable) as e:
+        ix.releases()
+    assert e.value.auth is True and "本机 Edge 没有登录内源" in str(e.value) and openx_source.AUTH_TEXT in str(e.value)
+    ix._down_until = 0.0                      # 自动检查：「连不上」缓存过了，但借登录失败还在 10 分钟冷却里
+    with pytest.raises(openx_source.OpenxUnavailable):
+        ix.releases()
+    assert len(runs) == 1
+    ix.clear_down()                           # 手动检查：立刻再试一次
+    with pytest.raises(openx_source.OpenxUnavailable):
+        ix.releases()
+    assert len(runs) == 2
+
+
+def test_one_edge_session_serves_both_projects_and_is_skipped_when_not_packaged():
+    runs = []
+    res = {"ok": True, "projects": {"8214": {"records": [{"id": 3, "version": "ppt-doctor-update-2.1.20"}], "details": {}},
+                                    "7938": {"records": [{"id": 7, "version": "v5.6.140"}], "details": {}}}}
+    lister = openx_login_list.LoginLister([8214, 7938], run=lambda js: runs.append(1) or res, active=lambda: True)
+    assert lister.get(8214)["records"][0]["id"] == 3 and lister.get(7938)["records"][0]["id"] == 7 and len(runs) == 1
+    off = openx_login_list.LoginLister([8214], run=lambda js: runs.append(1) or res, active=lambda: False)
+    assert off.get(8214) is None and len(runs) == 1
+
+
+def test_index_still_readable_never_opens_edge():
+    lister = openx_login_list.LoginLister([8214], run=lambda js: pytest.fail("不该起 Edge"), active=lambda: True)
+    op = Opener(RELS, FILES, index=RELS, list_mode="auth401")
+    ix = openx_source.OpenxIndex(api=API, opener=op, index_id=IDX, project_id=8214, login_lister=lister)
+    assert ix.latest_file("manifest-Base.json")[1] == "2.1.20" and ix.login_mode is False
+
+
+def test_offline_never_opens_edge():
+    lister = openx_login_list.LoginLister([8214], run=lambda js: pytest.fail("不该起 Edge"), active=lambda: True)
+    ix = openx_source.OpenxIndex(api=API, opener=Opener(RELS, FILES, offline=True), index_id=IDX, project_id=8214, login_lister=lister)
+    with pytest.raises(openx_source.OpenxUnavailable) as e:
+        ix.releases()
+    assert e.value.auth is False

@@ -161,11 +161,13 @@ class OpenxIndex:
     """版本列表与各版本附件的缓存。一个进程一份（模块级 INDEX），线程安全。"""
 
     def __init__(self, api: str = API, project_id: int = PROJECT_ID, opener=None, clock=time.monotonic,
-                 index_id: int | None = None):
+                 index_id: int | None = None, login_lister=None):
         self.api = api
         self.project_id = project_id
         self.index_id = int((INDEX_IDS.get(project_id, 0) if index_id is None else index_id) or 0)
         self.index_mode = False
+        self.login_mode = False
+        self._login = login_lister
         self._opener = opener
         self._clock = clock
         self._lock = threading.Lock()
@@ -219,6 +221,24 @@ class OpenxIndex:
         2. 读索引断网 / 超时：直接按连不上处理，不再白等列表；
         3. 读索引其他失败（格式不对、要登录），或该项目还没建索引：读列表。"""
         self.index_mode = False
+        self.login_mode = False
+        try:
+            return self._fetch_anon(timeout)
+        except Exception as e:  # noqa: BLE001
+            if not _is_auth(e) or self._login is None:
+                raise
+            # 2026-11-28 晚：by_id 匿名也要登录了 → 借本机 Edge 登录查（与 AI HUB-H R63 一致）
+            got = self._login.get(self.project_id)
+            if not got:
+                why = str(getattr(self._login, "last_reason", "") or "")
+                raise _auth_error(f"{str(e)[:120]}；借本机 Edge 登录也没查到（{why[:60]}）") from e
+            for rid, data in got["details"].items():
+                ver = next((str(r.get("version") or "") for r in got["records"] if r.get("id") == rid), "")
+                self._store_files({"id": rid, "version": ver}, data)
+            self.login_mode = True
+            return got["records"]
+
+    def _fetch_anon(self, timeout: float) -> list:
         if not self.index_id:
             return self._list_records(timeout)
         try:
@@ -272,6 +292,8 @@ class OpenxIndex:
         """用户手动检查时立刻重连，不等 5 分钟「连不上」缓存过期（与 AI HUB-H clearDown 一致）。"""
         with self._lock:
             self._down_until = 0.0
+        if self._login is not None:
+            self._login.clear()
 
     def update_releases(self, timeout: float = LIST_TIMEOUT, prefix: str = RELEASE_PREFIX) -> list:
         """某一类版本（默认本产品的更新版本；组件用 ppt-doctor-<组件>-），新到旧。"""
@@ -286,6 +308,10 @@ class OpenxIndex:
         if hit is not None:
             return hit
         data = self._get_json(f"{self.api}by_id?id={quote(str(rid))}", timeout)
+        return self._store_files(rec, data)
+
+    def _store_files(self, rec: dict, data) -> dict:
+        rid = rec["id"]
         rel_ver = str(rec.get("version") or "")
         got_ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
         if got_ver and rel_ver and got_ver != rel_ver.strip():
@@ -455,4 +481,10 @@ def component_archive_urls(kind: str, version: str, archive: str, timeout: float
     return parts
 
 
-INDEX = MultiIndex(OpenxIndex(project_id=pid) for pid in PROJECT_IDS)
+def _make_login():
+    from .openx_login_list import LoginLister
+    return LoginLister(PROJECT_IDS)
+
+
+LOGIN = _make_login()
+INDEX = MultiIndex(OpenxIndex(project_id=pid, login_lister=LOGIN) for pid in PROJECT_IDS)
