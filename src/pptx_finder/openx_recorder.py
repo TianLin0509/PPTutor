@@ -205,38 +205,46 @@ class _CdpClient:
         port = u.port or 80
         path = u.path + (f"?{u.query}" if u.query else "")
         self._sock = socket.create_connection((host, port), timeout=timeout)
-        self._sock.settimeout(2.0)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode("ascii")
-        self._sock.sendall(req)
-        buf = b""
-        deadline = time.monotonic() + timeout
-        while b"\r\n\r\n" not in buf:
-            if time.monotonic() > deadline:
-                raise TimeoutError("CDP WebSocket handshake timeout")
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("CDP WebSocket closed during handshake")
-            buf += chunk
-        header_bytes, self._extra = buf.split(b"\r\n\r\n", 1)
-        if b"101" not in header_bytes.split(b"\r\n", 1)[0]:
-            raise ConnectionError("CDP WebSocket upgrade rejected")
+        try:
+            self._sock.settimeout(2.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            self._sock.sendall(req)
+            buf = b""
+            deadline = time.monotonic() + timeout
+            while b"\r\n\r\n" not in buf:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("CDP WebSocket handshake timeout")
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("CDP WebSocket closed during handshake")
+                buf += chunk
+            header_bytes, self._extra = buf.split(b"\r\n\r\n", 1)
+            if b"101" not in header_bytes.split(b"\r\n", 1)[0]:
+                raise ConnectionError("CDP WebSocket upgrade rejected")
 
-        self._on_event = on_event
-        self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
-        self._id = 0
-        self._pending: dict[int, tuple[threading.Event, list]] = {}
-        self.closed = False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True, name="openx-cdp-read")
-        self._reader.start()
+            self._on_event = on_event
+            self._lock = threading.Lock()
+            self._send_lock = threading.Lock()
+            self._id = 0
+            self._pending: dict[int, tuple[threading.Event, list]] = {}
+            self.closed = False
+            self._reader = threading.Thread(target=self._read_loop, daemon=True, name="openx-cdp-read")
+            self._reader.start()
+        except BaseException:
+            self.closed = True
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            raise
 
     def _recv_exact(self, n: int) -> bytes:
         out = bytearray()
@@ -675,7 +683,9 @@ def _http_json(url: str, timeout: float = 3.0) -> Any:
 
 def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SEC,
                         login_grace_sec: float = DEFAULT_LOGIN_GRACE_SEC,
-                        env: dict[str, str] | None = None) -> dict[str, Any]:
+                        env: dict[str, str] | None = None,
+                        process_callback: Callable[[subprocess.Popen, bool], None] | None = None,
+                        stop_event: threading.Event | None = None) -> dict[str, Any]:
     """真实无头 Edge 会话：登录内源下载页 → 定位版本与附件 → 点击触发记录 → 取消大文件并回收。"""
     started = time.monotonic()
     page_url = str(target.get("page_url") or "").strip()
@@ -742,6 +752,8 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
 
     try:
         copy_edge_login(tmp_dir, env)
+        if stop_event is not None and stop_event.is_set():
+            return {"ok": False, "transient": True, "reason": "后台记录已停止", "took_ms": 0}
         proc = subprocess.Popen(
             [
                 edge_exe,
@@ -763,12 +775,16 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
         with _LOCK:
             if browser_pid:
                 _RUNNING_PIDS.add(browser_pid)
+        if browser_pid and process_callback is not None:
+            process_callback(proc, True)
 
         # 等 DevToolsActivePort 就绪
         port = 0
         port_deadline = time.monotonic() + START_WAIT_SEC
         port_file = tmp_dir / "DevToolsActivePort"
         while time.monotonic() < port_deadline:
+            if proc.poll() is not None or (stop_event is not None and stop_event.is_set()):
+                break
             if port_file.is_file():
                 try:
                     raw_port = int(port_file.read_text(encoding="utf-8").splitlines()[0].strip())
@@ -785,6 +801,8 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
         deadline = time.monotonic() + timeout_sec
         ws_url = ""
         for _ in range(20):
+            if proc.poll() is not None or (stop_event is not None and stop_event.is_set()):
+                break
             try:
                 pages = _http_json(f"http://127.0.0.1:{port}/json/list", timeout=2.0)
                 page = next((x for x in pages if isinstance(x, dict) and x.get("type") == "page"), None)
@@ -977,9 +995,13 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
                 pass
             cdp.close()
         if browser_pid:
-            _kill_pid_tree(browser_pid)
+            # A completed child no longer owns this PID; do not target a reused PID.
+            if proc is not None and proc.poll() is None:
+                _kill_pid_tree(browser_pid)
             with _LOCK:
                 _RUNNING_PIDS.discard(browser_pid)
+            if process_callback is not None:
+                process_callback(proc, False)
         for _ in range(5):
             shutil.rmtree(tmp_dir, ignore_errors=True)
             if not tmp_dir.exists():
@@ -1000,6 +1022,8 @@ class OpenxDownloadRecorder:
         self._lock = threading.Lock()
         self._exec_lock = threading.Lock()
         self._disposed = False
+        self._stop_event = threading.Event()
+        self._running_processes: dict[int, subprocess.Popen] = {}
         self._listeners: list[Callable[[str], None]] = []
         self._resume_timer: threading.Timer | None = None
 
@@ -1090,6 +1114,8 @@ class OpenxDownloadRecorder:
         if not key or not self.enabled() or self._disposed:
             return {"status": "skipped", "release_version": item.get("release_version", "")}
         with self._exec_lock:
+            if self._disposed:
+                return {"status": "skipped", "reason": "disposed", "release_version": item["release_version"]}
             with self._lock:
                 store = self._load()
                 if key in store["recorded"]:
@@ -1102,7 +1128,11 @@ class OpenxDownloadRecorder:
                 self._save(store)
 
             try:
-                res = self._run_session(pending_item)
+                if self._injected_runner:
+                    res = self._run_session(pending_item)
+                else:
+                    res = self._run_session(pending_item, process_callback=self._track_process,
+                                            stop_event=self._stop_event)
             except Exception as exc:  # noqa: BLE001
                 res = {"ok": False, "transient": True, "reason": str(exc)[:160], "took_ms": 0}
 
@@ -1224,15 +1254,18 @@ class OpenxDownloadRecorder:
 
         if not background:
             return _drain()
-        if self._resume_timer is not None:
-            try:
-                self._resume_timer.cancel()
-            except Exception:  # noqa: BLE001
-                pass
         timer = threading.Timer(max(0.0, float(delay_sec)), _drain)
         timer.daemon = True
+        with self._lock:
+            if self._disposed:
+                return None
+            previous, self._resume_timer = self._resume_timer, timer
+        if previous is not None:
+            try:
+                previous.cancel()
+            except Exception:  # noqa: BLE001
+                pass
         timer.start()
-        self._resume_timer = timer
         return timer
 
     def add_listener(self, fn: Callable[[str], None]) -> None:
@@ -1265,19 +1298,34 @@ class OpenxDownloadRecorder:
             "stats": dict(store.get("stats") or {}),
         }
 
+    def _track_process(self, proc: subprocess.Popen, started: bool) -> None:
+        pid = int(proc.pid)
+        with self._lock:
+            if not started:
+                self._running_processes.pop(pid, None)
+                return
+            disposed = self._disposed
+            if not disposed:
+                self._running_processes[pid] = proc
+        # Covers a process created concurrently with shutdown's PID snapshot.
+        if disposed and proc.poll() is None:
+            _kill_pid_tree(pid)
+
     def dispose(self) -> None:
-        self._disposed = True
-        if self._resume_timer is not None:
+        with self._lock:
+            self._disposed = True
+            self._stop_event.set()
+            timer, self._resume_timer = self._resume_timer, None
+            processes = list(self._running_processes.values())
+            self._running_processes.clear()
+        if timer is not None:
             try:
-                self._resume_timer.cancel()
+                timer.cancel()
             except Exception:  # noqa: BLE001
                 pass
-            self._resume_timer = None
-        with _LOCK:
-            pids = list(_RUNNING_PIDS)
-            _RUNNING_PIDS.clear()
-        for pid in pids:
-            _kill_pid_tree(pid)
+        for proc in processes:
+            if proc.poll() is None:
+                _kill_pid_tree(proc.pid)
 
 
 RECORDER = OpenxDownloadRecorder()

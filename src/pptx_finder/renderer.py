@@ -167,41 +167,27 @@ def _powerpoint_process_ids() -> set[int] | None:
     """Return running POWERPNT PIDs, or None when ownership cannot be audited."""
     if os.name != "nt":
         return set()
-    try:
-        import win32api  # type: ignore
-        import win32con  # type: ignore
-        import win32process  # type: ignore
-
-        pids = win32process.EnumProcesses()
-    except Exception:  # noqa: BLE001
+    rows = _process_snapshot()
+    if rows is None:
         return None
-    found: set[int] = set()
-    access = int(win32con.PROCESS_QUERY_INFORMATION) | int(win32con.PROCESS_VM_READ)
-    for raw_pid in pids:
-        pid = int(raw_pid or 0)
-        if pid <= 0:
-            continue
-        handle = None
-        try:
-            handle = win32api.OpenProcess(access, False, pid)
-            executable = str(win32process.GetModuleFileNameEx(handle, 0) or "")
-            if os.path.basename(executable).lower() == "powerpnt.exe":
-                found.add(pid)
-        except Exception:  # noqa: BLE001 access-denied/system processes are irrelevant
-            pass
-        finally:
-            if handle is not None:
-                try:
-                    handle.Close()
-                except Exception:  # noqa: BLE001
-                    pass
-    return found
+    return {pid for pid, _parent, name in rows
+            if pid > 0 and name.lower() == "powerpnt.exe"}
 
 
 def _parent_pid_for_process(pid: int) -> int | None:
     """Return a process parent PID through the documented Toolhelp API."""
     if os.name != "nt" or int(pid or 0) <= 0:
         return None
+    rows = _process_snapshot()
+    if rows is not None:
+        for process_pid, parent, _name in rows:
+            if process_pid == int(pid):
+                return parent if parent > 0 else None
+    return None
+
+
+def _process_snapshot() -> list[tuple[int, int, str]] | None:
+    """Read PID/parent/executable names with one handle, without opening processes."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -241,13 +227,15 @@ def _parent_pid_for_process(pid: int) -> int | None:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
             if not process_first(snapshot, ctypes.byref(entry)):
-                return None
+                return [] if ctypes.get_last_error() == 18 else None
+            rows = []
             while True:
-                if int(entry.th32ProcessID) == int(pid):
-                    parent = int(entry.th32ParentProcessID or 0)
-                    return parent if parent > 0 else None
+                rows.append((int(entry.th32ProcessID),
+                             int(entry.th32ParentProcessID or 0), str(entry.szExeFile)))
+                ctypes.set_last_error(0)
                 if not process_next(snapshot, ctypes.byref(entry)):
-                    return None
+                    # Do not turn a failed partial audit into "PowerPoint absent".
+                    return rows if ctypes.get_last_error() == 18 else None
         finally:
             close_handle(snapshot)
     except Exception:  # noqa: BLE001 ownership proof must fail closed
