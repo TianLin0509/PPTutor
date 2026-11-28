@@ -9,6 +9,8 @@ objectName 仍为 "central"（QSS `QWidget#central { background: transparent }` 
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QColor, QPainter, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
@@ -60,20 +62,25 @@ class AuroraCentral(QWidget):
         if not tok.get("appbg"):
             # 无极光数据（异常主题）→ 交给 QSS / 默认背景，不自绘
             return
-        dpr = self.devicePixelRatioF()
+        p = QPainter(self)
+        self._paint_cached(p, tok)
+        p.end()
+
+    def _paint_cached(self, p: QPainter, tok: dict) -> None:
+        # 像素比取实际绘制目标的（屏幕回写区或 render() 的目标图），分数缩放 125%/150% 也对得上
+        dpr = p.device().devicePixelRatioF() or 1.0
         key = (self.width(), self.height(), dpr, tok.get("appbg"),
                tuple(tuple(b[:3]) + (tuple(b[3]),) for b in (tok.get("blobs") or [])))
         if self._cache is None or self._cache_key != key:
             self._cache = None  # 先放掉旧图，换尺寸时不同时持有两张
-            pm = QPixmap(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)))
+            pm = QPixmap(max(1, math.ceil(self.width() * dpr)), max(1, math.ceil(self.height() * dpr)))
             pm.setDevicePixelRatio(dpr)
+            pm.fill(QColor(tok.get("appbg")))  # 分数缩放时最后一列/行只被部分覆盖，先铺底色免得混进未初始化内存
             cp = QPainter(pm)
             cp.setRenderHint(QPainter.Antialiasing)
             paint_aurora(cp, QRectF(self.rect()), tok)
             cp.end()
             self._cache, self._cache_key = pm, key
-        p = QPainter(self)
-        rect = e.rect()
-        p.drawPixmap(rect, self._cache, QRectF(rect.x() * dpr, rect.y() * dpr,
-                                               rect.width() * dpr, rect.height() * dpr).toRect())
-        p.end()
+        # 整张图按原点贴上，由绘制器的裁剪区限定只拷脏区：不做逻辑→物理坐标取整，
+        # 分数缩放下局部重绘与整窗绘制逐像素一致
+        p.drawPixmap(QPointF(0, 0), self._cache)

@@ -1051,8 +1051,18 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             except (OSError, TypeError):
                 st = None
             stats.append((st.st_size, st.st_mtime_ns) if st is not None else None)
+        items = tuple(getattr(reader, "items", ()) or ())
+        library = getattr(reader, "_library", None)
+        if library is not None:
+            # 旧格式（逐页导入）的缩略图是每条素材各自目录里的 preview.png，也要算进签名
+            for item in items:
+                try:
+                    st = (library.folder(mat.pack_item_id(team_materials.PACK, item.id)) / "preview.png").stat()
+                    stats.append((st.st_size, st.st_mtime_ns))
+                except (OSError, ValueError, AttributeError):
+                    stats.append(None)
         return (type(reader).__name__, str(getattr(reader, "folder", "")), getattr(reader, "source", ""),
-                str(getattr(reader, "version", "")), tuple(stats), tuple(getattr(reader, "items", ()) or ()))
+                str(getattr(reader, "version", "")), tuple(stats), items)
 
     def _close_unused_readers(self, data: dict) -> None:
         for reader in [data.get("team"), *(data.get("imported") or [])]:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 
+import pytest
+
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from pptx_finder import health
 from pptx_finder.materials import MaterialLibrary
@@ -337,3 +340,91 @@ def test_health_index_diagnostics_load_off_ui_thread(qtbot, tmp_path, monkeypatc
     win._switch_page("health")
     qtbot.waitUntil(lambda: not getattr(win, "_health_stats_inflight", False), timeout=4000)
     assert "7 份 PPT" in got[n], "再次进入先用上次的数字，不闪「正在统计」"
+
+
+# ---------------------------------------------------------------- 审查补丁（r2 交叉审查 P2 ×3）
+
+@pytest.mark.parametrize("dpr", [1.25, 1.5, 2.25])
+def test_aurora_partial_repaint_matches_full_paint_at_fractional_dpr(qtbot, dpr):
+    """125% / 150% / 225% 缩放：缓存贴图的局部重绘与直接整窗绘制逐像素一致（不能有取整偏移）。"""
+    from PySide6.QtCore import QRect, QRectF
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+    from pptx_finder.ui.aurora_bg import paint_aurora
+    tok = theme.tok("aurora")
+    w = AuroraCentral(_Win(tok))
+    qtbot.addWidget(w)
+    w.resize(401, 303)
+    size = (math.ceil(401 * dpr), math.ceil(303 * dpr))
+
+    def blank():
+        pm = QPixmap(*size)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QColor("#ff00ff"))
+        return pm
+    ref = blank()
+    p = QPainter(ref)
+    p.setRenderHint(QPainter.Antialiasing)
+    paint_aurora(p, QRectF(0, 0, 401, 303), tok)
+    p.end()
+    ref_img = ref.toImage()
+    full = blank()
+    p = QPainter(full)
+    w._paint_cached(p, tok)                          # 第一次：按目标像素比建缓存
+    p.end()
+    assert w._cache.devicePixelRatio() == dpr
+    # 逻辑边界落在半个物理像素上时，最后一列/行只被部分覆盖，属于窗口边缘之外，不比
+    inner_w, inner_h = math.floor(401 * dpr), math.floor(303 * dpr)
+    full_img = full.toImage()
+    assert sum(1 for yy in range(0, inner_h, 3) for xx in range(0, inner_w, 3)
+               if full_img.pixel(xx, yy) != ref_img.pixel(xx, yy)) == 0
+    for x, y, rw, rh in ((37, 41, 123, 97), (1, 1, 7, 5), (200, 150, 201, 153)):
+        part = blank()
+        p = QPainter(part)
+        p.setClipRect(QRect(x, y, rw, rh))           # 模拟脏区重绘
+        w._paint_cached(p, tok)
+        p.end()
+        img = part.toImage()
+        x0, y0 = math.ceil(x * dpr), math.ceil(y * dpr)
+        x1, y1 = math.floor((x + rw) * dpr), math.floor((y + rh) * dpr)
+        bad = sum(1 for yy in range(y0, y1) for xx in range(x0, x1)
+                  if img.pixel(xx, yy) != ref_img.pixel(xx, yy))
+        assert bad == 0, f"局部 {x},{y},{rw},{rh} 有 {bad} 个像素与整窗绘制不同"
+
+
+def test_health_vault_card_redraw_is_idempotent(qtbot, monkeypatch):
+    """换肤复用旧统计后，在途统计又回来：卡片里只留一组（新的）数字。"""
+    monkeypatch.setattr(hw, "_vault_health_off_ui", lambda: {"available": False})
+    win, _ = _health(qtbot, _Scanner())
+    qtbot.waitUntil(lambda: getattr(win, "_vault_payload", None) is not None and not win._scan_tasks,
+                    timeout=4000)
+    old = {"available": True, "vault_bytes": 1024, "docs": 2}
+    new = {"available": True, "vault_bytes": 4096, "docs": 3}
+    from PySide6.QtWidgets import QApplication
+    win._vault_payload = old
+    win.set_theme({"win": "#000000"})       # 复用旧统计
+    QApplication.processEvents()            # 占位标签已被 deleteLater 真正销毁
+    win._on_vault_probed(new)               # 在途统计到达，必须换成新数字
+    QApplication.processEvents()
+    win._on_vault_probed(new)               # 重复到达
+    QApplication.processEvents()
+    qtbot.wait(50)
+    texts = [lbl.text() for lbl in win.findChildren(QLabel) if "版本库当前占用" in lbl.text()]
+    assert len(texts) == 1 and "受管文档 3 份" in texts[0], texts
+    assert not any("正在统计版本库占用" in lbl.text() for lbl in win.findChildren(QLabel)
+                   if lbl.parent() is not None and lbl.isVisibleTo(win))
+
+
+def test_material_signature_covers_legacy_per_item_previews(tmp_path):
+    """旧格式团队包的缩略图来自每条素材各自的 preview.png：换图必须让签名变化。"""
+    from types import SimpleNamespace
+    lib = MaterialLibrary(tmp_path / "lib")
+    item = SimpleNamespace(id="p1")
+    folder = lib.folder(mt.mat.pack_item_id(mt.team_materials.PACK, "p1"))
+    folder.mkdir(parents=True)
+    (folder / "preview.png").write_bytes(b"a" * 10)
+    reader = SimpleNamespace(folder=tmp_path / "pack", source="team", version="1", items=[item],
+                             pptx=tmp_path / "none.pptx", _thumbs_path=tmp_path / "none.zip", _library=lib)
+    before = mt.MaterialTabWidget._reader_sig(reader)
+    assert before == mt.MaterialTabWidget._reader_sig(reader)
+    (folder / "preview.png").write_bytes(b"b" * 20)
+    assert mt.MaterialTabWidget._reader_sig(reader) != before
