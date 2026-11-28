@@ -946,6 +946,7 @@ class MainWindow(QMainWindow):
     _INVENTORY_DIRS_MAX = 20_000   # 脏目录集合上限；溢出即放弃增量，交给下次完整扫描
     _INVENTORY_DIRS_PER_ROUND = 300  # 每轮最多对账多少个目录（有界后台任务）
     _HOT_WRITE_DEBOUNCE_MS = 1000    # 热层落盘防抖：存盘风暴合成一次写
+    _HOT_METADATA_DEBOUNCE_MS = 30_000  # 已可搜的普通文件，仅大小/时间变化合并刷新
     _HOT_FOLD_MIN_ENTRIES = 2000     # 没有脏目录时，热层攒到这么多也开一轮并入增量层
     # 脏目录溢出后补一次全盘校准，但离上次完整扫描至少隔这么久。v2.0.3 及以前
     # 溢出就立刻重扫：一轮全盘扫描要 8 分钟，这期间临时目录、浏览器缓存照样在变，
@@ -3370,13 +3371,22 @@ class MainWindow(QMainWindow):
         """流水账/目录监听逐条报上来的新文件路径（主线程槽，每条 O(1)）。"""
         if not self._index_all_files_enabled or self._closing:
             return
+        urgent = False
+        received = False
         for path in paths or ():
-            self._hot_names.note(str(path))
-        if not self._hot_write_timer.isActive():
+            path = str(path)
+            received = True
+            unpublished = self._hot_names.note(path)
+            urgent = urgent or unpublished or os.path.splitext(path)[1].lower() in SUPPORTED_EXTS
+        if not received:
+            return
+        delay = (max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5)
+                 if urgent else self._HOT_METADATA_DEBOUNCE_MS)
+        if (not self._hot_write_timer.isActive()
+                or self._hot_write_timer.remainingTime() > delay):
             # 热层越大一次写越久（每条要 stat）：几百条 1 秒，2 万条放宽到 4 秒，
             # churn 再凶也不会让后台一直在重写
-            self._hot_write_timer.setInterval(
-                max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5))
+            self._hot_write_timer.setInterval(delay)
             self._hot_write_timer.start()
 
     def _write_hot_layer(self) -> None:
@@ -3388,24 +3398,30 @@ class MainWindow(QMainWindow):
         self._hot_write_inflight = True
         self._hot_write_again = False
         snap = self._hot_names.snapshot()
-        task = BackgroundTask(lambda snap=snap: hot_names.write_hot_layer(snap), "hot-names")
+        self._hot_write_snapshot = snap
+        task = BackgroundTask(lambda snap=snap: hot_names.refresh_hot_layer(snap), "hot-names")
         self._bg_tasks.append(task)
         task.done.connect(self._on_hot_written)
         task.finished.connect(lambda task=task: self._finish_hot_write(task))
         task.start()
 
     def _on_hot_written(self, result) -> None:
+        snapshot = getattr(self, "_hot_write_snapshot", ())
         # BackgroundTask 出异常时回 None：写失败要自己重试，否则没有新事件就再也不写
         if result is None:
             self._hot_write_failures += 1
             self._hot_write_again = True
         else:
             self._hot_write_failures = 0
-            if self._all_files_scope():
+            if self._hot_names.mark_written(snapshot, result.missing):
+                # A missing path was recreated while stat/publication ran.
+                self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
+            if result.changed and self._all_files_scope():
                 self._after_name_index_update()
 
     def _finish_hot_write(self, task) -> None:
         self._hot_write_inflight = False
+        self._hot_write_snapshot = ()
         if task in self._bg_tasks:
             self._bg_tasks.remove(task)
         if self._hot_write_again and not self._closing:
