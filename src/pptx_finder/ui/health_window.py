@@ -479,9 +479,15 @@ class HealthWindow(QWidget):
     # ---------- 版本库占用（异步填充：要遍历整个版本库目录，不能阻塞体检渲染） ----------
     def _vault_card(self) -> QFrame:
         w, lay = self._card("版本库占用")
-        self._vault_lines = lay
+        # 占用明细单独放一个子布局：结果来了先清空再画，重复到达（换肤复用缓存后
+        # 在途统计又回来）也只留一组数字
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        lay.addLayout(body)
+        self._vault_lines = body
         self._vault_placeholder = self._muted("正在统计版本库占用…")
-        lay.addWidget(self._vault_placeholder)
+        body.addWidget(self._vault_placeholder)
         return w
 
     def _start_vault_probe(self) -> None:
@@ -503,7 +509,10 @@ class HealthWindow(QWidget):
         lay = getattr(self, "_vault_lines", None)
         if lay is None or not _qt_is_valid(getattr(self, "_vault_placeholder", None)):
             return
-        self._vault_placeholder.setParent(None)
+        try:
+            self._clear(lay)       # 幂等：清掉占位和上一组数字再画
+        except RuntimeError:       # 卡片已随重新渲染销毁
+            return
         if not isinstance(payload, dict) or not payload.get("available"):
             lay.addWidget(self._muted("未开启版本管理，或版本库尚未建立。"))
             return
