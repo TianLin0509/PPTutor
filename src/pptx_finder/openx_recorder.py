@@ -48,8 +48,6 @@ TEMP_PREFIX = "pptdoctor-openx-"
 STALE_TEMP_SEC = 6 * 3600
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_LOCK = threading.Lock()
-_RUNNING_PIDS: set[int] = set()
 
 
 def _is_frozen() -> bool:
@@ -772,9 +770,6 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
             creationflags=_CREATE_NO_WINDOW,
         )
         browser_pid = proc.pid or 0
-        with _LOCK:
-            if browser_pid:
-                _RUNNING_PIDS.add(browser_pid)
         if browser_pid and process_callback is not None:
             process_callback(proc, True)
 
@@ -998,8 +993,6 @@ def default_run_session(target: dict, *, timeout_sec: float = DEFAULT_TIMEOUT_SE
             # A completed child no longer owns this PID; do not target a reused PID.
             if proc is not None and proc.poll() is None:
                 _kill_pid_tree(browser_pid)
-            with _LOCK:
-                _RUNNING_PIDS.discard(browser_pid)
             if process_callback is not None:
                 process_callback(proc, False)
         for _ in range(5):

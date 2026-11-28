@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -1882,6 +1883,11 @@ class SettingsDialog(QDialog):
                 f"db={dbp.stat().st_size if dbp.exists() else 0} bytes "
                 f"wal={walp.stat().st_size if walp.exists() else 0} bytes"
             )
+        except sqlite3.OperationalError as exc:
+            if not Path(db_path()).is_file() or 'no such table' in str(exc).lower():
+                lines.append('index: 索引尚未建立，建立索引后刷新查看')
+            else:
+                lines.append(f"index: unavailable ({type(exc).__name__}: {exc})")
         except Exception as exc:  # noqa: BLE001
             lines.append(f"index: unavailable ({type(exc).__name__}: {exc})")
         lazy_state = getattr(self._mgr, "is_initialized", None)

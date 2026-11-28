@@ -1104,8 +1104,22 @@ class VersionManager:
 
     def list_versions_details(self, path: str, limit: int | None = None) -> list[dict]:
         with self._detail_connection() as conn:
-            doc_id = self._doc_id_for_path_on_conn(conn, path)
-            return self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
+            # The path and its version list must observe the same WAL snapshot.
+            # Injected connections may already belong to a caller's transaction.
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute('BEGIN')
+            try:
+                doc_id = self._doc_id_for_path_on_conn(conn, path)
+                result = self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
+            except BaseException:
+                if own_transaction:
+                    conn.rollback()
+                raise
+            else:
+                if own_transaction:
+                    conn.commit()
+                return result
 
     def list_versions_by_doc(self, doc_id: str):
         with self._lock:
