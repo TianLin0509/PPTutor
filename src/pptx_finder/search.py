@@ -932,15 +932,15 @@ def search_names(store, query: str, *, limit: int = 200,
     explicit_sort = bool(keys and keys[0] != "relevance")
 
     # Later stores (the live overlay) replace older metadata/name state even if
-    # the new name no longer matches the query.  Build only the small suffix
-    # override sets; never materialize the 2M-entry main index.
-    suffix_overrides: list[set[str]] = [set() for _ in stores]
-    running: set[str] = set()
+    # the new name no longer matches the query. Reuse compact exact membership
+    # indices; copying their full paths into suffix sets defeats the memory bound.
+    suffix_overrides = [() for _ in stores]
+    running = ()
     for pos in range(len(stores) - 1, -1, -1):
-        suffix_overrides[pos] = set(running)
+        suffix_overrides[pos] = running
         if pos > 0:
             st = stores[pos]
-            running.update(st.path_keys())
+            running = (*running, st.path_keys())
 
     def row_from(st, i):
         path, name, size, mtime, is_dir = st.entry(i)
@@ -971,7 +971,7 @@ def search_names(store, query: str, *, limit: int = 200,
                 if row is None:
                     continue
                 path_key = os.path.normcase(row[0])
-                if path_key in suffix_overrides[pos]:
+                if any(path_key in index for index in suffix_overrides[pos]):
                     continue
                 yield row
 
