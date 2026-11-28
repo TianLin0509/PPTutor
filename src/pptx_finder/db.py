@@ -77,6 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
 -- 代价是盘点写入 +41%、库体积 +19%。再加一条 (status, lower(ext)) 只多换 10ms，
 -- 却让写入再慢 78%，不值——故只保留这一条。
 CREATE INDEX IF NOT EXISTS idx_files_ext_status ON files(lower(ext), status);
+CREATE INDEX IF NOT EXISTS idx_files_ext_mtime ON files(lower(ext), mtime DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS file_names_fts USING fts5(
   content, file_id UNINDEXED
 );
