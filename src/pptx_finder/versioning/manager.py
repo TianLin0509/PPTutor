@@ -8,9 +8,10 @@ import shutil
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
-from .. import actions, renderer
+from .. import actions, renderer, db as search_db
 from ..config import (
     PPTX_EXT,
     get_version_keep_per_doc,
@@ -174,6 +175,11 @@ class VersionManager:
         else:
             self._read_conn = conn
         self._lock = threading.RLock()
+        # Detail queries own read-only connections and need no snapshot lock.
+        # Only a vault relocation must wait until these handles are released.
+        self._detail_condition = threading.Condition()
+        self._detail_readers = 0
+        self._detail_relocating = False
         # Covers the complete stable-copy -> metadata/artifact commit window.
         # A vault location move must not relocate ``_tmp`` between those two
         # phases or one ordinary PowerPoint save can be lost mid-migration.
@@ -348,12 +354,18 @@ class VersionManager:
 
     def _measure_storage_locked(self):
         result = capacity.usage()
+        self._cache_storage_measurement(result)
+        return result
+
+    def _cache_storage_measurement(self, result):
         root = Path(result['directory'])
         self._storage_cache_root = str(root)
-        self._storage_data_bytes = max(0, result['saved_bytes'] - capacity.db_bytes(root))
+        database_bytes = result.get('database_bytes')
+        if database_bytes is None:
+            database_bytes = capacity.db_bytes(root)
+        self._storage_data_bytes = max(0, result['saved_bytes'] - database_bytes)
         self._storage_measured_at = time.monotonic()
         self._storage_data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
-        return result
 
     def _storage_cache_stale(self):
         return (self._storage_data_bytes is None
@@ -470,7 +482,7 @@ class VersionManager:
         hygiene_before = vault.maintain_db(self._conn)
         state = self._measure_storage()
         limit = int(get_vault_max_mb()) * 1024**2
-        relevant = vault.budget_relevant_bytes()
+        relevant = state['budget_relevant_bytes']
         # DB/WAL and retained migration material now consume capacity too.
         fixed = max(0, state['saved_bytes'] - relevant)
         budget = max(1, limit-fixed) if limit else 0
@@ -479,9 +491,21 @@ class VersionManager:
                       'reason': 'database_maintenance_failed'}
         else:
             result = vault.enforce_size_budget(self._conn, max_bytes=budget,
+                                              measured_bytes=relevant,
                                               preserve_version_ids=preserve_version_ids)
         hygiene = vault.maintain_db(self._conn)
-        state = self._measure_storage()
+        if result.get('gc') is not None or result['evicted_versions']:
+            # GC can partly succeed even when it reports an error. Re-read the
+            # physical result before reporting capacity or accepting a capture.
+            state = self._measure_storage()
+        else:
+            # Only SQLite changed: refresh its three root files rather than
+            # walking every immutable object and migration backup again.
+            database_bytes = capacity.db_bytes(Path(state['directory']))
+            state['saved_bytes'] += database_bytes-state['database_bytes']
+            state['database_bytes'] = database_bytes
+            state['total_bytes'] = state['saved_bytes']+state['temporary_bytes']
+            self._cache_storage_measurement(state)
         blocked = bool(limit and state['saved_bytes'] >= limit)
         if blocked:
             self._capacity_error(state['saved_bytes'], limit)
@@ -809,6 +833,46 @@ class VersionManager:
             yield path
 
     # ---------- Queries ----------
+    @contextmanager
+    def _detail_connection(self):
+        if self._db_path is None:
+            # Injected/in-memory connections cannot be independently reopened.
+            with self._lock:
+                yield self._conn
+            return
+        with self._detail_condition:
+            while self._detail_relocating:
+                self._detail_condition.wait()
+            path = self._db_path
+            self._detail_readers += 1
+        conn = None
+        try:
+            conn = search_db.connect_readonly(path)
+            conn.isolation_level = None
+            yield conn
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            finally:
+                with self._detail_condition:
+                    self._detail_readers -= 1
+                    if not self._detail_readers:
+                        self._detail_condition.notify_all()
+
+    @contextmanager
+    def _detail_relocation(self):
+        with self._detail_condition:
+            self._detail_relocating = True
+            while self._detail_readers:
+                self._detail_condition.wait()
+        try:
+            yield
+        finally:
+            with self._detail_condition:
+                self._detail_relocating = False
+                self._detail_condition.notify_all()
+
     @staticmethod
     def _open_vault_connections(db_file: Path):
         """Open and validate the writer/UI-reader pair for one vault."""
@@ -882,7 +946,7 @@ class VersionManager:
 
         with self._vault_maintenance_lock:
             with self._vault_location_lock:
-                with self._lock:
+                with self._lock, self._detail_relocation():
                     new_db = destination / "versions.db"
                     new_writer, new_reader = self._open_vault_connections(new_db)
                     try:
@@ -914,7 +978,7 @@ class VersionManager:
 
         with self._vault_maintenance_lock:
             with self._vault_location_lock:
-                with self._lock:
+                with self._lock, self._detail_relocation():
                     connections_closed = False
 
                     def _close_before_source_move() -> None:
@@ -998,15 +1062,8 @@ class VersionManager:
 
     def summary_stats(self) -> dict[str, int]:
         """Thread-safe KPI snapshot for dashboards and status surfaces."""
-        with self._lock:
-            if self._db_path is None:
-                return store.summary_stats(self._conn)
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                return store.summary_stats(conn)
-            finally:
-                conn.close()
+        with self._detail_connection() as conn:
+            return store.summary_stats(conn)
 
     def preview_ghost_cleanup(self) -> dict:
         """Return the current manual-cleanup impact without racing a snapshot."""
@@ -1029,15 +1086,8 @@ class VersionManager:
                     return vault.reap_ghost_docs(self._conn, dry_run=False)
 
     def list_docs_details(self) -> list[dict]:
-        with self._lock:
-            if self._db_path is None:
-                return list(store.list_docs(self._conn))
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                return list(store.list_docs(conn))
-            finally:
-                conn.close()
+        with self._detail_connection() as conn:
+            return list(store.list_docs(conn))
 
     def get_doc(self, doc_id: str):
         with self._lock:
@@ -1053,32 +1103,17 @@ class VersionManager:
             return self._effective_versions_on_conn(self._read_conn, doc_id)
 
     def list_versions_details(self, path: str, limit: int | None = None) -> list[dict]:
-        with self._lock:
-            if self._db_path is None:
-                doc_id = self._doc_id_for_path_on_conn(self._conn, path)
-                return self._list_versions_by_doc_details_on_conn(self._conn, doc_id, limit)
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                doc_id = self._doc_id_for_path_on_conn(conn, path)
-                return self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
-            finally:
-                conn.close()
+        with self._detail_connection() as conn:
+            doc_id = self._doc_id_for_path_on_conn(conn, path)
+            return self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
 
     def list_versions_by_doc(self, doc_id: str):
         with self._lock:
             return self._effective_versions_on_conn(self._read_conn, doc_id)
 
     def list_versions_by_doc_details(self, doc_id: str, limit: int | None = None) -> list[dict]:
-        with self._lock:
-            if self._db_path is None:
-                return self._list_versions_by_doc_details_on_conn(self._conn, doc_id, limit)
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                return self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
-            finally:
-                conn.close()
+        with self._detail_connection() as conn:
+            return self._list_versions_by_doc_details_on_conn(conn, doc_id, limit)
 
     @classmethod
     def _list_versions_by_doc_details_on_conn(cls, conn, doc_id: str, limit: int | None) -> list[dict]:
@@ -1309,15 +1344,8 @@ class VersionManager:
         match = build_fts_match_exact(query)
         if not match:
             return {"query": query, "total": 0, "rows": []}
-        with self._lock:
-            if self._db_path is None:
-                return self._search_history_details_on_conn(self._conn, query, match, limit)
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                return self._search_history_details_on_conn(conn, query, match, limit)
-            finally:
-                conn.close()
+        with self._detail_connection() as conn:
+            return self._search_history_details_on_conn(conn, query, match, limit)
 
     @staticmethod
     def _search_history_details_on_conn(conn, query: str, match: str, limit: int) -> dict:
@@ -1328,14 +1356,20 @@ class VersionManager:
             ).fetchone()[0])
             rows = conn.execute(
                 """
-                SELECT f.doc_id, f.version_id, f.page_no, d.path AS doc_path,
-                       v.ts AS ts, v.health AS health, v.health_error AS health_error
-                FROM version_pages_fts AS f
-                LEFT JOIN managed_docs AS d ON d.doc_id = f.doc_id
-                LEFT JOIN versions AS v ON v.version_id = f.version_id
-                WHERE version_pages_fts MATCH ?
-                ORDER BY v.ts DESC, f.rowid DESC
-                LIMIT ?
+                WITH newest AS MATERIALIZED (
+                    SELECT f.rowid AS hit_rowid, f.doc_id, f.version_id, f.page_no,
+                           v.ts AS ts, v.health AS health, v.health_error AS health_error
+                    FROM version_pages_fts AS f
+                    LEFT JOIN versions AS v ON v.version_id = f.version_id
+                    WHERE version_pages_fts MATCH ?
+                    ORDER BY v.ts DESC, f.rowid DESC
+                    LIMIT ?
+                )
+                SELECT n.doc_id, n.version_id, n.page_no, d.path AS doc_path,
+                       n.ts, n.health, n.health_error
+                FROM newest AS n
+                LEFT JOIN managed_docs AS d ON d.doc_id = n.doc_id
+                ORDER BY n.ts DESC, n.hit_rowid DESC
                 """,
                 (match, int(limit)),
             ).fetchall()
