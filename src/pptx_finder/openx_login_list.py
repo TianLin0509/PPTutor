@@ -208,8 +208,8 @@ class LoginLister:
         return openx_recorder.is_active()
 
     def clear(self) -> None:
-        with self._lock:
-            self._fail_until = 0.0
+        # 不拿锁：界面线程（手动检查）调它，后台正开着浏览器（锁内最长约 60 秒）时也不能卡界面；单次赋值是原子的
+        self._fail_until = 0.0
 
     def get(self, project_id: int) -> dict | None:
         """{"records": [...], "details": {release_id: by_id 数据}}；查不到回 None（原因在 last_reason）。"""

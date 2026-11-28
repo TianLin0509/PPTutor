@@ -292,3 +292,22 @@ def test_offline_never_opens_edge():
     with pytest.raises(openx_source.OpenxUnavailable) as e:
         ix.releases()
     assert e.value.auth is False
+
+
+def test_manual_check_does_not_wait_for_running_edge_session():
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def slow(js):
+        started.set()
+        release.wait(5)
+        return {"ok": False, "reason": "x"}
+    lister = openx_login_list.LoginLister([8214], run=slow, active=lambda: True)
+    th = threading.Thread(target=lister.get, args=(8214,))
+    th.start()
+    assert started.wait(2)
+    done = threading.Event()
+    threading.Thread(target=lambda: (lister.clear(), done.set())).start()
+    assert done.wait(0.5)            # 界面线程调 clear 不被浏览器会话卡住
+    release.set()
+    th.join(5)
