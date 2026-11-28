@@ -39,7 +39,7 @@ def _json(path, value):
 
 def seed(image, workdir, *, progress=lambda *a, **kw: None):
     from . import imgtext, imgtext_ocr
-    from .imgtext_assist_render import font_path, measure_ink
+    from .imgtext_assist_render import font_path, measure_ink, vertical_orientation
     start = time.monotonic()
     image, workdir = Path(image), Path(workdir)
     if not image.is_file():
@@ -87,6 +87,7 @@ def seed(image, workdir, *, progress=lambda *a, **kw: None):
         h, w = tight[3] - tight[1], tight[2] - tight[0]
         if coverage > imgtext.MAX_INK_COVERAGE:
             reasons.append("文字区可能含色块或图案")
+        orientation = vertical_orientation(pil_image, tight, text, background)
         if len(text) >= 2 and w < h * imgtext.MIN_ASPECT_RATIO:
             reasons.append("可能是竖排或误并文字")
         size = imgtext.fit_point_size(text, h, w, pt_per_px)
@@ -102,6 +103,8 @@ def seed(image, workdir, *, progress=lambda *a, **kw: None):
               "bold": False, "color": "#%02X%02X%02X" % ink,
               "seed_confidence": score, "candidateStatus": "needs_confirmation" if reasons else "ready",
               "reviewReasons": reasons}
+        if orientation:
+            el["orientation"] = orientation
         result["elements"].append(el)
         runs.append(run)
     _settle_overlaps(result["elements"], runs, pt_per_px)

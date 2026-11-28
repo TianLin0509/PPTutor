@@ -176,3 +176,50 @@ def test_seed_drops_a_duplicate_detection_of_the_same_pixels(tmp_path, monkeypat
             {"text": "第一行", "box": [18, whole[1], 80, whole[3]], "score": 0.97}]
     elements = _tight_lines(tmp_path, monkeypatch, pitch=60, rows=rows)
     assert [e["text"] for e in elements] == ["第一行文字密集排版"]
+
+
+def _turned_label(text, angle, size=22):
+    from pptx_finder.imgtext_assist_render import font_path as fp
+    font = ImageFont.truetype(str(fp()[0]), size)
+    b = font.getbbox(text)
+    flat = Image.new("RGB", (b[2] - b[0] + 8, b[3] - b[1] + 8), "white")
+    ImageDraw.Draw(flat).text((4 - b[0], 4 - b[1]), text, fill="black", font=font)
+    return flat.rotate(angle, expand=True, fillcolor="white")
+
+
+@pytest.mark.parametrize("angle, expected", [(90, "rot270"), (-90, "rot90")])
+def test_turned_axis_title_is_typed_as_one_turned_line(angle, expected):
+    from pptx_finder.imgtext_assist_render import vertical_orientation
+    image = _turned_label("AIME 准确率(log)", angle)
+    box = [0, 0, image.width, image.height]
+    assert vertical_orientation(image, box, "AIME 准确率(log)", (255, 255, 255)) == expected
+
+
+def test_stacked_chinese_column_stays_stacked():
+    from pptx_finder.imgtext_assist_render import vertical_orientation
+    image = Image.new("RGB", (40, 100), "white")
+    font = ImageFont.truetype(str(font_path()[0]), 30)
+    draw = ImageDraw.Draw(image)
+    draw.text((5, 5), "频", fill="black", font=font)
+    draw.text((5, 50), "点", fill="black", font=font)
+    assert vertical_orientation(image, [0, 0, 40, 100], "频点", (255, 255, 255)) == "stack"
+    assert vertical_orientation(image, [0, 0, 40, 30], "频点", (255, 255, 255)) is None
+
+
+def test_turned_line_shape_is_rotated_about_the_ink_centre():
+    import re as _re
+    from pptx_finder.imgtext_assist_render import _text, layout
+    doc = {"font": "Microsoft YaHei", "elements": [
+        {"id": "s1", "type": "text", "bbox": [100, 50, 122, 250], "text": "AIME 准确率(log)",
+         "color": "#202020", "bold": False, "orientation": "rot270"}]}
+    (e,), _ = layout(doc)
+    assert e["rotation"] == 270 and len(e["lines"]) == 1
+    xml = _text(10, e, 6350)
+    rot, x, y, cx, cy = map(int, _re.search(
+        r'<a:xfrm rot="(\d+)"><a:off x="(-?\d+)" y="(-?\d+)"/><a:ext cx="(\d+)" cy="(\d+)"/>', xml).groups())
+    assert rot == 16200000
+    # The turned box must straddle the source ink column and its long side must match the column height.
+    centre_x, centre_y = (x + cx / 2) / 6350, (y + cy / 2) / 6350
+    assert abs(centre_y - 150) <= 2
+    assert 100 - 15 <= centre_x <= 122 + 15
+    assert abs(cx / 6350 - 202) <= 2
