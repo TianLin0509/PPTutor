@@ -41,6 +41,9 @@ PAGES_URLS = {
 }
 ALLOWED_HOST = "openx.huawei.com"
 RELEASE_PREFIX = "ppt-doctor-update-"
+_PD_VERSION = re.compile(r"ppt-doctor-(?:update|ocr|formula|materials)-\d+\.\d+\.\d+")
+# 多项目查询的第一轮只走匿名（Pages / 接口），不借 Edge 登录；全部没查到才第二轮借登录（审查 P1-2）。
+_NO_LOGIN = threading.local()
 
 LIST_TIMEOUT = 5.0          # 公司实测列表约 2 秒
 LIST_TTL = 10 * 60
@@ -247,7 +250,7 @@ class OpenxIndex:
         try:
             return self._fetch_anon(timeout)
         except Exception as e:  # noqa: BLE001
-            if not _is_auth(e) or self._login is None:
+            if not _is_auth(e) or self._login is None or getattr(_NO_LOGIN, "on", False):
                 raise
             # 2026-11-28 晚：by_id 匿名也要登录了 → 借本机 Edge 登录查（与 AI HUB-H R63 一致）
             got = self._login.get(self.project_id)
@@ -271,15 +274,26 @@ class OpenxIndex:
         rels = doc.get("releases") if isinstance(doc, dict) else None
         if not isinstance(rels, list) or str(doc.get("projectId")) != str(self.project_id):
             raise OpenxUnavailable("内源 Pages 版本索引格式不对")
-        recs = []
+        if len(raw) >= 8 * 1024 * 1024:
+            raise OpenxUnavailable("内源 Pages 版本索引过大")
+        # 先整份校验、再写缓存：被拒的文档不留半截附件缓存给接口路（审查 P1-3）
+        recs, pkgs, seen = [], [], set()
         for r in rels:
-            if not isinstance(r, dict) or r.get("id") is None or not r.get("version"):
+            if not isinstance(r, dict) or not r.get("version"):
                 continue
-            rec = {"id": r["id"], "version": str(r["version"]), "releaseTime": str(r.get("time") or "")}
-            self._store_files(rec, {"version": rec["version"], "binaryPackages": r.get("binaryPackages") or []})
-            recs.append(rec)
-        if not any(str(r["version"]).startswith("ppt-doctor-") for r in recs):
+            rid = r.get("id")
+            if isinstance(rid, bool) or not re.fullmatch(r"[1-9]\d{0,11}", str(rid if rid is not None else "")):
+                continue
+            rid = int(rid)
+            if rid in seen:
+                continue
+            seen.add(rid)
+            recs.append({"id": rid, "version": str(r["version"]), "releaseTime": str(r.get("time") or "")})
+            pkgs.append(r.get("binaryPackages") or [])
+        if not any(_PD_VERSION.fullmatch(r["version"]) for r in recs):
             raise OpenxUnavailable("内源 Pages 版本索引里没有 PPT Doctor 的版本")
+        for rec, pk in zip(recs, pkgs):
+            self._store_files(rec, {"version": rec["version"], "binaryPackages": pk})
         return recs
 
     def _fetch_anon(self, timeout: float) -> list:
@@ -319,6 +333,10 @@ class OpenxIndex:
             recs = self._fetch_records(timeout)
         except Exception as e:  # noqa: BLE001 公司外多半 DNS 失败 / 超时
             auth = _is_auth(e)
+            if auth and self._login is not None and getattr(_NO_LOGIN, "on", False):
+                err = OpenxUnavailable(str(e)[:160])   # 只是第一轮跳过了借登录：不记「连不上」，第二轮还要借登录查
+                err.auth = True
+                raise err from e
             with self._lock:
                 self._down_until = self._clock() + UNREACHABLE_TTL
                 self._down_auth = auth
@@ -336,6 +354,8 @@ class OpenxIndex:
         """用户手动检查时立刻重连，不等 5 分钟「连不上」缓存过期（与 AI HUB-H clearDown 一致）。"""
         with self._lock:
             self._down_until = 0.0
+            self._list = None       # 手动检查 / 重试：重读 Pages，不吃 10 分钟旧列表（审查 P1-1）
+            self._list_at = 0.0
         if self._login is not None:
             self._login.clear()
 
@@ -463,14 +483,23 @@ class MultiIndex:
     def latest_file(self, name: str, timeout: float = LIST_TIMEOUT,
                     prefix: str = RELEASE_PREFIX) -> tuple[str, str]:
         best, errors = None, []
-        for idx in self.indexes:
+        for no_login in (True, False):
+            _NO_LOGIN.on = no_login
             try:
-                url, ver = idx.latest_file(name, timeout, prefix)
-            except OpenxUnavailable as e:
-                errors.append(str(e))
-                continue
-            if best is None or _ver_key(ver) > _ver_key(best[1]):
-                best = (url, ver)
+                for idx in self.indexes:
+                    try:
+                        url, ver = idx.latest_file(name, timeout, prefix)
+                    except OpenxUnavailable as e:
+                        errors.append(str(e))
+                        continue
+                    if best is None or _ver_key(ver) > _ver_key(best[1]):
+                        best = (url, ver)
+                    if prefix != RELEASE_PREFIX:
+                        break       # 组件只发在 8214（排第一）：命中就不再白读 7938 的整份索引
+            finally:
+                _NO_LOGIN.on = False
+            if best is not None:
+                break
         if best is None:
             raise OpenxUnavailable(errors[0] if errors else "内源上还没有 PPT Doctor 更新")
         return best

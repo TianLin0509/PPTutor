@@ -113,3 +113,91 @@ def test_pages_offline_does_not_wait_for_api_again():
 def test_module_index_reads_pages_for_both_projects():
     urls = [ix.pages_url for ix in openx_source.INDEX.indexes]
     assert urls == [openx_source.PAGES_URLS[8214], openx_source.PAGES_URLS[7938]]
+
+
+# ---- 审查补测（Antigravity 12-04：P1-1 / P1-2 / P1-3）----
+class _Lister:
+    def __init__(self):
+        self.calls = []
+        self.last_reason = "x"
+
+    def get(self, pid):
+        self.calls.append(pid)
+        return None
+
+    def clear(self):
+        pass
+
+
+class _Multi:
+    """一个 opener 同时伺候两个项目的 Pages：pages 是 {url: doc | "404"}。"""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+
+    def open(self, req, timeout=None):
+        url = req.full_url
+        self.calls.append(url)
+        got = self.pages.get(url)
+        if isinstance(got, dict):
+            return _Resp(json.dumps(got).encode())
+        if got == "404":
+            raise urllib.error.HTTPError(url, 404, "x", {"Content-Type": "text/html"}, io.BytesIO(b"<html/>"))
+        return _Resp(json.dumps({"code": 401, "message": "登录状态过期或未登录", "data": ""}).encode())
+
+
+def _two(pages, lister):
+    op = _Multi(pages)
+    return op, openx_source.MultiIndex([
+        openx_source.OpenxIndex(api=API, opener=op, project_id=pid, index_id=iid, login_lister=lister,
+                                pages_url=openx_source.PAGES_URLS[pid])
+        for pid, iid in ((8214, 12826), (7938, 12787))])
+
+
+def test_8214_pages_hit_never_opens_edge_even_if_7938_pages_broken():
+    lister = _Lister()
+    op, mi = _two({openx_source.PAGES_URLS[8214]: _doc(), openx_source.PAGES_URLS[7938]: "404"}, lister)
+    assert openx_source.component_manifest_url("ocr", index=mi) == F + "c.json"
+    url, ver = mi.latest_file("manifest.json")
+    assert ver == "2.1.23" and lister.calls == []
+    assert openx_source.PAGES_URLS[7938] in op.calls     # 程序更新仍看了 7938，只是没起 Edge
+
+
+def test_component_hit_in_8214_does_not_read_7938():
+    lister = _Lister()
+    op, mi = _two({openx_source.PAGES_URLS[8214]: _doc(), openx_source.PAGES_URLS[7938]: _doc(7938)}, lister)
+    openx_source.component_manifest_url("ocr", index=mi)
+    assert openx_source.PAGES_URLS[7938] not in op.calls
+
+
+def test_all_anonymous_fail_then_second_round_borrows_login():
+    lister = _Lister()
+    _op, mi = _two({}, lister)
+    try:
+        mi.latest_file("manifest.json")
+    except openx_source.OpenxUnavailable:
+        pass
+    assert sorted(lister.calls) == [7938, 8214]
+
+
+def test_rejected_pages_does_not_poison_cache():
+    bad = _doc(releases=[{"id": 12893, "version": "ppt-doctor-2.1.23", "binaryPackages": []},
+                         {"id": [], "version": "ppt-doctor-update-9.9.9", "binaryPackages": []}])
+    ix = _ix(Opener(bad))
+    try:
+        ix.releases()
+    except openx_source.OpenxUnavailable:
+        pass
+    assert ix._details == {} and ix._pkg_meta == {}
+
+
+def test_manual_check_rereads_pages():
+    op = Opener(_doc())
+    ix = _ix(op)
+    ix.releases()
+    ix.releases()
+    assert op.calls.count(PAGES) == 1
+    ix.clear_down()
+    ix.releases()
+    assert op.calls.count(PAGES) == 2
