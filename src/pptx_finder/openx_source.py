@@ -484,6 +484,7 @@ class MultiIndex:
                     prefix: str = RELEASE_PREFIX) -> tuple[str, str]:
         best, errors = None, []
         for no_login in (True, False):
+            errors = []             # 报最后一轮的原因（第二轮借登录失败的说法比第一轮「要登录」有用）
             _NO_LOGIN.on = no_login
             try:
                 for idx in self.indexes:
