@@ -83,6 +83,11 @@ class ComponentCenter(QObject):
         components.info(key)
         if self.busy(key):
             return
+        try:
+            from .. import openx_source
+            openx_source.INDEX.clear_down()   # 用户点下载 / 重试：立刻重连，不等「连不上」和借登录失败的 10 分钟冷却
+        except Exception:  # noqa: BLE001
+            pass
         local = components.bundled(key) and key == "formula"
         cancel = threading.Event()
         self._cancel[key] = cancel

@@ -160,7 +160,7 @@ def test_check_only_asks_openx_and_never_falls_back_silently(monkeypatch, ui_set
 
 def test_release_page_is_openx_unless_external(monkeypatch, ui_settings):
     monkeypatch.setenv("PPTX_FINDER_OPENX", "1")
-    assert openx_source.release_page(True) == openx_source.PAGE_URL
+    assert openx_source.release_page(True) == openx_source.MANUAL_PAGE_URL
     openx_source.set_external_allowed(True)
     assert "github.com" in openx_source.release_page(True)
 

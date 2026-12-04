@@ -271,7 +271,7 @@ def test_openx_unreachable_offers_one_click_external(qtbot, fresh_settings, monk
     dlg.refresh()
     assert dlg.phase_rendered == "error"
     assert dlg.btn_external.isVisibleTo(dlg) and dlg.btn_manual.text() == "打开内源下载页"
-    assert ctl.snapshot()["release_page"] == openx_source.PAGE_URL
+    assert ctl.snapshot()["release_page"] == openx_source.MANUAL_PAGE_URL
     _shot(dlg, "07-内源连不上")
     started = []
     monkeypatch.setattr(type(ctl), "start_check", lambda self, manual=False: started.append(manual))
