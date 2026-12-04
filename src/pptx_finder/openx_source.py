@@ -97,6 +97,9 @@ def parse_index(text) -> list:
 
 
 PAGE_URL = "https://openx.huawei.com/PPT-Doctor/download"   # 内源下载页（手动下载安装包用）
+# 手动下载给用户打开的页面（2026-12-04）：内源下载页的按钮新开标签页不带登录令牌会 401（11-29 已证），
+# 改开 Pages 免登录下载页（列安装包直链，匿名可下）。下载记录器仍用 PAGE_URL 借登录记账。
+MANUAL_PAGE_URL = "https://openx.huawei.com/gitbook/project/8214/PPT-Doctor_hub-pages/_book/"
 EXTERNAL_SETTING = "update_external_sources"                  # ui.json 里「允许外网更新源」开关
 
 
@@ -136,7 +139,7 @@ GITHUB_PAGE = "https://github.com/TianLin0509/PPTutor/releases/latest"
 
 def release_page(frozen: bool) -> str:
     """「手动下载」打开的页面：默认内源下载页；打开了外网源才给 GitHub 发布页。"""
-    return GITHUB_PAGE if external_allowed(frozen) else PAGE_URL
+    return GITHUB_PAGE if external_allowed(frozen) else MANUAL_PAGE_URL
 
 
 def set_external_allowed(on: bool) -> None:
