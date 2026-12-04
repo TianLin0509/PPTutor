@@ -32,6 +32,13 @@ PROJECT_IDS = (8214, 7938)  # 8214 = PPT-Doctor 自己的内源项目（11-23 �
 # （ppt-doctor-<组件>-*）只发在 8214，所以 8214 必须有自己的索引，组件下载和 8214 的下载量才走得通。
 INDEX_IDS = {8214: 12826, 7938: 12787}   # 8214 的索引 11-28 建好
 INDEX_MARK = "#hub-index v1"
+# 2026-12-04：内源接口 by_id 匿名也要登录（11-28 晚起）后，主路改读内源 Pages 静态站上的 hub-index.json
+# （匿名可读、地址固定，流水线每次内源发布后由 pages_index.py --project <id> 刷新，与 AI HUB-H 同一份做法）。
+# 内容 = 版本索引里每个版本的附件列表（含组件 ppt-doctor-ocr-* 等），读到就不用再查接口、也不用起 Edge。
+PAGES_URLS = {
+    8214: "https://openx.huawei.com/gitbook/project/8214/PPT-Doctor_hub-pages/_book/hub-index.json",
+    7938: "https://openx.huawei.com/gitbook/project/7938/AI-Hub-Huawei_hub-pages/_book/hub-index.json",
+}
 ALLOWED_HOST = "openx.huawei.com"
 RELEASE_PREFIX = "ppt-doctor-update-"
 
@@ -161,8 +168,10 @@ class OpenxIndex:
     """版本列表与各版本附件的缓存。一个进程一份（模块级 INDEX），线程安全。"""
 
     def __init__(self, api: str = API, project_id: int = PROJECT_ID, opener=None, clock=time.monotonic,
-                 index_id: int | None = None, login_lister=None):
+                 index_id: int | None = None, login_lister=None, pages_url: str = ""):
         self.api = api
+        self.pages_url = safe_url(pages_url) if pages_url else ""
+        self.pages_mode = False
         self.project_id = project_id
         self.index_id = int((INDEX_IDS.get(project_id, 0) if index_id is None else index_id) or 0)
         self.index_mode = False
@@ -222,6 +231,16 @@ class OpenxIndex:
         3. 读索引其他失败（格式不对、要登录），或该项目还没建索引：读列表。"""
         self.index_mode = False
         self.login_mode = False
+        self.pages_mode = False
+        if self.pages_url:
+            try:
+                recs = self._pages_records(timeout)
+            except Exception as e:  # noqa: BLE001 Pages 读不到（断网、没建、格式不对）就走原来的接口路
+                if _is_offline(e):
+                    raise
+            else:
+                self.pages_mode = True
+                return recs
         try:
             return self._fetch_anon(timeout)
         except Exception as e:  # noqa: BLE001
@@ -237,6 +256,28 @@ class OpenxIndex:
                 self._store_files({"id": rid, "version": ver}, data)
             self.login_mode = True
             return got["records"]
+
+    def _pages_records(self, timeout: float) -> list:
+        """读 Pages 上的 hub-index.json：{schema, projectId, releases:[{id, version, time, binaryPackages}]}。
+        各版本的附件一并记进缓存（之后按版本取附件不再发请求）；本项目的程序更新版本一条都没有时当没读到。"""
+        opener = self._opener or urllib.request.build_opener(_NoRedirect)
+        req = urllib.request.Request(self.pages_url, headers={"Cache-Control": "no-cache", "User-Agent": "PPT-Doctor-updater"})
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read(8 * 1024 * 1024)
+        doc = json.loads(raw.decode("utf-8-sig"))
+        rels = doc.get("releases") if isinstance(doc, dict) else None
+        if not isinstance(rels, list) or str(doc.get("projectId")) != str(self.project_id):
+            raise OpenxUnavailable("内源 Pages 版本索引格式不对")
+        recs = []
+        for r in rels:
+            if not isinstance(r, dict) or r.get("id") is None or not r.get("version"):
+                continue
+            rec = {"id": r["id"], "version": str(r["version"]), "releaseTime": str(r.get("time") or "")}
+            self._store_files(rec, {"version": rec["version"], "binaryPackages": r.get("binaryPackages") or []})
+            recs.append(rec)
+        if not any(str(r["version"]).startswith("ppt-doctor-") for r in recs):
+            raise OpenxUnavailable("内源 Pages 版本索引里没有 PPT Doctor 的版本")
+        return recs
 
     def _fetch_anon(self, timeout: float) -> list:
         if not self.index_id:
@@ -489,4 +530,5 @@ def _make_login():
 
 
 LOGIN = _make_login()
-INDEX = MultiIndex(OpenxIndex(project_id=pid, login_lister=LOGIN) for pid in PROJECT_IDS)
+INDEX = MultiIndex(OpenxIndex(project_id=pid, login_lister=LOGIN, pages_url=PAGES_URLS.get(pid, ""))
+                   for pid in PROJECT_IDS)
