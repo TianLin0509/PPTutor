@@ -32,7 +32,8 @@ class HotNames:
     """主线程使用：note() 必须 O(1)。"""
 
     def __init__(self, max_entries: int = HOT_MAX_ENTRIES) -> None:
-        self._items: OrderedDict[str, tuple[str, int, bool]] = OrderedDict()
+        # key -> (path, seq, published_on_disk, memory_overlay_pending)
+        self._items: OrderedDict[str, tuple[str, int, bool, bool]] = OrderedDict()
         self._seq = 0
         self._max = max(1, int(max_entries))
         self.evicted = 0
@@ -48,10 +49,11 @@ class HotNames:
         key = os.path.normcase(path)
         previous = self._items.get(key)
         published = previous is not None and previous[2] and previous[0] == path
+        mem_pending = (previous[3] if previous is not None and previous[0] == path else False) or (not published)
         self._seq += 1
         if key in self._items:
             self._items.move_to_end(key)
-        self._items[key] = (path, self._seq, published)
+        self._items[key] = (path, self._seq, published, mem_pending)
         while len(self._items) > self._max:
             self._items.popitem(last=False)
             self.evicted += 1
@@ -61,17 +63,25 @@ class HotNames:
         """Acknowledge names only after a successful background publication."""
         missing = set(missing)
         retry = False
-        for key, path, _seq in snapshot:
+        for key, path, seq in snapshot:
             current = self._items.get(key)
             if current is not None and current[0] == path:
                 published = key not in missing
-                self._items[key] = (current[0], current[1], published)
-                retry = retry or (not published and current[1] != _seq)
+                still_pending = current[3] if current[1] != seq else False
+                self._items[key] = (current[0], current[1], published, still_pending)
+                retry = retry or (not published and current[1] != seq)
         return retry
 
     def snapshot(self) -> tuple[tuple[str, str, int], ...]:
         """(归一化键, 路径, 记账序号)。交给后台线程，不共享可变状态。"""
-        return tuple((k, p, s) for k, (p, s, _published) in self._items.items())
+        return tuple((k, p, s) for k, (p, s, _published, _mem) in self._items.items())
+
+    def unpublished_paths(self) -> tuple[str, ...]:
+        """尚未确认落盘（或并入增量层）的路径快照，随淘汰/清空自动同步不残留。"""
+        return tuple(p for p, _s, _pub, mem_pending in self._items.values() if mem_pending)
+
+    def unpublished_count(self) -> int:
+        return sum(1 for _p, _s, _pub, mem_pending in self._items.values() if mem_pending)
 
     def drop_folded(self, folded) -> int:
         """增量层已收下的条目从热层撤掉；期间又被改过的（序号变了）保留。"""
@@ -92,7 +102,7 @@ class HotNames:
         if store is None:
             return 0
         try:
-            policy = IndexPathPolicy(index_roots) if index_roots is not None else None
+            policy = IndexPathPolicy(index_roots) if index_roots else None
             count = 0
             for _i, path, _size, _mtime, _is_dir in store.iter_inventory_entries(policy):
                 self.note(path)

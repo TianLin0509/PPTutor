@@ -210,7 +210,14 @@ def _filename_query(query: str) -> tuple[str, str]:
 
 def fuzzy_anchors(query: str, *, max_anchors: int = 6) -> list[str]:
     """Return overlapping n-grams used only to generate fuzzy candidates."""
-    value, _suffix = _filename_query(query)
+    stem_value, suffix = _filename_query(query)
+    full_value = compact(query)
+    # Strip known file suffix only when the stem alone already spans enough
+    # independent n-grams (>= 3 * width) so 1-2 edits cannot wipe out all stem
+    # anchors; short stems like ``abcd.pptx`` keep ``ppt``/``ptx`` so ``axcd.pptx``
+    # stays recallable in both PPT slide bodies and filename search.
+    stem_width = 3 if stem_value.isascii() else 2
+    value = stem_value if (suffix and len(stem_value) >= stem_width * 3) else full_value
     # Three-character CJK terms are too easy to match through one common bigram
     # (百度云 would otherwise pull in every 百度* name).  Product aliases cover
     # meaningful short equivalences; generic typo recall starts at four chars.

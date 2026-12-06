@@ -217,7 +217,12 @@ class _Spool:
 
     __slots__ = ("_fh", "_size")
 
-    def __init__(self, directory: Path | None) -> None:
+    def __init__(self, directory: Path | None, *, in_memory: bool = False) -> None:
+        if in_memory:
+            import io
+            self._fh = io.BytesIO()
+            self._size = 0
+            return
         try:
             if directory is not None:
                 directory.mkdir(parents=True, exist_ok=True)
@@ -255,20 +260,22 @@ class NameStoreBuilder:
     538 MB 的索引，光这一项峰值就超过 1 GB。
     """
 
-    def __init__(self) -> None:
-        try:
-            spool_dir: Path | None = data_dir()
-        except Exception:  # noqa: BLE001 数据目录不可用时退回系统临时目录
-            spool_dir = None
+    def __init__(self, *, in_memory: bool = False) -> None:
+        spool_dir: Path | None = None
+        if not in_memory:
+            try:
+                spool_dir = data_dir()
+            except Exception:  # noqa: BLE001 数据目录不可用时退回系统临时目录
+                spool_dir = None
         self._dir_ids: dict[str, int] = {}
-        self._dirs = _Spool(spool_dir)
-        self._dirnorm = _Spool(spool_dir)
+        self._dirs = _Spool(spool_dir, in_memory=in_memory)
+        self._dirnorm = _Spool(spool_dir, in_memory=in_memory)
         self._diroff = array("I")
         self._dirnormoff = array("I")
-        self._norm = _Spool(spool_dir)
+        self._norm = _Spool(spool_dir, in_memory=in_memory)
         self._normoff = array("I")
-        self._name = _Spool(spool_dir)
-        self._recs = _Spool(spool_dir)
+        self._name = _Spool(spool_dir, in_memory=in_memory)
+        self._recs = _Spool(spool_dir, in_memory=in_memory)
         self._count = 0
 
     def __len__(self) -> int:
@@ -349,6 +356,47 @@ class NameStoreBuilder:
             max(0, min(int(mtime), 0xFFFFFFFF)), int(flags),
         )
         self._count += 1
+
+    def to_bytes(self) -> bytes:
+        """直接序列化成完整索引字节（零磁盘文件 I/O，供内存热层使用）。"""
+        import io
+
+        blocks = {
+            "norm": self._norm,
+            "name": self._name,
+            "dirs": self._dirs,
+            "dirnorm": self._dirnorm,
+            "diroff": self._diroff,
+            "dirnormoff": self._dirnormoff,
+            "normoff": self._normoff,
+            "recs": self._recs,
+        }
+
+        def nbytes(block) -> int:
+            return len(block) * block.itemsize if isinstance(block, array) else len(block)
+
+        offset = HEADER_SIZE
+        spans: list[tuple[int, int]] = []
+        for key in _SECTIONS:
+            spans.append((offset, nbytes(blocks[key])))
+            offset += nbytes(blocks[key])
+
+        header = bytearray(HEADER_SIZE)
+        packed = _HEADER_STRUCT.pack(
+            MAGIC, FORMAT_VERSION, self._count, int(time.time()),
+            *[v for span in spans for v in span],
+        )
+        header[: len(packed)] = packed
+
+        out = io.BytesIO()
+        out.write(header)
+        for key in _SECTIONS:
+            block = blocks[key]
+            if isinstance(block, _Spool):
+                block.copy_to(out)
+            else:
+                out.write(block.tobytes())
+        return out.getvalue()
 
     def write(self, dest: Path | None = None, *, kind: str = MAIN) -> Path:
         """原子落盘，返回数据文件路径。半个索引比没有索引更糟。
@@ -488,6 +536,10 @@ def _path_hash(key: str) -> int:
     return hash(key)
 
 
+class _PathKeyBuildCancelled(Exception):
+    pass
+
+
 class _PathKeyIndex:
     """12 bytes/row, with exact mmap path verification after hash lookup.
 
@@ -496,10 +548,30 @@ class _PathKeyIndex:
     membership and are deliberately tested with every key hashing to zero.
     """
 
-    def __init__(self, store: "NameStore") -> None:
+    def __init__(self, store: "NameStore", *, cancel=None) -> None:
         self._store = store
-        pairs = sorted((_path_hash(os.path.normcase(store.entry(i)[0])), i)
-                       for i in range(store.count))
+        dir_prefixes: dict[int, str] = {}
+        pairs: list[tuple[int, int]] = []
+        append = pairs.append
+        for i in range(store.count):
+            if cancel is not None and (i & 0x3FF) == 0 and cancel():
+                raise _PathKeyBuildCancelled()
+            dir_id, name_off, _size, _mtime, _flags = store._record(i)
+            prefix = dir_prefixes.get(dir_id)
+            if prefix is None:
+                raw_dir = store.directory(dir_id)
+                if raw_dir:
+                    nd = os.path.normcase(raw_dir)
+                    prefix = nd if nd.endswith(os.sep) else nd + os.sep
+                else:
+                    prefix = ""
+                dir_prefixes[dir_id] = prefix
+            name = store._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
+            key = prefix + os.path.normcase(name) if prefix else os.path.normcase(name)
+            append((_path_hash(key), i))
+        if cancel is not None and cancel():
+            raise _PathKeyBuildCancelled()
+        pairs.sort()
         self._hashes = array("q", (value for value, _i in pairs))
         self._indices = array("I", (i for _value, i in pairs))
 
@@ -696,6 +768,16 @@ class NameStore:
         if self._path_keys_cache is None:
             self._path_keys_cache = _PathKeyIndex(self)
         return self._path_keys_cache
+
+    def warm_path_keys(self, *, cancel=None) -> bool:
+        """Prebuild path_keys cooperatively; return False if interrupted."""
+        if self._path_keys_cache is not None:
+            return True
+        try:
+            self._path_keys_cache = _PathKeyIndex(self, cancel=cancel)
+            return True
+        except _PathKeyBuildCancelled:
+            return False
 
     # ---------------------------------------------------------------- 搜索
 

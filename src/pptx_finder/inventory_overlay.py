@@ -117,7 +117,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
     batch can remove excluded legacy entries before the next full scan.
     """
     global _clean_overlay
-    policy = IndexPathPolicy(index_roots) if index_roots is not None else None
+    policy = IndexPathPolicy(index_roots) if index_roots else None
     if policy is not None:
         dirs = tuple(d for d in dirs if not policy.skip(d, is_dir=True))
     totals = {"added": 0, "dirs": 0, "overflowed": False, "hot_folded": []}

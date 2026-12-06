@@ -261,7 +261,7 @@ def test_tray_standby_defers_disk_write_but_name_is_searchable_at_once(qtbot, tm
         qtbot.waitUntil(lambda: namestore.current_data_path(namestore.HOT) is not None
                         and not win._hot_write_inflight, timeout=5000)
         qtbot.waitUntil(lambda: fake.overlay == (), timeout=3000)
-        assert win._hot_pending == {}
+        assert win._hot_names.unpublished_paths() == ()
     finally:
         win._search_worker = None
         conn.close()
@@ -331,11 +331,10 @@ def test_fold_into_overlay_drops_memory_overlay(qtbot, tmp_path, monkeypatch):
         f.write_text("x", encoding="utf-8")
         win.note_names_changed([str(f)])
         assert fake.overlay == (str(f),)
-        win._reconcile_cut = win._hot_pending_seq
         res = MainWindow._reconcile_inventory_dirs_sync((), win._hot_names.snapshot())
         win._on_inventory_reconciled(res)
         assert fake.overlay == ()
-        assert win._hot_pending == {}
+        assert win._hot_names.unpublished_paths() == ()
     finally:
         win._hot_write_timer.stop()
         win._search_worker = None
@@ -591,6 +590,9 @@ def test_overlay_purge_is_serialized_with_reconcile_and_retries_once(qtbot, tmp_
 
 
 def test_hot_restore_passes_index_roots_and_rewrites_when_cleaned(qtbot, tmp_path, monkeypatch):
+    from pptx_finder.ui import theme
+    from pptx_finder.ui.main_window import MainWindow
+
     seen = []
 
     def restore(self, *, index_roots=None):
@@ -598,24 +600,39 @@ def test_hot_restore_passes_index_roots_and_rewrites_when_cleaned(qtbot, tmp_pat
         self.needs_disk_cleanup = True
         return 0
 
+    monkeypatch.setattr(theme, "apply_to_app", lambda *a, **k: None)
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "appdata"))
     monkeypatch.setattr(hot_names.HotNames, "restore_from_disk", restore)
-    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    conn = db.connect(tmp_path / "ui.db")
+    db.init_db(conn)
+    win = MainWindow(conn=conn, do_index=False, roots=[str(tmp_path)], index_all_files_enabled=True)
+    qtbot.addWidget(win)
     try:
         assert seen == [list(win._index_roots)]
         assert win._hot_write_timer.isActive()
     finally:
+        win.close()
         conn.close()
 
 
 def test_hot_restore_falls_back_to_old_signature(qtbot, tmp_path, monkeypatch):
+    from pptx_finder.ui import theme
+    from pptx_finder.ui.main_window import MainWindow
+
     seen = []
+    monkeypatch.setattr(theme, "apply_to_app", lambda *a, **k: None)
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "appdata"))
     monkeypatch.setattr(hot_names.HotNames, "restore_from_disk",
                         lambda self: seen.append("old") or 0)
-    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    conn = db.connect(tmp_path / "ui.db")
+    db.init_db(conn)
+    win = MainWindow(conn=conn, do_index=False, roots=[str(tmp_path)], index_all_files_enabled=True)
+    qtbot.addWidget(win)
     try:
         assert seen == ["old"]
         assert not win._hot_write_timer.isActive()
     finally:
+        win.close()
         conn.close()
 
 

@@ -1373,12 +1373,6 @@ class MainWindow(QMainWindow):
         self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)
         self._hot_write_timer.timeout.connect(self._write_hot_layer)
         self._hot_write_failures = 0
-        # 已记账、还没确认落盘的热层路径：归一化键 → (路径, 本地序号)。
-        # 搜索线程拿它的不可变快照建内存热层；落盘成功/并入增量层后按序号撤掉。
-        self._hot_pending: dict[str, tuple[str, int]] = {}
-        self._hot_pending_seq = 0
-        self._hot_write_cut = 0
-        self._reconcile_cut = 0
         self._tray_standby = False
         self._standby_entered_at = 0.0
         self._standby_stats = {"entered": 0, "hot_writes": 0, "reconciles": 0,
@@ -1392,10 +1386,13 @@ class MainWindow(QMainWindow):
         self._standby_slim_timer.timeout.connect(self._slim_hidden_memory)
         if self._index_all_files_enabled:
             try:
-                try:
-                    # 新版热层恢复时顺手剔掉已被索引规则排除的路径（旧数据自净）
-                    self._hot_names.restore_from_disk(index_roots=self._index_roots)
-                except TypeError:
+                if do_index or roots is not None:
+                    try:
+                        # 生产启动或显式指定 roots 时顺手剔掉已被索引规则排除的路径（旧数据自净）
+                        self._hot_names.restore_from_disk(index_roots=self._index_roots)
+                    except TypeError:
+                        self._hot_names.restore_from_disk()
+                else:
                     self._hot_names.restore_from_disk()
                 if getattr(self._hot_names, "needs_disk_cleanup", False):
                     self._hot_write_timer.start()   # 剔过条目：重写一次热层文件
@@ -3237,7 +3234,7 @@ class MainWindow(QMainWindow):
             if timer.isActive():
                 timer.start()            # 按新间隔重新计时
         if (self._hot_write_timer.isActive()
-                and len(self._hot_pending) < self._STANDBY_HOT_PENDING_MAX):
+                and self._hot_names.unpublished_count() < self._STANDBY_HOT_PENDING_MAX):
             # 已排着的 1 秒落盘推到待机窗口末尾：内存热层已能搜到它们，没人搜的时候不必急着写盘
             self._hot_write_timer.setInterval(self._STANDBY_HOT_WRITE_MS)
             self._hot_write_timer.start()
@@ -3257,7 +3254,7 @@ class MainWindow(QMainWindow):
                 # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
                 # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
                 timer.start()
-        if self._hot_pending or self._hot_write_timer.isActive():
+        if self._hot_names.unpublished_count() or self._hot_write_timer.isActive():
             # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引
             self._hot_write_timer.setInterval(self._STANDBY_WAKE_HOT_WRITE_MS)
             self._hot_write_timer.start()
@@ -3328,26 +3325,23 @@ class MainWindow(QMainWindow):
         last = self._last_interaction_ts
         return bool(last) and time.monotonic() - last < self._INTERACTION_QUIET_SEC
 
-    def _push_hot_overlay(self) -> None:
+    def _push_hot_overlay(self, *, invalidate_disk: bool = False) -> None:
         worker = getattr(self, "_search_worker", None)
         setter = getattr(worker, "set_hot_overlay", None)
+        paths = self._hot_names.unpublished_paths()
         if callable(setter):
-            setter(tuple(path for path, _seq in self._hot_pending.values()))
-
-    def _drop_hot_pending(self, keys, cut: int) -> None:
-        changed = False
-        for key in keys:
-            cur = self._hot_pending.get(key)
-            if cur is not None and cur[1] <= cut:
-                del self._hot_pending[key]
-                changed = True
-        if changed:
-            self._push_hot_overlay()
+            try:
+                setter(paths, invalidate_disk=invalidate_disk)
+                return
+            except TypeError:
+                setter(paths)
+        if invalidate_disk:
+            self._invalidate_name_store()
 
     def standby_diagnostics(self) -> dict:
         d = dict(self._standby_stats)
         d["standby"] = self._tray_standby
-        d["hot_pending"] = len(self._hot_pending)
+        d["hot_pending"] = self._hot_names.unpublished_count()
         return d
 
     def _apply_islands_layout(self) -> None:
@@ -3672,7 +3666,6 @@ class MainWindow(QMainWindow):
                     self._dirty_inventory_dirs.clear()
                     self._inventory_dirs_overflowed = False
                     self._hot_names.clear()
-                    self._hot_pending.clear()
                     self._push_hot_overlay()
                     self._hot_write_timer.start()  # 空热层 → 撤掉索引文件
         if all_files_changed and not self._index_all_files_enabled:
@@ -3725,10 +3718,6 @@ class MainWindow(QMainWindow):
             received = True
             unpublished = self._hot_names.note(path)
             if unpublished:
-                self._hot_pending_seq += 1
-                key = os.path.normcase(path)
-                self._hot_pending.pop(key, None)   # 挪到队尾，保持「最近的在后」
-                self._hot_pending[key] = (path, self._hot_pending_seq)
                 pending_changed = True
             urgent = urgent or unpublished or os.path.splitext(path)[1].lower() in SUPPORTED_EXTS
         if not received:
@@ -3738,7 +3727,7 @@ class MainWindow(QMainWindow):
             self._push_hot_overlay()
         delay = (max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5)
                  if urgent else self._HOT_METADATA_DEBOUNCE_MS)
-        if self._tray_standby and len(self._hot_pending) < self._STANDBY_HOT_PENDING_MAX:
+        if self._tray_standby and self._hot_names.unpublished_count() < self._STANDBY_HOT_PENDING_MAX:
             # 托盘待机：没人在搜，内存热层兜着可搜性，落盘合并到几分钟一次
             delay = max(delay, self._STANDBY_HOT_WRITE_MS)
         if (not self._hot_write_timer.isActive()
@@ -3758,7 +3747,6 @@ class MainWindow(QMainWindow):
         self._hot_write_again = False
         snap = self._hot_names.snapshot()
         self._hot_write_snapshot = snap
-        self._hot_write_cut = self._hot_pending_seq
         if self._tray_standby:
             self._standby_stats["hot_writes"] += 1
         task = BackgroundTask(lambda snap=snap: hot_names.refresh_hot_layer(snap), "hot-names")
@@ -3775,16 +3763,14 @@ class MainWindow(QMainWindow):
             self._hot_write_again = True
         else:
             self._hot_write_failures = 0
-            # 落盘成功（或确认已删除）：这批不必再由内存热层兜着
-            self._drop_hot_pending([key for key, _path, _seq in snapshot],
-                                   getattr(self, "_hot_write_cut", 0))
             if self._hot_names.mark_written(snapshot, result.missing):
                 # A missing path was recreated while stat/publication ran.
                 self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
-            if result.changed:
-                self._invalidate_name_store()
-                if self._all_files_scope():
-                    self._after_name_index_update()
+            # 原子交接：先把 HotNames 已确认落盘的条目从内存热层撤下，同时标记磁盘层失效，
+            # 保证搜索线程绝不会看到「内存层已撤、磁盘层尚未重开」的中间态。
+            self._push_hot_overlay(invalidate_disk=bool(result.changed))
+            if result.changed and self._all_files_scope():
+                self._after_name_index_update()
 
     def _finish_hot_write(self, task) -> None:
         self._hot_write_inflight = False
@@ -3837,7 +3823,6 @@ class MainWindow(QMainWindow):
         if not batch and not hot:
             return
         self._inventory_reconcile_inflight = True
-        self._reconcile_cut = self._hot_pending_seq
         if self._tray_standby:
             self._standby_stats["reconciles"] += 1
         task = BackgroundTask(
@@ -3879,7 +3864,6 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(self._OVERLAY_PURGE_DELAY_MS, self._run_overlay_purge)
             return
         self._inventory_reconcile_inflight = True
-        self._reconcile_cut = self._hot_pending_seq
         task = BackgroundTask(
             lambda roots=tuple(self._index_roots):
                 self._reconcile_inventory_dirs_sync((), (), index_roots=roots),
@@ -4044,17 +4028,15 @@ class MainWindow(QMainWindow):
     def _on_inventory_reconciled(self, payload: object) -> None:
         if not isinstance(payload, dict):
             return
-        if not payload.get("unchanged"):
-            self._invalidate_name_store()
-        if self._all_files_scope() and not payload.get("unchanged"):
-            self._after_name_index_update()
         if bool(payload.get("overflowed")):
             self._inventory_dirs_overflowed = True
         folded = payload.get("hot_folded") or ()
-        if folded:
-            self._drop_hot_pending([key for key, _seq in folded],
-                                   getattr(self, "_reconcile_cut", 0))
-        if folded and self._hot_names.drop_folded(folded):
+        dropped = self._hot_names.drop_folded(folded) if folded else 0
+        # 原子交接内存热层与磁盘增量层失效标记，防止切换瞬间单次漏搜
+        self._push_hot_overlay(invalidate_disk=not payload.get("unchanged"))
+        if self._all_files_scope() and not payload.get("unchanged"):
+            self._after_name_index_update()
+        if dropped:
             self._hot_write_timer.start()   # 已并入增量层：热层缩小后重写
         # 增量层越大，整份重写越贵：大到一定规模就放慢节奏，20 万条时约 100 秒一轮
         entries = int(payload.get("entries", 0) or 0)

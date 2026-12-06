@@ -910,9 +910,11 @@ def main() -> int:
     # 挪到后台后本次运行可能已经开始留底，所以只删「本次启动之前」就有的暂存：
     # max_age 取「距启动的秒数 + 5 秒余量」，本次运行新建的一律不碰。
     _start_wall = time.time()
+    _sweep_stop = threading.Event()
 
     def _sweep_snapshot_temps_later() -> None:
-        time.sleep(_STARTUP_SWEEP_DELAY_SEC)
+        if _sweep_stop.wait(_STARTUP_SWEEP_DELAY_SEC):
+            return
         try:
             from .versioning.vault import sweep_stale_snapshot_temps
             sweep_stale_snapshot_temps(
@@ -1095,7 +1097,10 @@ def main() -> int:
     menu.addAction(act_shortcuts)
     act_screenshot.setToolTip(screenshot_shortcuts.description())
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        _sweep_stop.set()
 
 
 if __name__ == "__main__":
