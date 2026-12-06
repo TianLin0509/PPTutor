@@ -31,8 +31,10 @@ def test_closed_version_window_not_kept_before_reopen(qtbot):
     app_mod._open_version_window(owner, manager, window_cls=FakeVersionWindow)
 
     assert len(owner._version_windows) == 1
-    assert owner._version_windows[0] is not first
-    assert owner._version_windows[0].isVisible()
+    second = owner._version_windows[0]
+    qtbot.addWidget(second)
+    assert second is not first
+    assert second.isVisible()
 
 
 def test_open_version_window_hands_owner_bg_tasks_to_window(qtbot):
