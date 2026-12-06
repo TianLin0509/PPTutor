@@ -108,18 +108,36 @@ EXCLUDE_DIR_NAMES: set[str] = {
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".ipynb_checkpoints",
     "gpucache", "code cache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
     "grshadercache", "shadercache", "cachestorage", "cache_data",
-    ".claude-session-hub", ".claude", ".claude-profiles", ".codex", ".codex-profiles",
-    ".gemini", ".antigravity-profiles", ".system_generated", ".cursor", ".opencode",
+    ".claude-session-hub", ".claude-profiles", ".codex-profiles",
+    ".antigravity-profiles", ".system_generated", ".opencode",
     ".weclaw", ".vps-keeper", ".cache", ".gradle", ".cargo", ".rustup", ".nuget",
     ".m2", ".pnpm-store", ".yarn", ".parcel-cache", ".next", ".nuxt", ".turbo",
     ".svelte-kit", ".usn-test-work", "computecache", "localcache", "inetcache",
     "webcache", "browserprofiles", ".tmp",
 }
 EXCLUDE_DIR_PREFIXES = ("$", "pytest-of-", ".venv-", ".tmp-")
+EXCLUDE_AGENT_HOME = {
+    ".claude": (
+        "todos", "shell-snapshots", "statsig", "telemetry", "ide", "debug",
+        "file-history", "backups", "cache", "downloads", "session-env",
+    ),
+    ".codex": (
+        "sessions", "archived_sessions", "log", "logs", "tmp", ".tmp",
+        "shell_snapshots", "sqlite", "version_cache", "vendor_imports",
+    ),
+    ".cursor": (
+        "extensions", "cacheddata", "cachedextensionvsixs", "crashpad", "logs",
+        "user/workspacestorage", "user/globalstorage", "user/history",
+    ),
+    ".gemini": (
+        "tmp", "antigravity-cli", "antigravity/browser_recordings", "antigravity/code_tracker",
+    ),
+}
 EXCLUDE_APPDATA_LOCAL = (
-    "temp", "packages", "microsoft/edge/user data", "google/chrome/user data",
+    "temp", "microsoft/edge/user data", "google/chrome/user data",
     "uv/cache", "pip/cache", "npm-cache",
 )
+EXCLUDE_PACKAGE_CACHE_DIRS = frozenset({"tempstate", "ac", "systemappdata"})
 
 # 支持的扩展名
 PPTX_EXT = ".pptx"

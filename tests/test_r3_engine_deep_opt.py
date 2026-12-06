@@ -117,7 +117,7 @@ def test_dirwatch_filters_before_enqueue_and_coalesces_overflow(tmp_path):
     handler = watcher._Handler(lambda _: None, roots=[str(tmp_path)])
     events = watcher._DirEventQueue(handler, 2)
     watch = SimpleNamespace(path=str(tmp_path))
-    events.put((FileCreatedEvent(str(tmp_path / '.claude' / 'session.json')), watch))
+    events.put((FileCreatedEvent(str(tmp_path / '.claude-session-hub' / 'session.json')), watch))
     assert events.empty()
     for i in range(30):
         events.put((FileCreatedEvent(str(tmp_path / f'{i}.txt')), watch))
@@ -191,10 +191,90 @@ def test_project_skill_paths_survive_agent_runtime_exclusion(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     roots = [str(tmp_path)]
-    assert list(scanner.iter_ppt_files(roots, inventory_all=True)) == [skill]
+    assert set(scanner.iter_ppt_files(roots, inventory_all=True)) == {skill, log}
     handler = watcher._Handler(lambda _: None, roots=roots)
     assert not handler.skip_path(str(skill))
-    assert handler.skip_path(str(cache)) and handler.skip_path(str(log))
+    assert handler.skip_path(str(cache)) and not handler.skip_path(str(log))
+
+
+def test_agent_home_filters_runtime_without_losing_user_documents(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    project = tmp_path / 'project'
+    monkeypatch.setattr(path_policy.Path, 'home', lambda: home)
+    keep = [home / relative for relative in (
+        '.claude/CLAUDE.md', '.claude/commands/a.md', '.claude/agents/a.md',
+        '.claude/output-styles/a.md', '.claude/rules/a.md', '.claude/plans/a.md',
+        '.claude/projects/foo/memory/MEMORY.md', '.claude/projects/foo/notes.md',
+        '.codex/AGENTS.md', '.codex/memories/ext/note.md', '.codex/prompts/a.md',
+        '.codex/rules/a.md', '.cursor/rules/r.mdc', '.gemini/GEMINI.md',
+    )] + [project / relative for relative in (
+        '.claude/commands/b.md', '.cursor/rules/r.mdc', '.codex/AGENTS.md',
+        '.gemini/skills/a.md', '.codex/sessions/design.md', 'cache/design.md',
+    )]
+    drop = [home / relative for relative in (
+        '.claude/projects/foo/12345.jsonl', '.claude/projects/foo/session/tool-results/data.md',
+        '.claude/todos/a.json', '.claude/cache/a.dat', '.codex/sessions/2026/a.jsonl',
+        '.codex/archived_sessions/b.jsonl', '.cursor/User/History/c.md',
+        '.cursor/CachedExtensionVSIXs/a.zip', '.gemini/antigravity/browser_recordings/a.webm',
+        '.gemini/antigravity/brain/foo/.system_generated/b.md', '.claude-session-hub/b.jsonl',
+    )] + [project / relative for relative in (
+        '.codex/.tmp/tmp-log.md', '.claude/worktrees/temp.md', '.cursor/cache/a.md',
+    )]
+    roots = [str(tmp_path)]
+    policy = path_policy.IndexPathPolicy(roots)
+    allowed = {path for path in keep + drop if not policy.skip(path)}
+    assert allowed == set(keep)
+
+    dest = tmp_path / 'legacy.idx'
+    builder = namestore.NameStoreBuilder()
+    try:
+        for path in keep + drop:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            builder.add(str(path), 0, 0)
+        builder.write(dest)
+    finally:
+        builder.close()
+    assert set(scanner.iter_ppt_files(roots, inventory_all=True)) - {dest} == set(keep)
+    with namestore.NameStore(dest) as store:
+        assert {path for _, path, *_ in store.iter_inventory_entries(policy)} == {str(p) for p in keep}
+    opted_in = path_policy.IndexPathPolicy((*roots, str(home / '.codex/sessions/2026')))
+    assert not opted_in.skip(home / '.codex/sessions/2026/a.jsonl')
+    assert opted_in.skip(home / '.codex/archived_sessions/b.jsonl')
+
+
+def test_store_app_local_state_is_searchable_but_internal_caches_are_not(tmp_path):
+    package = tmp_path / 'AppData/Local/Packages/App_123'
+    report = package / 'LocalState/report.pptx'
+    cache_paths = [package / relative for relative in (
+        'AC/Temp/x.dat', 'TempState/x.dat', 'LocalCache/x.dat', 'SystemAppData/x.dat',
+    )]
+    nested_document = package / 'LocalState/AC/report.pptx'
+    policy = path_policy.IndexPathPolicy([str(tmp_path)])
+    for path in [report, nested_document, *cache_paths]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert not policy.skip(report)
+    assert not policy.skip(nested_document)
+    assert all(policy.skip(path) for path in cache_paths)
+    assert set(scanner.iter_ppt_files([str(tmp_path)], inventory_all=True)) == {report, nested_document}
+
+
+def test_pending_save_overflow_reports_every_volume_once(monkeypatch):
+    gaps = []
+    handler = watcher._Handler(lambda _: None, on_gap=lambda *args: gaps.append(args))
+    monkeypatch.setattr(watcher, 'PENDING_SAVE_LIMIT', 1)
+    monkeypatch.setattr(watcher, 'volume_root', lambda path: path[:3])
+    monkeypatch.setattr(handler, '_arm_wake_timer_locked', lambda *_: None)
+    handler._schedule('C:\\one.pptx', 99, 0)
+    for path in ('C:\\two.pptx', 'D:\\one.pptx', 'D:\\two.pptx'):
+        handler._schedule(path, 99, 0)
+    handler._drain_due(handler._wake_generation)
+    handler._drain_due(handler._wake_generation)
+    assert sorted(gaps) == [
+        ('C:\\', 'pending file save queue overflow'),
+        ('D:\\', 'pending file save queue overflow'),
+    ]
 
 
 def test_empty_dirwatch_queue_reports_native_overflow(tmp_path):

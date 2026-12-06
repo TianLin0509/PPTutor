@@ -172,7 +172,7 @@ class _Handler(FileSystemEventHandler):
         self._wake_deadline = 0.0
         self._wake_generation = 0
         self._draining = False
-        self._save_gap = None
+        self._save_gap: set[str] = set()
         self._stopped = False
 
     def _allowed_exts(self) -> set[str]:
@@ -264,8 +264,7 @@ class _Handler(FileSystemEventHandler):
             if attempt and old is not None:
                 return  # A newer filesystem event already scheduled a fresh save.
             if old is None and len(self._timers) >= PENDING_SAVE_LIMIT:
-                if self._save_gap is None:
-                    self._save_gap = volume_root(path) or os.path.dirname(path)
+                self._save_gap.add(volume_root(path) or os.path.splitdrive(path)[0] + os.sep)
                 return
             if old is not None:
                 old.cancelled = True
@@ -327,7 +326,7 @@ class _Handler(FileSystemEventHandler):
             self._wake_timer = None
             self._wake_deadline = 0.0
             self._draining = True
-            gap, self._save_gap = self._save_gap, None
+            gaps, self._save_gap = self._save_gap, set()
             now = time.monotonic()
             for path, entry in list(self._timers.items()):
                 if entry.cancelled:
@@ -339,8 +338,8 @@ class _Handler(FileSystemEventHandler):
                         self._timers.pop(path, None)
                         ready.append(entry)
         try:
-            if gap is not None:
-                self.note_gap(gap, "pending file save queue overflow")
+            for root in gaps:
+                self.note_gap(root, "pending file save queue overflow")
             for entry in ready:
                 self._fire(entry.path, entry.attempt, _scheduled=True)
         finally:
@@ -354,7 +353,7 @@ class _Handler(FileSystemEventHandler):
             for entry in self._timers.values():
                 entry.cancelled = True
             self._timers.clear()
-            self._save_gap = None
+            self._save_gap.clear()
             if self._wake_timer is not None:
                 self._wake_timer.cancel()
             self._wake_timer = None

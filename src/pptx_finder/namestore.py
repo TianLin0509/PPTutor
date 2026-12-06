@@ -667,6 +667,7 @@ class NameStore:
 
         directories = {}
         skip_parent = {}
+        transcript_parents = set()
         for i in range(self.count):
             dir_id, name_off, size, mtime, flags = self._record(i)
             is_dir = bool(flags & FLAG_DIR)
@@ -674,12 +675,14 @@ class NameStore:
                 directory = self.directory(dir_id)
                 directories[dir_id] = directory
                 if policy is not None:
-                    skip_parent[dir_id] = (policy.skip(directory, is_dir=True)
-                                           or policy.excludes_direct_files(directory))
+                    skip_parent[dir_id] = policy.skip(directory, is_dir=True)
+                    if policy.skips_claude_transcripts(directory):
+                        transcript_parents.add(dir_id)
             if not is_dir and skip_parent.get(dir_id, False):
                 continue
             name = self._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
-            if not is_dir and is_temporary_file(name):
+            if not is_dir and (is_temporary_file(name) or (
+                    dir_id in transcript_parents and name.casefold().endswith(".jsonl"))):
                 continue
             path = os.path.join(directories[dir_id], name)
             if is_dir and policy is not None and policy.skip(path, is_dir=True):

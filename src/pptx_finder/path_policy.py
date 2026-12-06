@@ -19,8 +19,6 @@ _PROJECT_MARKERS = (
     ".git",
 )
 _PROJECT_OUTPUT_DIRS = frozenset({"dist", "build", "out", "target", "artifacts"})
-# These Agent homes can contain user-authored skills alongside runtime state.
-_AGENT_HOME_DIRS = frozenset({".claude", ".codex"})
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _MARKER_CACHE_TTL_SEC = 2.0
 _MARKER_CACHE_MAX = 4096
@@ -55,9 +53,12 @@ class IndexPathPolicy:
             exclude_roots = (config.data_dir(),)
         self._hard_roots = tuple(_norm(root) for root in exclude_roots)
         self._temp_roots = system_temp_roots()
+        self._home_prefix = _norm(Path.home()).rstrip(os.sep) + os.sep
+        self._claude_projects = os.path.join(self._home_prefix, ".claude", "projects") + os.sep
         self._explicit_roots = tuple(dict.fromkeys(_norm(root) for root in roots))
         self._runtime_roots = tuple(sorted(
-            (root for root in self._explicit_roots if self._runtime_directory(root)),
+            (root for root in self._explicit_roots
+             if self._runtime_directory(root) or self._home_runtime_directory(root)),
             key=len, reverse=True,
         ))
         self._output_roots = tuple(
@@ -82,23 +83,45 @@ class IndexPathPolicy:
 
     def cache_key(self) -> tuple:
         return (self._explicit_roots, self._hard_roots, self._temp_roots,
-                self._vault_root, _include_all_project_outputs())
+                self._vault_root, self._home_prefix, _include_all_project_outputs())
 
-    def _runtime_directory(self, directory: str, *, allow_skill_parent=False) -> bool:
+    def _runtime_directory(self, directory: str) -> bool:
         folded = directory.replace("\\", "/").casefold().strip("/")
         parts = folded.split("/")
         for i, part in enumerate(parts):
-            if part in _AGENT_HOME_DIRS:
-                child = parts[i + 1] if i + 1 < len(parts) else ""
-                if child == "skills" or (not child and allow_skill_parent):
-                    continue
             if part in self._excluded_names or part.startswith(config.EXCLUDE_DIR_PREFIXES):
                 return True
+            if (part in config.EXCLUDE_AGENT_HOME and i + 1 < len(parts)
+                    and parts[i + 1] in ("cache", "worktrees")):
+                return True
         appdata = "/" + folded + "/"
-        if "/appdata/local/" in appdata:
-            return any(f"/appdata/local/{suffix}/" in appdata
-                       for suffix in config.EXCLUDE_APPDATA_LOCAL)
+        if "/appdata/local/" not in appdata:
+            return False
+        if any(f"/appdata/local/{suffix}/" in appdata for suffix in config.EXCLUDE_APPDATA_LOCAL):
+            return True
+        package = appdata.partition("/appdata/local/packages/")[2].split("/", 2)
+        return len(package) > 1 and package[1] in config.EXCLUDE_PACKAGE_CACHE_DIRS
+
+    def _home_runtime_directory(self, directory: str) -> bool:
+        if not directory.startswith(self._home_prefix):
+            return False
+        relative = directory[len(self._home_prefix):].replace("\\", "/").casefold()
+        agent, _, subpath = relative.partition("/")
+        if any(subpath == item or subpath.startswith(item + "/")
+               for item in config.EXCLUDE_AGENT_HOME.get(agent, ())):
+            return True
+        if agent == ".claude" and subpath.startswith("projects/"):
+            project_parts = subpath.split("/", 3)
+            return len(project_parts) >= 3 and project_parts[2] != "memory"
         return False
+
+    def skips_claude_transcripts(self, directory: str) -> bool:
+        """Only direct JSONL logs in a home Claude project are transcripts."""
+        normalized = os.path.normcase(directory)
+        if not normalized.startswith(self._claude_projects):
+            return False
+        slug = normalized[len(self._claude_projects):].rstrip(os.sep)
+        return bool(slug) and os.sep not in slug
 
     def skip_normalized(self, path: str, *, is_dir: bool, check_project: bool = True) -> bool:
         if self._vault_root and _under_normalized(path, self._vault_root):
@@ -106,10 +129,13 @@ class IndexPathPolicy:
         if any(_under_normalized(path, root) for root in self._hard_roots):
             return True
         directory, name = (path, "") if is_dir else os.path.split(path)
-        if is_temporary_file(name):
+        if is_temporary_file(name) or (name.casefold().endswith(".jsonl")
+                                       and self.skips_claude_transcripts(directory)):
             return True
         explicit = next((r for r in self._runtime_roots if _under_normalized(path, r)), "")
-        if self._runtime_directory(directory[len(explicit):], allow_skill_parent=is_dir):
+        if self._runtime_directory(directory[len(explicit):]):
+            return True
+        if self._home_runtime_directory(directory) and not self._home_runtime_directory(explicit):
             return True
         for root in self._temp_roots:
             if _under_normalized(path, root) and not any(
@@ -124,11 +150,6 @@ class IndexPathPolicy:
 
     def skip(self, path, *, is_dir=False, check_project=True):
         return self.skip_normalized(_norm(path), is_dir=is_dir, check_project=check_project)
-
-    def excludes_direct_files(self, directory: str) -> bool:
-        """A mixed Agent home can have searchable children and excluded direct files."""
-        return (os.path.basename(directory).casefold() in _AGENT_HOME_DIRS
-                and self.skip(os.path.join(directory, "_")))
 
 
 def system_temp_roots() -> tuple[str, ...]:

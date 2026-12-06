@@ -94,10 +94,9 @@ def iter_ppt_files(
                 # 所以被排除的目录不会混进来；也在 yield 文件之前，顺序不重要但
                 # 保证每个走到这里的目录都恰好上报一次。
                 dir_cb(dirpath)
-            if policy.excludes_direct_files(normal):
-                continue
+            skip_transcripts = policy.skips_claude_transcripts(normal)
             for fn in filenames:
-                if is_temporary_file(fn):
+                if is_temporary_file(fn) or (skip_transcripts and fn.casefold().endswith(".jsonl")):
                     continue
                 if inventory_all or os.path.splitext(fn)[1].lower() in allowed_exts:
                     yield Path(dirpath) / fn
