@@ -116,6 +116,10 @@ def _parse_hotkey(spec: str) -> tuple[int, int | None]:
     return mods, vk
 
 
+#: 启动暂存清扫延后多久（秒）：避开首屏、索引检查、监听启动同时抢盘
+_STARTUP_SWEEP_DELAY_SEC = 8.0
+
+
 def _make_icon() -> QIcon:
     from .config import resource_path
     for logo in (
@@ -304,6 +308,8 @@ class _FeatureRuntime:
 
     _STOP = object()
     _NAMES_BATCH_SEC = 0.3
+    #: 一批里最多攒这么多条不同路径；再多说明在解压大包/装软件，交给全量校准
+    _NAMES_PENDING_MAX = 50_000
 
     def __init__(self, win, manager, bridge) -> None:
         self._win = win
@@ -314,7 +320,9 @@ class _FeatureRuntime:
         self.smart_grouping_enabled = get_smart_grouping_enabled()
         self._watcher = None
         self._names_lock = threading.Lock()
-        self._names_pending: list[str] = []
+        # 按 normcase(路径) 去重、有界：同一文件反复保存只投递一次，churn 时内存不会无界涨
+        self._names_pending: dict[str, str] = {}
+        self._names_overflowed = False
         self._names_event = threading.Event()
         self._names_thread: threading.Thread | None = None
         self._feed_conn_lock = threading.Lock()
@@ -479,15 +487,24 @@ class _FeatureRuntime:
 
     def _on_name_changed(self, path: str) -> None:
         """流水账线程逐条报上来的路径：攒成一批再投递主线程，churn 时不刷爆信号队列。"""
+        overflow_now = False
         with self._names_lock:
             if self._stop_requested.is_set():
                 return
-            self._names_pending.append(path)
+            key = os.path.normcase(path)
+            if key in self._names_pending or len(self._names_pending) < self._NAMES_PENDING_MAX:
+                self._names_pending[key] = path   # 保留最新的原路径写法
+            elif not self._names_overflowed:
+                self._names_overflowed = True     # 超限：丢弃新条目，本批只报一次断档
+                overflow_now = True
             if self._names_thread is None:
                 self._names_thread = threading.Thread(
                     target=self._names_loop, name="PPTDoctorNameBatch", daemon=True)
                 self._names_thread.start()
             self._names_event.set()
+        if overflow_now:
+            # 主窗按「断档」处理：补一次低开销对账，并留标记让冷却期满后补跑全量校准
+            self._on_journal_gap("", "names_pending_overflow")
 
     def _names_loop(self) -> None:
         while not self._stop_requested.is_set():
@@ -499,8 +516,10 @@ class _FeatureRuntime:
 
     def _flush_names(self) -> None:
         with self._names_lock:
-            batch, self._names_pending = self._names_pending, []
+            pending, self._names_pending = self._names_pending, {}
+            self._names_overflowed = False
             self._names_event.clear()
+        batch = list(pending.values())
         emit = getattr(self._bridge, "emit_names_changed", None)
         if batch and callable(emit) and not self._stop_requested.is_set():
             emit(batch)
@@ -886,11 +905,26 @@ def main() -> int:
     singleton_server.listen(singleton_name)
 
     # 启动清扫必须在单实例确认之后：否则第二实例会扫掉第一实例的在途留底暂存。
-    try:
-        from .versioning.vault import sweep_stale_snapshot_temps
-        sweep_stale_snapshot_temps()  # 单实例确认后，残留暂存均属已退出的历史运行
-    except Exception:  # noqa: BLE001
-        log.warning("stale snapshot temp sweep failed", exc_info=True)
+    # 2026-12-07：挪出主线程、错峰到首屏之后。它要把整个 %TEMP% 列一遍——本机
+    # D:\Temp 有 15 万个条目，单是列目录就要 0.57 秒，以前全压在窗口出来之前。
+    # 挪到后台后本次运行可能已经开始留底，所以只删「本次启动之前」就有的暂存：
+    # max_age 取「距启动的秒数 + 5 秒余量」，本次运行新建的一律不碰。
+    _start_wall = time.time()
+
+    def _sweep_snapshot_temps_later() -> None:
+        time.sleep(_STARTUP_SWEEP_DELAY_SEC)
+        try:
+            from .versioning.vault import sweep_stale_snapshot_temps
+            sweep_stale_snapshot_temps(
+                max_age_sec=max(1.0, time.time() - _start_wall + 5.0))
+        except Exception:  # noqa: BLE001
+            log.warning("stale snapshot temp sweep failed", exc_info=True)
+
+    threading.Thread(
+        target=_sweep_snapshot_temps_later,
+        name="PPTDoctorTempSweep",
+        daemon=True,
+    ).start()
     try:
         from .versioning.vault import sweep_stale_migration_backups
         # 超龄迁移备份（index.db*.bak / vault/backups/versions-pre-*.db）后台清扫，不拖启动

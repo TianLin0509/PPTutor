@@ -25,8 +25,15 @@ except Exception:  # noqa: BLE001
         return True
 
 from ..config import PPT_EXTS
-from ..health import human_bytes
 from .bg_task import BackgroundTask
+
+
+def human_bytes(n) -> str:
+    """延迟导入 health：它连带 stats / report_insights（年度报告词频），首屏用不到。"""
+    from ..health import human_bytes as _impl
+    return _impl(n)
+
+
 
 _log = logging.getLogger(__name__)
 
@@ -642,24 +649,9 @@ class DashboardView(QWidget):
         else:
             conn = fallback_conn
 
-        file_count = page_count = 0
-        rows: list = []
-        if conn is not None:
-            from .. import db
-            try:
-                s = db.stats(conn, exts=PPT_EXTS)  # 仪表盘 KPI 只算 PPT
-                file_count, page_count = s["file_count"], s["page_count"]
-            except Exception:  # noqa: BLE001
-                _log.warning("db.stats failed in dashboard", exc_info=True)
-            try:
-                rows = conn.execute(
-                    "SELECT path, name, mtime FROM files WHERE lower(ext) IN (%s) "
-                    "ORDER BY mtime DESC LIMIT 400" % ",".join("?" * len(PPT_EXTS)),
-                    tuple(e.lower() for e in PPT_EXTS),
-                ).fetchall()
-            except Exception:  # noqa: BLE001
-                _log.warning("db files query failed in dashboard", exc_info=True)
-                rows = []
+        snap = _library_snapshot(conn)
+        file_count, page_count = snap["file_count"], snap["page_count"]
+        rows: list = snap["rows"]
 
         enabled_fn = getattr(self._win, "_version_feature_enabled", None)
         version_enabled = bool(enabled_fn()) if callable(enabled_fn) else version_mgr is not None
@@ -691,17 +683,8 @@ class DashboardView(QWidget):
             rest = sum(v for _, v in folders_sorted[5:])
             top_folders = folders_sorted[:4] + [("其他", rest)]
 
-        recents: list[tuple[str, str, str, str]] = []
-        age_buckets: list[tuple[str, int]] = []
-        if conn is not None:
-            from .. import db
-            try:
-                for fr in db.recent_files(conn, limit=6, exts=PPT_EXTS):
-                    recents.append((fr.name, _rel_time(fr.mtime),
-                                    f"{fr.page_count}页" if fr.page_count else "", fr.path))
-            except Exception:  # noqa: BLE001
-                _log.warning("recent_files failed in dashboard", exc_info=True)
-            age_buckets = _age_buckets(conn)
+        recents: list[tuple[str, str, str, str]] = snap["recents"]
+        age_buckets: list[tuple[str, int]] = snap["age_buckets"]
 
         health_summary = _scan_health_summary(conn)
 
@@ -740,24 +723,9 @@ class DashboardView(QWidget):
 
     def _recompute(self) -> None:
         conn = self._conn()
-        file_count = page_count = 0
-        rows: list = []
-        if conn is not None:
-            from .. import db
-            try:
-                s = db.stats(conn, exts=PPT_EXTS)  # 仪表盘 KPI 只算 PPT
-                file_count, page_count = s["file_count"], s["page_count"]
-            except Exception:  # noqa: BLE001
-                _log.warning("db.stats failed in dashboard", exc_info=True)
-            try:
-                rows = conn.execute(
-                    "SELECT path, name, mtime FROM files WHERE lower(ext) IN (%s) "
-                    "ORDER BY mtime DESC LIMIT 400" % ",".join("?" * len(PPT_EXTS)),
-                    tuple(e.lower() for e in PPT_EXTS),
-                ).fetchall()
-            except Exception:  # noqa: BLE001
-                _log.warning("db files query failed in dashboard", exc_info=True)
-                rows = []
+        snap = _library_snapshot(conn)
+        file_count, page_count = snap["file_count"], snap["page_count"]
+        rows: list = snap["rows"]
 
         # 版本 KPI 三数分开：留版文档 / 快照总数 / 真正可回退文档。
         vm = getattr(self._win, "_version_mgr", None)
@@ -810,17 +778,9 @@ class DashboardView(QWidget):
                   "版本管理未开启 · 开启后，每次保存可自动留存历史版本"))
 
         # 最近活跃列表（取真实最近文件名 + 相对时间）
-        recents: list[tuple[str, str, str, str]] = []
         if conn is not None:
-            from .. import db
-            try:
-                for fr in db.recent_files(conn, limit=6, exts=PPT_EXTS):
-                    recents.append((fr.name, _rel_time(fr.mtime),
-                                    f"{fr.page_count}页" if fr.page_count else "", fr.path))
-            except Exception:  # noqa: BLE001
-                _log.warning("recent_files failed in dashboard", exc_info=True)
-            self._topics = _age_buckets(conn) or top_folders
-        self._recent = recents
+            self._topics = snap["age_buckets"] or top_folders
+        self._recent = snap["recents"]
 
     def _apply_data(self) -> None:
         for i, (num, lab, sub) in enumerate(getattr(self, "_kpi_vals",
@@ -1023,36 +983,129 @@ def _folder_label(path: str) -> str:
     return f"{parent}/{name}" if parent else name
 
 
-def _age_buckets(conn) -> list[tuple[str, int]]:
-    """全库 PPT 按最后修改时间分档：本周 / 本月 / 半年内 / 一年内 / 更早（SQL 一次算完）。"""
-    if conn is None:
-        return []
+_RECENT_ROWS = 400   # 文件夹构成 / 本周柱图取的「最近修改」行数
+_RECENT_SHOW = 6     # 最近活跃列表条数（与 db.recent_files(limit=6) 同口径）
+
+# 年龄分档的 5 个 SUM 片段；_age_buckets 与合并查询共用，保证口径一字不差。
+_AGE_SUM_SQL = (
+    "SUM(CASE WHEN mtime >= ? THEN 1 ELSE 0 END), "
+    "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
+    "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
+    "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
+    "SUM(CASE WHEN mtime < ? THEN 1 ELSE 0 END)"
+)
+
+
+def _age_edges() -> list[tuple[str, float]]:
+    """年龄分档的边界（本周一 0 点 / 30 天 / 182 天 / 365 天）。"""
     now = time.time()
     day = 86400
     week_start = datetime.datetime.combine(
         (datetime.datetime.now() - datetime.timedelta(days=datetime.datetime.now().weekday())).date(),
         datetime.time()).timestamp()
-    edges = [("本周", week_start), ("本月", now - 30 * day), ("半年内", now - 182 * day),
-             ("一年内", now - 365 * day)]
+    return [("本周", week_start), ("本月", now - 30 * day), ("半年内", now - 182 * day),
+            ("一年内", now - 365 * day)]
+
+
+def _age_params(edges) -> tuple:
+    return (edges[0][1], edges[0][1], edges[1][1], edges[1][1], edges[2][1],
+            edges[2][1], edges[3][1], edges[3][1])
+
+
+def _age_result(edges, counts) -> list[tuple[str, int]]:
+    labels = [e[0] for e in edges] + ["更早"]
+    return [(lab, n) for lab, n in zip(labels, counts) if n]
+
+
+def _age_buckets(conn) -> list[tuple[str, int]]:
+    """全库 PPT 按最后修改时间分档：本周 / 本月 / 半年内 / 一年内 / 更早（SQL 一次算完）。"""
+    if conn is None:
+        return []
+    edges = _age_edges()
     try:
         exts = tuple(e.lower() for e in PPT_EXTS)
         marks = ",".join("?" * len(exts))
         row = conn.execute(
-            "SELECT "
-            "SUM(CASE WHEN mtime >= ? THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN mtime < ? AND mtime >= ? THEN 1 ELSE 0 END), "
-            f"SUM(CASE WHEN mtime < ? THEN 1 ELSE 0 END) FROM files WHERE lower(ext) IN ({marks})",
-            (edges[0][1], edges[0][1], edges[1][1], edges[1][1], edges[2][1],
-             edges[2][1], edges[3][1], edges[3][1], *exts),
+            f"SELECT {_AGE_SUM_SQL} FROM files WHERE lower(ext) IN ({marks})",
+            (*_age_params(edges), *exts),
         ).fetchone()
     except Exception:  # noqa: BLE001
         _log.warning("age buckets failed in dashboard", exc_info=True)
         return []
-    labels = [e[0] for e in edges] + ["更早"]
     counts = [int(v or 0) for v in row] if row else []
-    return [(lab, n) for lab, n in zip(labels, counts) if n]
+    return _age_result(edges, counts)
+
+
+def _recent_tuple(name, mtime, page_count, path) -> tuple[str, str, str, str]:
+    return (name, _rel_time(mtime), f"{page_count}页" if page_count else "", path)
+
+
+def _library_snapshot(conn) -> dict:
+    """仪表盘要的 files 表统计，尽量少扫表（原来 7 条 SQL，现在 3 条）。
+
+    - 文件数 + 年龄分档：一条聚合 SQL 同时算 COUNT(*) 与 5 个分档 SUM
+      （替代 db.stats 的 COUNT / 按 status 分组 + _age_buckets；status 分组仪表盘从来没用）；
+    - 页数：与 db.stats 完全相同的 pages_raw 计数 SQL；
+    - 最近 400 条：多取 page_count 一列，前 6 条直接当「最近活跃」
+      （db.recent_files 是同一 WHERE、同一 ORDER BY mtime DESC，只是 LIMIT 6；
+       SQLite 排序对同 mtime 按扫描顺序稳定，前 6 条与 LIMIT 6 一致，有测试钉住）。
+
+    任一合并查询失败就退回原来的逐条查询（db.stats / _age_buckets / db.recent_files），
+    异常兜底与日志行为和改前一致。
+    """
+    out = {"file_count": 0, "page_count": 0, "rows": [], "recents": [], "age_buckets": []}
+    if conn is None:
+        return out
+    from .. import db
+    exts = tuple(e.lower() for e in PPT_EXTS)
+    marks = ",".join("?" * len(exts))
+    where = f" WHERE lower(ext) IN ({marks})"
+
+    # ① 文件数 + 年龄分档 + 页数
+    edges = _age_edges()
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*), {_AGE_SUM_SQL} FROM files{where}",
+            (*_age_params(edges), *exts),
+        ).fetchone()
+        pc = conn.execute(
+            f"SELECT COUNT(*) FROM pages_raw WHERE file_id IN (SELECT id FROM files{where})", exts,
+        ).fetchone()[0]
+        out["file_count"], out["page_count"] = row[0], pc
+        out["age_buckets"] = _age_result(edges, [int(v or 0) for v in row[1:]])
+    except Exception:  # noqa: BLE001
+        _log.debug("merged dashboard stats failed; falling back", exc_info=True)
+        try:
+            s = db.stats(conn, exts=PPT_EXTS)  # 仪表盘 KPI 只算 PPT
+            out["file_count"], out["page_count"] = s["file_count"], s["page_count"]
+        except Exception:  # noqa: BLE001
+            _log.warning("db.stats failed in dashboard", exc_info=True)
+        out["age_buckets"] = _age_buckets(conn)
+
+    # ② 最近 400 条（顺带出最近 6 条）
+    rows_ok = False
+    try:
+        out["rows"] = conn.execute(
+            f"SELECT path, name, mtime, page_count FROM files{where} "
+            f"ORDER BY mtime DESC LIMIT {_RECENT_ROWS}",
+            exts,
+        ).fetchall()
+        rows_ok = True
+    except Exception:  # noqa: BLE001
+        _log.warning("db files query failed in dashboard", exc_info=True)
+        out["rows"] = []
+    recents: list[tuple[str, str, str, str]] = []
+    try:
+        if rows_ok:
+            for r in out["rows"][:_RECENT_SHOW]:
+                recents.append(_recent_tuple(r["name"], r["mtime"], r["page_count"], r["path"]))
+        else:
+            for fr in db.recent_files(conn, limit=_RECENT_SHOW, exts=PPT_EXTS):
+                recents.append(_recent_tuple(fr.name, fr.mtime, fr.page_count, fr.path))
+    except Exception:  # noqa: BLE001
+        _log.warning("recent_files failed in dashboard", exc_info=True)
+    out["recents"] = recents
+    return out
 
 
 def _rel_time(ts: float) -> str:
