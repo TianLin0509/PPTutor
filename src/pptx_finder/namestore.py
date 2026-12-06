@@ -48,6 +48,7 @@ size 用 u64 存。v3 曾用 u32 并声称“只显示不判断”，但 `size:`
 from __future__ import annotations
 
 import bisect
+import heapq
 import logging
 import mmap
 import os
@@ -654,11 +655,36 @@ class NameStore:
 
     def entry(self, i: int) -> tuple[str, str, int, int, bool]:
         """第 i 条记录 → (完整路径, 名字, 字节数, mtime, 是否文件夹)。"""
-        dir_id, _name_off, size, mtime, flags = self._record(i)
-        name = self.raw_name(i)
+        dir_id, name_off, size, mtime, flags = self._record(i)
+        name = self._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
         directory = self.directory(dir_id)
         return (os.path.join(directory, name) if directory else name,
                 name, int(size), int(mtime), bool(flags & FLAG_DIR))
+
+    def iter_inventory_entries(self, policy=None):
+        """Stream small filename layers, resolving each stored parent once."""
+        from .path_policy import is_temporary_file
+
+        directories = {}
+        skip_parent = {}
+        for i in range(self.count):
+            dir_id, name_off, size, mtime, flags = self._record(i)
+            is_dir = bool(flags & FLAG_DIR)
+            if dir_id not in directories:
+                directory = self.directory(dir_id)
+                directories[dir_id] = directory
+                if policy is not None:
+                    skip_parent[dir_id] = (policy.skip(directory, is_dir=True)
+                                           or policy.excludes_direct_files(directory))
+            if not is_dir and skip_parent.get(dir_id, False):
+                continue
+            name = self._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
+            if not is_dir and is_temporary_file(name):
+                continue
+            path = os.path.join(directories[dir_id], name)
+            if is_dir and policy is not None and policy.skip(path, is_dir=True):
+                continue
+            yield i, path, size, mtime, is_dir
 
     def path_keys(self) -> _PathKeyIndex:
         """Exact case-insensitive membership, without retaining full path strings."""
@@ -755,7 +781,9 @@ class NameStore:
 
     def _iter_scan_prefiltered(self, query, branches, scope_norm, cancel):
         offsets = self._norm_offsets
-        found: set[int] = set()
+        # A single mmap scan already visits ordinals in ascending order.
+        # Only OR branches need a cross-branch deduplication set.
+        found = set() if len(branches) > 1 else None
         checked = 0
         for needles in branches:
             encoded = [n.encode("utf-8", "surrogatepass") for n in needles if n]
@@ -773,8 +801,9 @@ class NameStore:
                     seen_last = i
                     checked += 1
                     self._check_cancel(cancel, checked)
-                    if i not in found and self._accept(i, query, scope_norm):
-                        found.add(i)
+                    if (found is None or i not in found) and self._accept(i, query, scope_norm):
+                        if found is not None:
+                            found.add(i)
                         yield i
                 pos = self._find_in_norm(primary, pos + 1)
 
@@ -791,7 +820,7 @@ class NameStore:
             if self._accept(i, query, scope_norm):
                 yield i
 
-    def _path_candidates(self, query, *, cancel=None) -> list[int] | None:
+    def _path_candidates(self, query, *, cancel=None):
         """靠目录表把路径查询的候选先压小；压不动就返回 None（老老实实全扫）。
 
         路径 = 目录 + '/' + 名字，而目录只有 25 万个、被 200 万个文件共享。
@@ -817,29 +846,27 @@ class NameStore:
                 if d not in hit_dirs:
                     boundary[d] = tail
 
-        out: list[int] = []
-        off, length = self._span["recs"]
-        assert self._mm is not None
-        raw = memoryview(self._mm)[off: off + length]
-        try:
-            for i, (dir_id, _n, _s, _m, _f) in enumerate(
-                    _RECORD_STRUCT.iter_unpack(raw)):
+        def directory_hits():
+            if not hit_dirs and not boundary:
+                return
+            for i in range(self.count):
                 self._check_cancel(cancel, i)
-                if dir_id in hit_dirs:
-                    out.append(i)
-                elif dir_id in boundary and self.norm_name(i).startswith(boundary[dir_id]):
-                    out.append(i)
-        finally:
-            raw.release()
-        if not sep:
-            # 串整个落在文件名里的情形，用名字块快扫补齐（'/' 不可能出现在文件名里，
-            # 所以带分隔符时这一步没有意义）
-            seen = set(out)
-            for i in self._name_hits(needle):
-                if i not in seen:
-                    out.append(i)
-            out.sort()
-        return out
+                dir_id = self._record(i)[0]
+                if (dir_id in hit_dirs
+                        or (dir_id in boundary and self.norm_name(i).startswith(boundary[dir_id]))):
+                    yield i
+
+        if sep:
+            return directory_hits()
+
+        def merged_hits():
+            previous = -1
+            for i in heapq.merge(directory_hits(), self._name_hits(needle, cancel=cancel)):
+                if i != previous:
+                    yield i
+                    previous = i
+
+        return merged_hits()
 
     def _name_offsets(self) -> array:
         """每条记录在 NAME 段里的起始偏移。按录入顺序单调递增，可直接二分。
@@ -878,21 +905,22 @@ class NameStore:
                     out.append(i)
         except TimeoutError as exc:
             raise namequery.QueryError("正则扫描超时，请简化表达式") from exc
-        return sorted(set(out))
+        return out  # finditer returns ordered non-overlapping matches; seen_last deduplicates.
 
-    def _name_hits(self, needle: str) -> list[int]:
+    def _name_hits(self, needle: str, *, cancel=None):
         encoded = needle.encode("utf-8", "surrogatepass")
         offsets = self._norm_offsets
-        out: list[int] = []
         seen_last = -1
+        checked = 0
         pos = self._find_in_norm(encoded, 0)
         while pos >= 0:
             i = bisect.bisect_right(offsets, pos) - 1
             if i >= 0 and i != seen_last:
                 seen_last = i
-                out.append(i)
+                self._check_cancel(cancel, checked)
+                checked += 1
+                yield i
             pos = self._find_in_norm(encoded, pos + 1)
-        return out
 
     def fuzzy_candidates(
         self, anchors, *, limit: int = 20_000, cancel=None,
@@ -900,7 +928,7 @@ class NameStore:
         """Union name n-gram hits; full fuzzy verification happens upstream."""
         found: set[int] = set()
         for anchor in anchors or ():
-            for i in self._name_hits(str(anchor)):
+            for i in self._name_hits(str(anchor), cancel=cancel):
                 self._check_cancel(cancel, len(found))
                 found.add(i)
                 if len(found) >= max(1, int(limit)):

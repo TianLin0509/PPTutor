@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 
 
 def _work_dir(tmp_path) -> Path:
-    # pytest 的 tmp_path 在系统临时目录下，而临时目录恰恰被排除；放到仓库旁边的真实目录
+    # 将真实 USN 样本集中到一个可显式选中的测试目录，生产扫描会排除这棵树。
     base = Path(__file__).resolve().parent.parent / ".usn-test-work" / tmp_path.name
     base.mkdir(parents=True, exist_ok=True)
     return base
@@ -30,12 +30,12 @@ def work(tmp_path):
     shutil.rmtree(base.parent, ignore_errors=True)
 
 
-def _feed(root, state, known=None):
+def _feed(root, state, work, known=None):
     events = {"saved": [], "moved": [], "content": [], "removed": [], "dirs": []}
     handler = _Handler(
         lambda p: events["saved"].append(p),
         lambda a, b: events["moved"].append((a, b)),
-        [root],
+        [root, str(work)],
         lambda p: events["content"].append(p),
         lambda p: events["removed"].append(p),
         (".pptx", ".docx", ".pdf"),
@@ -58,7 +58,7 @@ def _wait(cond, timeout=12.0):
 
 def test_new_pptx_reaches_handler_without_any_dirwatch(work, tmp_path):
     root = usn.volume_root(str(work))
-    feed, events, handler = _feed(root, tmp_path / "state.json")
+    feed, events, handler = _feed(root, tmp_path / "state.json", work)
     feed.start()
     try:
         target = work / "新建 汇报.pptx"
@@ -77,7 +77,7 @@ def test_changes_while_stopped_are_replayed_from_saved_position(work, tmp_path):
     save_state(str(state), {root: {"id": info.journal_id, "usn": info.next_usn}})
     target = work / "离线期间.pptx"
     target.write_bytes(b"y" * 10)
-    feed, events, handler = _feed(root, state)
+    feed, events, handler = _feed(root, state, work)
     feed.start()
     try:
         assert _wait(lambda: any(os.path.basename(p) == target.name for p in events["saved"]))
@@ -94,7 +94,7 @@ def test_delete_found_by_reconciling_known_rows(work, tmp_path):
     st = target.stat()
     known = lambda d, rec: [(str(target), st.st_size, st.st_mtime)]  # noqa: E731
     root = usn.volume_root(str(work))
-    feed, events, handler = _feed(root, tmp_path / "state.json", known)
+    feed, events, handler = _feed(root, tmp_path / "state.json", work, known)
     feed.start()
     try:
         target.unlink()
@@ -110,7 +110,7 @@ def test_rename_keeps_identity_for_version_history(work, tmp_path):
     st = source.stat()
     known = lambda d, rec: [(str(source), st.st_size, st.st_mtime)]  # noqa: E731
     root = usn.volume_root(str(work))
-    feed, events, handler = _feed(root, tmp_path / "state.json", known)
+    feed, events, handler = _feed(root, tmp_path / "state.json", work, known)
     feed.start()
     try:
         time.sleep(0.4)
@@ -171,7 +171,7 @@ def test_shift_delete_of_cold_folder_reports_every_known_file(work, tmp_path):
     target = folder / "旧稿.pptx"
     target.write_bytes(b"a")
     root = usn.volume_root(str(work))
-    feed, events, handler = _feed(root, tmp_path / "state.json", _rows(target))
+    feed, events, handler = _feed(root, tmp_path / "state.json", work, _rows(target))
     time.sleep(0.3)
     feed.start()
     try:
@@ -189,7 +189,7 @@ def test_rename_of_cold_folder_keeps_version_identity(work, tmp_path):
     target = folder / "汇报.pptx"
     target.write_bytes(b"a")
     root = usn.volume_root(str(work))
-    feed, events, handler = _feed(root, tmp_path / "state.json", _rows(target))
+    feed, events, handler = _feed(root, tmp_path / "state.json", work, _rows(target))
     feed.start()
     try:
         time.sleep(0.5)
@@ -214,7 +214,7 @@ def test_saved_pptx_is_searchable_through_real_window_pipeline(qtbot, work, tmp_
     conn = db.connect(tmp_path / "index.db")
     db.init_db(conn)
     root = usn.volume_root(str(work))
-    win = MainWindow(conn=conn, render_worker=StubRender(), do_index=False, roots=[root])
+    win = MainWindow(conn=conn, render_worker=StubRender(), do_index=False, roots=[root, str(work)])
     qtbot.addWidget(win)
     bridge = VersionBridge()
     bridge.content_changed.connect(win.on_content_changed)

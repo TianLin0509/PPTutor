@@ -21,6 +21,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from . import namestore
+from .path_policy import IndexPathPolicy, is_temporary_file
 
 #: 热层条目上限。正常情况下每轮增量对账都会把它清空，只有增量层也满了才会涨到这里；
 #: 超出时丢最早的（它们已经等了最久，下次全盘扫描会收进来）。
@@ -35,13 +36,14 @@ class HotNames:
         self._seq = 0
         self._max = max(1, int(max_entries))
         self.evicted = 0
+        self.needs_disk_cleanup = False
 
     def __len__(self) -> int:
         return len(self._items)
 
     def note(self, path: str) -> bool:
         """Record every change; return whether the name still needs publishing."""
-        if not path or os.path.basename(path).startswith("~$"):
+        if not path or is_temporary_file(os.path.basename(path)):
             return False
         key = os.path.normcase(path)
         previous = self._items.get(key)
@@ -84,16 +86,20 @@ class HotNames:
     def clear(self) -> None:
         self._items.clear()
 
-    def restore_from_disk(self) -> int:
+    def restore_from_disk(self, *, index_roots=None) -> int:
         """启动时接上上次没来得及并入增量层的热层条目，否则第一次重写会把它们覆盖掉。"""
         store = namestore.open_store(namestore.HOT)
         if store is None:
             return 0
         try:
-            for i in range(store.count):
-                self.note(store.entry(i)[0])
+            policy = IndexPathPolicy(index_roots) if index_roots is not None else None
+            count = 0
+            for _i, path, _size, _mtime, _is_dir in store.iter_inventory_entries(policy):
+                self.note(path)
+                count += 1
             self.mark_written(self.snapshot())
-            return store.count
+            self.needs_disk_cleanup = count != store.count
+            return count
         finally:
             store.close()
 

@@ -129,7 +129,7 @@ def test_handler_stop_cancels_all_pending_callbacks():
     assert not h._timers
 
 
-def test_handler_retries_transient_missing_pptx_with_a_hard_limit(monkeypatch):
+def test_handler_retries_transient_missing_pptx_with_a_hard_limit(tmp_path, monkeypatch):
     """PowerPoint 原子保存的短暂缺口不能直接吞掉，同时重试必须有上限。"""
     callbacks = []
     scheduled = []
@@ -153,15 +153,16 @@ def test_handler_retries_transient_missing_pptx_with_a_hard_limit(monkeypatch):
         "pptx_finder.versioning.watcher.time.monotonic",
         lambda: clock[0],
     )
-    monkeypatch.setattr("pptx_finder.versioning.watcher.os.path.exists", lambda _p: False)
-    h = _Handler(callbacks.append)
+    h = _Handler(callbacks.append, roots=[str(tmp_path)])
 
-    h._fire("C:\\docs\\atomic-save.pptx")
+    h._fire(str(tmp_path / "atomic-save.pptx"))
+    retry_count = 0
     while scheduled:
         timer = scheduled.pop(0)
         clock[0] += timer.delay
         timer.callback(*timer.args)
+        retry_count += 1
 
     assert callbacks == []
-    assert len(h._retry_delays) == 3
+    assert retry_count == len(h._retry_delays) == 3
     assert not h._timers

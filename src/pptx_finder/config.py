@@ -108,7 +108,18 @@ EXCLUDE_DIR_NAMES: set[str] = {
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".ipynb_checkpoints",
     "gpucache", "code cache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
     "grshadercache", "shadercache", "cachestorage", "cache_data",
+    ".claude-session-hub", ".claude", ".claude-profiles", ".codex", ".codex-profiles",
+    ".gemini", ".antigravity-profiles", ".system_generated", ".cursor", ".opencode",
+    ".weclaw", ".vps-keeper", ".cache", ".gradle", ".cargo", ".rustup", ".nuget",
+    ".m2", ".pnpm-store", ".yarn", ".parcel-cache", ".next", ".nuxt", ".turbo",
+    ".svelte-kit", ".usn-test-work", "computecache", "localcache", "inetcache",
+    "webcache", "browserprofiles", ".tmp",
 }
+EXCLUDE_DIR_PREFIXES = ("$", "pytest-of-", ".venv-", ".tmp-")
+EXCLUDE_APPDATA_LOCAL = (
+    "temp", "packages", "microsoft/edge/user data", "google/chrome/user data",
+    "uv/cache", "pip/cache", "npm-cache",
+)
 
 # 支持的扩展名
 PPTX_EXT = ".pptx"
@@ -291,6 +302,11 @@ def set_version_management_enabled(enabled: bool) -> None:
 
 
 DEFAULT_VERSION_VAULT_DIR = ""  # 空 = 默认 data_dir()/vault
+_version_vault_revision = 0
+
+
+def version_vault_revision() -> int:
+    return _version_vault_revision
 
 
 def get_version_vault_dir(default: str = DEFAULT_VERSION_VAULT_DIR) -> str:
@@ -300,7 +316,9 @@ def get_version_vault_dir(default: str = DEFAULT_VERSION_VAULT_DIR) -> str:
 
 
 def set_version_vault_dir(path: str) -> None:
+    global _version_vault_revision
     update_ui_settings(version_vault_dir=str(path or "").strip())
+    _version_vault_revision += 1
 
 
 def validate_version_vault_dir(path: str) -> str | None:

@@ -39,7 +39,7 @@ from .config import (
     ext_path,
 )
 from .document_parser import parse_document
-from .path_policy import explicit_project_output_roots, is_project_output_path
+from .path_policy import IndexPathPolicy, is_project_output_path, is_temporary_file
 from .text_tokenize import normalize, tokenize
 
 log = logging.getLogger(__name__)
@@ -383,28 +383,19 @@ def purge_non_content_filename_only(
 
 
 def _inventory_dir_excluded(directory: str, index_roots=()) -> bool:
-    """盘点目录对账的剪枝：与全盘扫描 (scanner.iter_ppt_files) 的目录规则保持一致。
-
-    系统 Temp 的判定必须相对索引根、而不是看绝对路径：用户显式把某个 Temp 下的
-    目录设为索引根时（测试夹具也是这么用的），那就是正常业务目录，剪掉它等于
-    这个根永远不生效。未提供根时不做 Temp 判定——watcher 侧的 _skip_path 已经
-    带着根信息挡过一道，这里再按绝对路径猜只会误伤。
-    """
+    """Apply the scan policy where roots are available; keep rootless calls compatible."""
     from .config import EXCLUDE_DIR_NAMES, data_dir
-    from .scanner import _is_system_temp_subtree
 
+    if index_roots:
+        return IndexPathPolicy(index_roots).skip(directory, is_dir=True)
     norm = os.path.normcase(os.path.abspath(directory))
-    if norm.startswith(os.path.normcase(os.path.abspath(str(data_dir())))):
+    data_root = os.path.normcase(os.path.abspath(data_dir()))
+    if norm == data_root or norm.startswith(data_root + os.sep):
         return True  # 自己的索引库 / 版本库 / 缓存
     excluded = {e.lower() for e in EXCLUDE_DIR_NAMES}
     for seg in (p for p in norm.replace("/", "\\").split("\\") if p):
         if seg in excluded or seg.startswith("$"):
             return True
-    for root in index_roots or ():
-        if _path_under_any_root(directory, (os.path.normcase(os.path.abspath(root)),)):
-            if _is_system_temp_subtree(directory, root):
-                return True
-            break
     return is_project_output_path(directory)
 
 
@@ -494,7 +485,7 @@ def reconcile_inventory_dir(
         except OSError:
             continue
         name = entry.name
-        if name.startswith("~$"):
+        if is_temporary_file(name):
             continue
         ext = os.path.splitext(name)[1].lower()
         if ext in content_exts:
@@ -728,7 +719,7 @@ def update_index(
     )
     # 本轮真正会解析的内容类型：决定 filename_only 盘点行是否需要重走解析流程
     parse_enabled_exts = {e for e in CONTENT_EXTS if e in allowed_exts}
-    selected_output_roots = explicit_project_output_roots(roots)
+    policy = IndexPathPolicy(roots)
     scan_started_at = time.monotonic()
 
     def scan_heartbeat(directories_seen: int, _current: str) -> None:
@@ -774,18 +765,8 @@ def update_index(
 
     inline = workers == 1 and not isolated_worker
     max_workers = workers or min(os.cpu_count() or 4, 8)
-    if not inline:
-        tokenize("预热")  # 主线程先触发 OpenCC 繁简词典加载，避免多线程首次并发竞态
-    if inline:
-        ex = None
-    elif isolated_worker:
-        ex = _make_executor(max_workers, background=True)
-    else:
-        ex = _make_executor(max_workers)
-    summary["executor"] = (
-        "inline" if ex is None
-        else ("process" if isinstance(ex, ProcessPoolExecutor) else "thread")
-    )
+    ex = None
+    summary["executor"] = "inline" if inline else "unused"
     futs: dict[Any, Path] = {}
     started: dict[Any, float] = {}  # future → 投递时刻，用于单文件超时判定
     total = 0  # 需解析的 .pptx 数（随扫描增长）
@@ -840,6 +821,12 @@ def update_index(
         _emit(p)
 
     def submit(p: Path) -> None:
+        nonlocal ex
+        if ex is None:
+            tokenize("预热")  # Load the OpenCC dictionary before concurrent parser calls.
+            ex = (_make_executor(max_workers, background=True) if isolated_worker
+                  else _make_executor(max_workers))
+            summary["executor"] = "process" if isinstance(ex, ProcessPoolExecutor) else "thread"
         f = (
             ex.submit(_index_one, str(p))
             if compute_content_hash
@@ -1013,10 +1000,7 @@ def update_index(
                 # it explicitly during the policy-version rescan; ordinary
                 # user folders named dist are not classified here.
                 and (
-                    is_project_output_path(
-                        path,
-                        explicit_output_roots=selected_output_roots,
-                    )
+                    policy.skip(path)
                     or _path_is_explicitly_missing(path)
                 )
             ):
@@ -1202,7 +1186,7 @@ def index_single(
     其他记录。供实时 watcher 使用——新建、改存、移动、删除都无需全盘重扫。
     """
     p = Path(path)
-    if p.name.startswith("~$"):
+    if is_temporary_file(p.name):
         # Office 临时锁文件：与 scanner 口径一致，watcher 增量同样不登记
         return False
     try:
