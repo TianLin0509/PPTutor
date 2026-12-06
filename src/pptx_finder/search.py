@@ -1132,21 +1132,29 @@ def search_names(store, query: str, *, limit: int = 200,
         # 仍要跑满 7.3 秒。预算对象把墙钟、工作量、取消三件事一起管住。
         budget = search_relax.RelaxBudget(cancel=cancel)
         if anchors and len(strict) <= _FUZZY_TRIGGER_MAX_STRICT:
-            for pos, st in enumerate(stores):
-                if budget.exhausted:
+            scores_by_name: dict[str, float] = {}
+            for pos in range(len(stores) - 1, -1, -1):
+                if budget.time_exhausted():
                     break
-                for i in st.fuzzy_candidates(anchors, cancel=cancel):
-                    if budget.exhausted:
-                        break
+                st = stores[pos]
+                for i in st.iter_fuzzy_candidates(anchors, cancel=cancel, budget=budget):
+                    name = st.raw_name(i)
+                    if ext_filter is not None and (os.path.splitext(name)[1].lower() not in ext_filter
+                                                   or st.record_for(i).is_dir):
+                        continue
+                    score = scores_by_name.get(name)
+                    if score is None:
+                        score = search_relax.fuzzy_name_score(query, name, budget=budget, anchors=anchors)
+                        scores_by_name[name] = score
+                    if not score:
+                        continue
                     row = row_from(st, i)
                     if row is None:
                         continue
                     key = os.path.normcase(row[0])
-                    if key in suffix_overrides[pos]:
+                    if any(key in index for index in suffix_overrides[pos]):
                         continue
-                    score = search_relax.fuzzy_name_score(
-                        query, row[1], budget=budget, anchors=anchors)
-                    if score and score > fuzzy_scores.get(key, 0.0):
+                    if score > fuzzy_scores.get(key, 0.0):
                         fuzzy_rows[key] = row
                         fuzzy_scores[key] = score
             fuzzy_relaxation = search_relax.Relaxation(query, "fuzzy")

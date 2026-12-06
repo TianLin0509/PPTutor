@@ -57,6 +57,7 @@ import struct
 import tempfile
 import time
 from array import array
+from collections import deque
 from pathlib import Path
 
 from . import namequery
@@ -74,6 +75,7 @@ FORMAT_VERSION = 4
 HEADER_SIZE = 256
 _RECORD_STRUCT = struct.Struct("<IIQII")
 RECORD_SIZE = _RECORD_STRUCT.size
+_FUZZY_SCAN_BYTES = 1024 * 1024
 SIZE_CAP = 0xFFFFFFFFFFFFFFFF
 FLAG_DIR = 1 << 0
 
@@ -697,7 +699,7 @@ class NameStore:
 
     # ---------------------------------------------------------------- 搜索
 
-    def _find_in_norm(self, needle: bytes, start_rel: int) -> int:
+    def _find_in_norm(self, needle: bytes, start_rel: int, stop_rel: int | None = None) -> int:
         """在 norm 段里找子串，返回段内相对偏移；找不到 -1。
 
         直接问底层 mmap 要（它自带 find 且接受绝对起止），全程零拷贝——
@@ -705,7 +707,8 @@ class NameStore:
         """
         off, length = self._span["norm"]
         assert self._mm is not None
-        hit = self._mm.find(needle, off + start_rel, off + length)
+        end = length if stop_rel is None else min(length, stop_rel)
+        hit = self._mm.find(needle, off + start_rel, off + end)
         return -1 if hit < 0 else hit - off
 
     def dir_norm(self, dir_id: int) -> str:
@@ -910,33 +913,58 @@ class NameStore:
             raise namequery.QueryError("正则扫描超时，请简化表达式") from exc
         return out  # finditer returns ordered non-overlapping matches; seen_last deduplicates.
 
-    def _name_hits(self, needle: str, *, cancel=None):
+    def _name_hits(self, needle: str, *, cancel=None, budget=None):
         encoded = needle.encode("utf-8", "surrogatepass")
         offsets = self._norm_offsets
         seen_last = -1
         checked = 0
-        pos = self._find_in_norm(encoded, 0)
-        while pos >= 0:
+        start = 0
+        length = self._span["norm"][1]
+        while start < length:
+            if budget is None:
+                pos = self._find_in_norm(encoded, start)
+                if pos < 0:
+                    return
+            else:
+                stop = min(length, start + _FUZZY_SCAN_BYTES)
+                pos = self._find_in_norm(encoded, start, stop + len(encoded) - 1)
+                if budget.time_exhausted():
+                    return
+                if pos < 0:
+                    start = stop
+                    yield None  # Let the next anchor run before the next mmap chunk.
+                    continue
             i = bisect.bisect_right(offsets, pos) - 1
             if i >= 0 and i != seen_last:
                 seen_last = i
                 self._check_cancel(cancel, checked)
                 checked += 1
                 yield i
-            pos = self._find_in_norm(encoded, pos + 1)
+            start = pos + 1
 
     def fuzzy_candidates(
-        self, anchors, *, limit: int = 20_000, cancel=None,
+        self, anchors, *, limit: int = 20_000, cancel=None, budget=None,
     ) -> list[int]:
-        """Union name n-gram hits; full fuzzy verification happens upstream."""
+        """Collect candidate ordinals in index order for callers needing a list."""
+        return sorted(self.iter_fuzzy_candidates(anchors, limit=limit, cancel=cancel, budget=budget))
+
+    def iter_fuzzy_candidates(self, anchors, *, limit: int = 20_000, cancel=None, budget=None):
+        """Rotate anchors and yield early so scoring shares the same deadline."""
         found: set[int] = set()
-        for anchor in anchors or ():
-            for i in self._name_hits(str(anchor), cancel=cancel):
-                self._check_cancel(cancel, len(found))
+        streams = deque(self._name_hits(anchor, cancel=cancel, budget=budget)
+                        for anchor in dict.fromkeys(str(a) for a in anchors or () if a))
+        while streams and len(found) < max(1, int(limit)):
+            self._check_cancel(cancel)
+            if budget is not None and budget.time_exhausted():
+                return
+            stream = streams.popleft()
+            i = next(stream, -1)
+            if i == -1:
+                continue
+            streams.append(stream)
+            if i is not None and i not in found:
                 found.add(i)
-                if len(found) >= max(1, int(limit)):
-                    return sorted(found)
-        return sorted(found)
+                yield i
 
     def entries_for_directories(self, directories, *, cancel=None) -> dict[str, tuple]:
         """Return direct-child metadata for exact directories in one record pass.

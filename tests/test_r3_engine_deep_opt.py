@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from itertools import product
 from threading import Event
 from types import SimpleNamespace
 
@@ -8,7 +9,8 @@ import pytest
 from watchdog.events import FileCreatedEvent
 
 from pptx_finder import (
-    config, db, hot_names, indexer, inventory_overlay, namestore, ocr_session, path_policy, scanner,
+    config, db, hot_names, indexer, inventory_overlay, namestore, ocr_session, path_policy,
+    scanner, search, search_relax,
 )
 from pptx_finder.versioning import usn_feed, watcher
 
@@ -328,6 +330,83 @@ def test_fuzzy_name_limit_does_not_scan_all_matching_ordinals(tmp_path, monkeypa
         monkeypatch.setattr(store, '_find_in_norm', find)
         assert store.fuzzy_candidates(['report'], limit=3) == [0, 1, 2]
         assert len(calls) == 3
+
+
+def test_large_fuzzy_candidate_scan_stops_at_shared_deadline(tmp_path, monkeypatch):
+    dest = tmp_path / 'large-names.idx'
+    builder = namestore.NameStoreBuilder()
+    try:
+        for i in range(25_000):
+            builder.add(str(tmp_path / f'common-report-{i}.txt'), 0, 0)
+        builder.write(dest)
+    finally:
+        builder.close()
+
+    clock = [100.0]
+    monkeypatch.setattr(search_relax.time, 'monotonic', lambda: clock[0])
+    with namestore.NameStore(dest) as store:
+        original = store._find_in_norm
+        calls = []
+
+        def find(*args):
+            calls.append(args)
+            clock[0] += 0.01
+            return original(*args)
+
+        monkeypatch.setattr(store, '_find_in_norm', find)
+        budget = search_relax.RelaxBudget(seconds=0.001, ops=3)
+        assert store.fuzzy_candidates(['common'], budget=budget) == []
+        assert budget.exhausted and len(calls) == 1
+
+
+def test_fuzzy_anchors_share_limit_and_skip_known_suffixes(tmp_path):
+    dest = tmp_path / 'anchor-names.idx'
+    builder = namestore.NameStoreBuilder()
+    try:
+        for i in range(20):
+            builder.add(str(tmp_path / f'202-unrelated-{i}.txt'), 0, 0)
+        builder.add(str(tmp_path / 'unique-target.md'), 0, 0)
+        builder.write(dest)
+    finally:
+        builder.close()
+    with namestore.NameStore(dest) as store:
+        assert 20 in store.fuzzy_candidates(['202', 'unique'], limit=3)
+    assert search_relax.fuzzy_anchors('quarterly-report-01.txt') == search_relax.fuzzy_anchors(
+        'quarterly-report-01')
+    assert search_relax.fuzzy_name_score('resmue.md', 'resume.md') > 0
+
+
+def test_fuzzy_search_only_materializes_paths_for_scoring_hits(tmp_path, monkeypatch):
+    dest = tmp_path / 'fuzzy-names.idx'
+    builder = namestore.NameStoreBuilder()
+    try:
+        for name in ('res-irrelevant-conference.md', 'resume.md', 'resume.docx'):
+            builder.add(str(tmp_path / name), 0, 0)
+        builder.write(dest)
+    finally:
+        builder.close()
+    with namestore.NameStore(dest) as store:
+        original = store.entry
+        built = []
+
+        def entry(i):
+            built.append(i)
+            return original(i)
+
+        monkeypatch.setattr(store, 'entry', entry)
+        rows = search.search_names(store, 'resmue', exts=('.md',), exists=lambda _: True)
+        assert [r.name for r in rows] == ['resume.md']
+        assert built == [1]
+
+
+def test_single_edit_fast_path_preserves_short_typo_matches():
+    terms = [''.join(chars) for length in range(6) for chars in product('算力', repeat=length)]
+    for left in terms:
+        for right in terms:
+            assert search_relax._within_one_edit(left, right) == (
+                search_relax._osa_distance(left, right) <= 1)
+            if len(left) >= 3 and search_relax._osa_distance(left, right) <= 1:
+                assert search_relax._one_edit_windows(left).search(right) is not None
 
 
 def test_ocr_closes_job_before_inherited_pipes():
