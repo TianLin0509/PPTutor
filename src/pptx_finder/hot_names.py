@@ -16,9 +16,12 @@ Everything 的做法是拿到变更日志里的每一条记录就直接改内存
 from __future__ import annotations
 
 import os
+import stat
 from collections import OrderedDict
+from dataclasses import dataclass
 
 from . import namestore
+from .path_policy import IndexPathPolicy, is_temporary_file
 
 #: 热层条目上限。正常情况下每轮增量对账都会把它清空，只有增量层也满了才会涨到这里；
 #: 超出时丢最早的（它们已经等了最久，下次全盘扫描会收进来）。
@@ -29,29 +32,56 @@ class HotNames:
     """主线程使用：note() 必须 O(1)。"""
 
     def __init__(self, max_entries: int = HOT_MAX_ENTRIES) -> None:
-        self._items: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        # key -> (path, seq, published_on_disk, memory_overlay_pending)
+        self._items: OrderedDict[str, tuple[str, int, bool, bool]] = OrderedDict()
         self._seq = 0
         self._max = max(1, int(max_entries))
         self.evicted = 0
+        self.needs_disk_cleanup = False
 
     def __len__(self) -> int:
         return len(self._items)
 
-    def note(self, path: str) -> None:
-        if not path or os.path.basename(path).startswith("~$"):
-            return
+    def note(self, path: str) -> bool:
+        """Record every change; return whether the name still needs publishing."""
+        if not path or is_temporary_file(os.path.basename(path)):
+            return False
         key = os.path.normcase(path)
+        previous = self._items.get(key)
+        published = previous is not None and previous[2] and previous[0] == path
+        mem_pending = (previous[3] if previous is not None and previous[0] == path else False) or (not published)
         self._seq += 1
         if key in self._items:
             self._items.move_to_end(key)
-        self._items[key] = (path, self._seq)
+        self._items[key] = (path, self._seq, published, mem_pending)
         while len(self._items) > self._max:
             self._items.popitem(last=False)
             self.evicted += 1
+        return not published
+
+    def mark_written(self, snapshot, missing=()) -> bool:
+        """Acknowledge names only after a successful background publication."""
+        missing = set(missing)
+        retry = False
+        for key, path, seq in snapshot:
+            current = self._items.get(key)
+            if current is not None and current[0] == path:
+                published = key not in missing
+                still_pending = current[3] if current[1] != seq else False
+                self._items[key] = (current[0], current[1], published, still_pending)
+                retry = retry or (not published and current[1] != seq)
+        return retry
 
     def snapshot(self) -> tuple[tuple[str, str, int], ...]:
         """(归一化键, 路径, 记账序号)。交给后台线程，不共享可变状态。"""
-        return tuple((k, p, s) for k, (p, s) in self._items.items())
+        return tuple((k, p, s) for k, (p, s, _published, _mem) in self._items.items())
+
+    def unpublished_paths(self) -> tuple[str, ...]:
+        """尚未确认落盘（或并入增量层）的路径快照，随淘汰/清空自动同步不残留。"""
+        return tuple(p for p, _s, _pub, mem_pending in self._items.values() if mem_pending)
+
+    def unpublished_count(self) -> int:
+        return sum(1 for _p, _s, _pub, mem_pending in self._items.values() if mem_pending)
 
     def drop_folded(self, folded) -> int:
         """增量层已收下的条目从热层撤掉；期间又被改过的（序号变了）保留。"""
@@ -66,15 +96,20 @@ class HotNames:
     def clear(self) -> None:
         self._items.clear()
 
-    def restore_from_disk(self) -> int:
+    def restore_from_disk(self, *, index_roots=None) -> int:
         """启动时接上上次没来得及并入增量层的热层条目，否则第一次重写会把它们覆盖掉。"""
         store = namestore.open_store(namestore.HOT)
         if store is None:
             return 0
         try:
-            for i in range(store.count):
-                self.note(store.entry(i)[0])
-            return store.count
+            policy = IndexPathPolicy(index_roots) if index_roots else None
+            count = 0
+            for _i, path, _size, _mtime, _is_dir in store.iter_inventory_entries(policy):
+                self.note(path)
+                count += 1
+            self.mark_written(self.snapshot())
+            self.needs_disk_cleanup = count != store.count
+            return count
         finally:
             store.close()
 
@@ -91,32 +126,60 @@ def stat_entry(path: str):
         return None
     except OSError as exc:
         raise StatUnavailable(str(exc)) from exc
-    is_dir = os.path.isdir(path)
+    is_dir = stat.S_ISDIR(st.st_mode)
     return path, 0 if is_dir else int(st.st_size), st.st_mtime, is_dir
 
 
-def write_hot_layer(snapshot) -> int:
-    """后台线程：把热层快照写成一份小索引；没有条目就撤掉热层。返回写入条数。"""
+@dataclass(frozen=True)
+class HotWriteResult:
+    count: int
+    changed: bool
+    missing: tuple[str, ...] = ()
+
+
+def refresh_hot_layer(snapshot) -> HotWriteResult:
+    """Stat the snapshot, publishing only when the searchable values change."""
+    entries = []
+    missing = []
+    for key, path, _seq in snapshot:
+        try:
+            entry = stat_entry(path)
+        except StatUnavailable:
+            entry = (path, 0, 0.0, False)
+        if entry is not None:
+            p, size, mtime, is_dir = entry
+            entries.append((p, size, int(mtime), is_dir))
+        else:
+            missing.append(key)
+    store = namestore.open_store(namestore.HOT)
+    if store is not None:
+        try:
+            if store.count == len(entries):
+                previous = {entry[0]: entry[2:]
+                            for entry in (store.entry(i) for i in range(store.count))}
+                if (all(previous.pop(p, None) == (size, mtime, is_dir)
+                        for p, size, mtime, is_dir in entries) and not previous):
+                    return HotWriteResult(len(entries), False, tuple(missing))
+        finally:
+            store.close()
+    elif not entries:
+        return HotWriteResult(0, False, tuple(missing))
     builder = namestore.NameStoreBuilder()
     try:
-        count = 0
-        for _key, path, _seq in snapshot:
-            try:
-                entry = stat_entry(path)
-            except StatUnavailable:
-                entry = (path, 0, 0.0, False)   # 名字照样可搜，大小/时间等下次补
-            if entry is None:
-                continue
-            p, size, mtime, is_dir = entry
+        for p, size, mtime, is_dir in entries:
             if is_dir:
                 builder.add_dir(p, mtime)
             else:
                 builder.add(p, size, mtime)
-            count += 1
-        if count:
+        if entries:
             builder.write(kind=namestore.HOT)
         else:
             namestore.discard(namestore.HOT)
-        return count
+        return HotWriteResult(len(entries), True, tuple(missing))
     finally:
         builder.close()
+
+
+def write_hot_layer(snapshot) -> int:
+    """兼容同步调用：返回热层有效条目数。"""
+    return refresh_hot_layer(snapshot).count

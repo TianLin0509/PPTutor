@@ -1,18 +1,15 @@
-"""Shared path policy for scanner, live watcher, index, and snapshots.
-
-Only generated output folders of recognisable software projects are excluded.
-A generic user folder named ``dist`` or ``artifacts`` remains searchable.  A
-user can also explicitly select a generated output folder as an index root; in
-that case the same opt-in is honoured by every consumer of this policy.
-"""
+"""Shared path policy for full scans, live events and filename layers."""
 from __future__ import annotations
 
 import os
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Iterable
+
+from . import config
 
 _PROJECT_MARKERS = (
     "package.json",
@@ -24,9 +21,9 @@ _PROJECT_MARKERS = (
 _PROJECT_OUTPUT_DIRS = frozenset({"dist", "build", "out", "target", "artifacts"})
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _MARKER_CACHE_TTL_SEC = 2.0
+_MARKER_CACHE_MAX = 4096
 
-# root key -> (marker path which proved the root, last verification time)
-_known_project_roots: dict[str, tuple[str, float]] = {}
+_known_project_roots: OrderedDict[str, tuple[bool, float]] = OrderedDict()
 _known_project_roots_lock = threading.Lock()
 
 
@@ -35,10 +32,124 @@ def _norm(path: str | os.PathLike[str]) -> str:
 
 
 def _under(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
-    try:
-        return os.path.commonpath([_norm(path), _norm(root)]) == _norm(root)
-    except ValueError:
+    return _under_normalized(_norm(path), _norm(root))
+
+
+def _under_normalized(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def is_temporary_file(name: str) -> bool:
+    return name.startswith("~$") or name.casefold().startswith(".pptdoctor-snapshot-")
+
+
+class IndexPathPolicy:
+    """Resolve roots once. Directory rules can be applied without disk probes."""
+
+    def __init__(self, roots=(), *, excludes=None, exclude_roots=None):
+        self._excluded_names = (config.EXCLUDE_DIR_NAMES if excludes is None
+                                else {name.casefold() for name in excludes})
+        if exclude_roots is None:
+            exclude_roots = (config.data_dir(),)
+        self._hard_roots = tuple(_norm(root) for root in exclude_roots)
+        self._temp_roots = system_temp_roots()
+        self._home_prefix = _norm(Path.home()).rstrip(os.sep) + os.sep
+        self._claude_projects = os.path.join(self._home_prefix, ".claude", "projects") + os.sep
+        self._explicit_roots = tuple(dict.fromkeys(_norm(root) for root in roots))
+        self._runtime_roots = tuple(sorted(
+            (root for root in self._explicit_roots
+             if self._runtime_directory(root) or self._home_runtime_directory(root)),
+            key=len, reverse=True,
+        ))
+        self._output_roots = tuple(
+            root for root in self._explicit_roots
+            if not _PROJECT_OUTPUT_DIRS.isdisjoint(root.replace("\\", "/").casefold().split("/"))
+        )
+        self._vault_root = ""
+        self._vault_revision = -1
+        self.refresh_vault()
+
+    def refresh_vault(self) -> bool:
+        revision = config.version_vault_revision()
+        if revision == self._vault_revision:
+            return False
+        vault = config.get_version_vault_dir()
+        self._vault_root = _norm(vault) if vault else ""
+        self._vault_revision = revision
+        return True
+
+    def vault_changed(self) -> bool:
+        return config.version_vault_revision() != self._vault_revision
+
+    def cache_key(self) -> tuple:
+        return (self._explicit_roots, self._hard_roots, self._temp_roots,
+                self._vault_root, self._home_prefix, _include_all_project_outputs())
+
+    def _runtime_directory(self, directory: str) -> bool:
+        folded = directory.replace("\\", "/").casefold().strip("/")
+        parts = folded.split("/")
+        for i, part in enumerate(parts):
+            if part in self._excluded_names or part.startswith(config.EXCLUDE_DIR_PREFIXES):
+                return True
+            if (part in config.EXCLUDE_AGENT_HOME and i + 1 < len(parts)
+                    and parts[i + 1] in ("cache", "worktrees")):
+                return True
+        appdata = "/" + folded + "/"
+        if "/appdata/local/" not in appdata:
+            return False
+        if any(f"/appdata/local/{suffix}/" in appdata for suffix in config.EXCLUDE_APPDATA_LOCAL):
+            return True
+        package = appdata.partition("/appdata/local/packages/")[2].split("/", 2)
+        return len(package) > 1 and package[1] in config.EXCLUDE_PACKAGE_CACHE_DIRS
+
+    def _home_runtime_directory(self, directory: str) -> bool:
+        if not directory.startswith(self._home_prefix):
+            return False
+        relative = directory[len(self._home_prefix):].replace("\\", "/").casefold()
+        agent, _, subpath = relative.partition("/")
+        if any(subpath == item or subpath.startswith(item + "/")
+               for item in config.EXCLUDE_AGENT_HOME.get(agent, ())):
+            return True
+        if agent == ".claude" and subpath.startswith("projects/"):
+            project_parts = subpath.split("/", 3)
+            return len(project_parts) >= 3 and project_parts[2] != "memory"
         return False
+
+    def skips_claude_transcripts(self, directory: str) -> bool:
+        """Only direct JSONL logs in a home Claude project are transcripts."""
+        normalized = os.path.normcase(directory)
+        if not normalized.startswith(self._claude_projects):
+            return False
+        slug = normalized[len(self._claude_projects):].rstrip(os.sep)
+        return bool(slug) and os.sep not in slug
+
+    def skip_normalized(self, path: str, *, is_dir: bool, check_project: bool = True) -> bool:
+        if self._vault_root and _under_normalized(path, self._vault_root):
+            return True
+        if any(_under_normalized(path, root) for root in self._hard_roots):
+            return True
+        directory, name = (path, "") if is_dir else os.path.split(path)
+        if is_temporary_file(name) or (name.casefold().endswith(".jsonl")
+                                       and self.skips_claude_transcripts(directory)):
+            return True
+        explicit = next((r for r in self._runtime_roots if _under_normalized(path, r)), "")
+        if self._runtime_directory(directory[len(explicit):]):
+            return True
+        if self._home_runtime_directory(directory) and not self._home_runtime_directory(explicit):
+            return True
+        for root in self._temp_roots:
+            if _under_normalized(path, root) and not any(
+                    _under_normalized(r, root) and _under_normalized(path, r)
+                    for r in self._explicit_roots):
+                return True
+        # Most paths cannot be generated output. Avoid constructing Path objects for them.
+        if check_project and not _PROJECT_OUTPUT_DIRS.isdisjoint(
+                path.replace("\\", "/").casefold().split("/")):
+            return is_project_output_path(path, explicit_output_roots=self._output_roots)
+        return False
+
+    def skip(self, path, *, is_dir=False, check_project=True):
+        return self.skip_normalized(_norm(path), is_dir=is_dir, check_project=check_project)
 
 
 def system_temp_roots() -> tuple[str, ...]:
@@ -73,27 +184,22 @@ def _project_root_has_marker(root: Path) -> bool:
     now = time.monotonic()
     with _known_project_roots_lock:
         cached = _known_project_roots.get(key)
-    if cached is not None:
-        marker_path, checked_at = cached
-        if now - checked_at < _MARKER_CACHE_TTL_SEC:
-            return True
-        # Positive cache entries are short-lived.  This preserves the hot-path
-        # benefit for event bursts but notices marker deletion without restart.
-        if Path(marker_path).exists():
-            with _known_project_roots_lock:
-                _known_project_roots[key] = (marker_path, now)
-            return True
-        with _known_project_roots_lock:
-            _known_project_roots.pop(key, None)
+        if cached is not None and now - cached[1] < _MARKER_CACHE_TTL_SEC:
+            _known_project_roots.move_to_end(key)
+            return cached[0]
+    found = any((root / marker).exists() for marker in _PROJECT_MARKERS)
+    with _known_project_roots_lock:
+        _known_project_roots[key] = (found, now)
+        _known_project_roots.move_to_end(key)
+        if len(_known_project_roots) > _MARKER_CACHE_MAX:
+            _known_project_roots.popitem(last=False)
+    return found
 
-    for marker in _PROJECT_MARKERS:
-        marker_path = root / marker
-        if marker_path.exists():
-            with _known_project_roots_lock:
-                _known_project_roots[key] = (str(marker_path), now)
-            return True
-    # Do not cache negatives: a marker created after startup must be noticed.
-    return False
+
+def invalidate_project_marker_cache() -> None:
+    """A new full scan must see markers created since the previous scan."""
+    with _known_project_roots_lock:
+        _known_project_roots.clear()
 
 
 def _detected_project_output_root(path: str | os.PathLike[str]) -> Path | None:

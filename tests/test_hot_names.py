@@ -172,7 +172,8 @@ def test_new_any_file_searchable_through_real_journal_pipeline(qtbot, tmp_path, 
     conn = db.connect(tmp_path / "index.db")
     db.init_db(conn)
     root = usn.volume_root(str(work))
-    win = MainWindow(conn=conn, render_worker=StubRender(), do_index=False, roots=[root],
+    win = MainWindow(conn=conn, render_worker=StubRender(), do_index=False,
+                     roots=[root, str(work)],
                      index_all_files_enabled=True)
     qtbot.addWidget(win)
     bridge = VersionBridge()
@@ -259,7 +260,7 @@ def test_hot_write_failure_retries_without_new_events(qtbot, tmp_path, monkeypat
     win, conn = _window(qtbot, tmp_path, monkeypatch)
     f = tmp_path / "写失败后重试.txt"
     f.write_text("x", encoding="utf-8")
-    real = hot_names.write_hot_layer
+    real = hot_names.refresh_hot_layer
     calls = []
 
     def flaky(snap):
@@ -268,7 +269,7 @@ def test_hot_write_failure_retries_without_new_events(qtbot, tmp_path, monkeypat
             raise OSError("disk busy")
         return real(snap)
 
-    monkeypatch.setattr(hot_names, "write_hot_layer", flaky)
+    monkeypatch.setattr(hot_names, "refresh_hot_layer", flaky)
     win.note_names_changed([str(f)])
     qtbot.waitUntil(lambda: _search("写失败后重试") == [f.name], timeout=8000)
     assert len(calls) >= 2

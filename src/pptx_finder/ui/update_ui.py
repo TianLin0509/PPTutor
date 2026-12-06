@@ -226,6 +226,7 @@ class UpdateController(QObject):
         try:
             from .. import openx_recorder
             openx_recorder.RECORDER.remove_listener(self._recorded_cb)
+            openx_recorder.RECORDER.dispose()
         except Exception:  # noqa: BLE001
             pass
         try:

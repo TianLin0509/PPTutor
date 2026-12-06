@@ -20,6 +20,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from .text_tokenize import SEPARATOR_CLASS, normalize
 
@@ -40,15 +41,21 @@ class RelaxBudget:
     全盘文件名三条打分路径共用同一份预算，否则每条各自限一次，合起来还是超。
     """
 
-    __slots__ = ("_deadline", "_ops", "_cancel", "_tick", "exhausted")
+    __slots__ = ("_deadline", "_ops", "_cancel", "exhausted")
 
     def __init__(self, *, seconds: float = RELAX_TIME_BUDGET_SEC,
                  ops: int = RELAX_OPS_BUDGET, cancel=None) -> None:
         self._deadline = time.monotonic() + max(0.0, float(seconds))
         self._ops = max(1, int(ops))
         self._cancel = cancel
-        self._tick = 0
         self.exhausted = False
+
+    def time_exhausted(self) -> bool:
+        """Check deadline and cancellation without spending an edit operation."""
+        if not self.exhausted:
+            self.exhausted = (time.monotonic() >= self._deadline
+                              or (self._cancel is not None and bool(self._cancel())))
+        return self.exhausted
 
     def spend(self) -> bool:
         """扣一次预算。返回 False = 没预算了，调用方必须停下。"""
@@ -58,17 +65,7 @@ class RelaxBudget:
         if self._ops <= 0:
             self.exhausted = True
             return False
-        self._tick += 1
-        # 每 256 次才看一次表：time.monotonic() 本身不便宜，而这个循环最内层
-        # 每秒要跑几十万次。
-        if not (self._tick & 0xFF):
-            if time.monotonic() > self._deadline:
-                self.exhausted = True
-                return False
-            if self._cancel is not None and self._cancel():
-                self.exhausted = True
-                return False
-        return True
+        return not self.time_exhausted()
 
 
 @dataclass(frozen=True)
@@ -192,9 +189,35 @@ def automatic_relaxations(query: str, suggestions=()) -> list[Relaxation]:
     return out
 
 
+_FUZZY_FILE_EXTS = frozenset({
+    ".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls", ".pdf", ".txt", ".md", ".mdc",
+    ".csv", ".tsv", ".html", ".htm", ".json", ".jsonl", ".xml", ".yaml", ".yml",
+    ".py", ".js", ".ts", ".log", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".zip", ".7z", ".rar", ".mp4", ".mp3", ".wav",
+})
+
+
+@lru_cache(maxsize=128)
+def _filename_query(query: str) -> tuple[str, str]:
+    stem, suffix = os.path.splitext((query or "").strip())
+    suffix = suffix.casefold()
+    if suffix in _FUZZY_FILE_EXTS:
+        value = compact(stem)
+        if len(value) >= 4:
+            return value, suffix
+    return compact(query), ""
+
+
 def fuzzy_anchors(query: str, *, max_anchors: int = 6) -> list[str]:
     """Return overlapping n-grams used only to generate fuzzy candidates."""
-    value = compact(query)
+    stem_value, suffix = _filename_query(query)
+    full_value = compact(query)
+    # Strip known file suffix only when the stem alone already spans enough
+    # independent n-grams (>= 3 * width) so 1-2 edits cannot wipe out all stem
+    # anchors; short stems like ``abcd.pptx`` keep ``ppt``/``ptx`` so ``axcd.pptx``
+    # stays recallable in both PPT slide bodies and filename search.
+    stem_width = 3 if stem_value.isascii() else 2
+    value = stem_value if (suffix and len(stem_value) >= stem_width * 3) else full_value
     # Three-character CJK terms are too easy to match through one common bigram
     # (百度云 would otherwise pull in every 百度* name).  Product aliases cover
     # meaningful short equivalences; generic typo recall starts at four chars.
@@ -209,7 +232,7 @@ def fuzzy_anchors(query: str, *, max_anchors: int = 6) -> list[str]:
         for i in range(1, max_anchors - 1):
             picks.add(round(i * (len(grams) - 1) / (max_anchors - 1)))
         grams = [grams[i] for i in sorted(picks)]
-    return list(dict.fromkeys(g for g in grams if g))
+    return sorted(dict.fromkeys(g for g in grams if g), key=str.isdigit)
 
 
 def _candidate_forms(value: str) -> list[str]:
@@ -264,6 +287,32 @@ def _osa_distance(left: str, right: str) -> int:
     return previous[-1]
 
 
+def _within_one_edit(left: str, right: str) -> bool:
+    """Exact distance ≤1, including one adjacent transposition."""
+    if len(left) > len(right):
+        left, right = right, left
+    if len(right) - len(left) > 1:
+        return False
+    first = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), len(left))
+    if len(left) != len(right):
+        return left[first:] == right[first + 1:]
+    return (left[first + 1:] == right[first + 1:]
+            or (left[first:first + 2] == right[first:first + 2][::-1]
+                and left[first + 2:] == right[first + 2:]))
+
+
+@lru_cache(maxsize=128)
+def _one_edit_windows(target: str) -> re.Pattern:
+    """Find any possible one-edit window before scoring its original anchors."""
+    variants = [re.escape(target)]
+    for i, char in enumerate(target):
+        head, tail = re.escape(target[:i]), re.escape(target[i + 1:])
+        variants.extend((head + tail, head + "." + tail, head + "." + re.escape(char) + tail))
+        if i + 1 < len(target):
+            variants.append(re.escape(target[:i] + target[i:i + 2][::-1] + target[i + 2:]))
+    return re.compile("|".join(variants), re.DOTALL)
+
+
 def _edit_similarity(target: str, value: str) -> float:
     # Model numbers, years and versions are high-signal identifiers.  Allowing
     # an edit to turn ``gpt4`` into the nearby window ``gptv`` recreates the
@@ -274,8 +323,11 @@ def _edit_similarity(target: str, value: str) -> float:
     budget = _max_fuzzy_edits(target)
     if abs(len(target) - len(value)) > budget:
         return 0.0
-    distance = _osa_distance(target, value)
-    if distance > budget:
+    if budget == 1:
+        matches = _within_one_edit(target, value)
+    else:
+        matches = _osa_distance(target, value) <= budget
+    if not matches:
         return 0.0
     ratio = SequenceMatcher(None, target, value, autojunk=False).ratio()
     if target[:1] == value[:1]:
@@ -332,15 +384,16 @@ def _windowed_best(target: str, source: str, anchors, budget: RelaxBudget,
 def fuzzy_name_score(query: str, candidate: str, *,
                      budget: RelaxBudget | None = None, anchors=None) -> float:
     """Unicode-aware bounded similarity.  Zero means "do not recall"."""
-    target = compact(query)
-    if not target:
+    target, suffix = _filename_query(query)
+    if not target or (suffix and os.path.splitext(candidate or "")[1].casefold() != suffix):
         return 0.0
     budget = budget if budget is not None else RelaxBudget()
     if anchors is None:
         anchors = fuzzy_anchors(query)
+    possible = _one_edit_windows(target) if _max_fuzzy_edits(target) == 1 else None
     best = 0.0
     for form in _candidate_forms(candidate):
-        if not form:
+        if not form or (possible is not None and possible.search(form) is None):
             continue
         # 整体比一次：短名字（`resmue` vs `resume`）根本没有锚点可言，靠的就是这一步。
         if not budget.spend():

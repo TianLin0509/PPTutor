@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
+from contextlib import suppress
 import json
 import os
 import queue
@@ -27,18 +28,27 @@ class OcrSession:
             self._timer.cancel()
             self._timer = None
         process, self._process = self._process, None
+        job, self._job = self._job, None
         if process:
-            if process.poll() is None:
-                process.terminate()
+            try:
+                if process.poll() is None:
+                    with suppress(OSError):
+                        process.terminate()
+            finally:
+                # Descendants can inherit the stdout/stderr pipes. Close the
+                # kill-on-close job before joining the reader/closing a stream.
+                if job is not None:
+                    job.Close()
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                process.kill(); process.wait(timeout=3)
+                process.kill()
+                process.wait(timeout=3)
             for stream in (process.stdin, process.stdout, process.stderr):
-                stream.close()
-        if self._job:
-            self._job.Close()
-            self._job = None
+                with suppress(OSError):
+                    stream.close()
+        elif job is not None:
+            job.Close()
 
     def close(self):
         with self._lock:

@@ -33,6 +33,8 @@ from watchdog.events import (
 )
 
 from .. import usn_journal as usn
+from ..config import version_vault_revision
+from ..path_policy import is_temporary_file
 from ..usn_journal import ATTRS, FID, PARENT, REASON
 
 log = logging.getLogger(__name__)
@@ -94,10 +96,86 @@ def save_state(path: str, state: dict) -> None:
             pass
 
 
+_MISSING = object()
+
+
+class _PathCache(OrderedDict):
+    """FIFO paths grouped by parent to avoid normalizing 60k paths per rename."""
+
+    def __init__(self):
+        super().__init__()
+        self._parents: dict[str, set[int]] = {}
+        self._unknown: set[int] = set()
+
+    def _remove_index(self, fid, path):
+        if path is None:
+            self._unknown.discard(fid)
+            return
+        parent = os.path.normcase(os.path.dirname(path))
+        bucket = self._parents[parent]
+        bucket.remove(fid)
+        if not bucket:
+            del self._parents[parent]
+
+    def __setitem__(self, fid, path):
+        if fid in self:
+            if self[fid] == path:
+                return
+            self._remove_index(fid, self[fid])
+        super().__setitem__(fid, path)
+        if path is None:
+            self._unknown.add(fid)
+        else:
+            parent = os.path.normcase(os.path.dirname(path))
+            self._parents.setdefault(parent, set()).add(fid)
+
+    def __delitem__(self, fid):
+        self._remove_index(fid, self[fid])
+        super().__delitem__(fid)
+
+    def pop(self, fid, default=_MISSING):
+        if fid in self:
+            value = self[fid]
+            del self[fid]
+            return value
+        if default is _MISSING:
+            raise KeyError(fid)
+        return default
+
+    def popitem(self, last=True):
+        fid, path = super().popitem(last=last)
+        self._remove_index(fid, path)
+        return fid, path
+
+    def clear(self):
+        super().clear()
+        self._parents.clear()
+        self._unknown.clear()
+
+    def update(self, *args, **kwargs):
+        for fid, path in dict(*args, **kwargs).items():
+            self[fid] = path
+
+    def invalidate_subtree(self, directory):
+        key = os.path.normcase(directory).rstrip("\\/")
+        prefix = key + os.sep
+        candidates = set(self._unknown)
+        candidates.update(self._parents.get(os.path.dirname(key), ()))
+        for parent, bucket in self._parents.items():
+            if parent == key or parent.startswith(prefix):
+                candidates.update(bucket)
+        for fid in candidates:
+            path = self[fid]
+            candidate = os.path.normcase(path).rstrip("\\/") if path is not None else None
+            if candidate is None or candidate == key or candidate.startswith(prefix):
+                del self[fid]
+
+
 class _Volume:
     __slots__ = (
         "journal", "root", "journal_id", "cursor", "dirs", "files", "paths", "pending_moves",
         "pending_dir_moves", "records", "losses", "caught_up_at", "safe_cursor", "history",
+        "vault_revision",
     )
 
     def __init__(self, journal: usn.VolumeJournal, root: str) -> None:
@@ -106,11 +184,11 @@ class _Volume:
         self.journal_id = 0
         self.cursor = 0
         # 父目录编号 → 路径；None 表示这个目录被排除（或已不存在），子文件一律不看
-        self.dirs: OrderedDict[int, str | None] = OrderedDict()
+        self.dirs: OrderedDict[int, str | None] = _PathCache()
         # 内容文件身份专用；非内容日志 churn 不能挤掉版本历史的改名配对依据。
-        self.files: OrderedDict[int, str] = OrderedDict()
+        self.files: OrderedDict[int, str] = _PathCache()
         # 所有扩展名的近期路径；DATA_* 可复用，结构变化仍重新核实。
-        self.paths: OrderedDict[int, str] = OrderedDict()
+        self.paths: OrderedDict[int, str] = _PathCache()
         # 只看到改名前半截（旧名）的文件：编号 → 旧父目录编号，等下一块的后半截
         self.pending_moves: dict[int, int] = {}
         # 目录改名前半截：编号 → (旧路径或 None, 旧父目录路径或 None)
@@ -120,6 +198,7 @@ class _Volume:
         self.records = 0
         self.losses = 0
         self.caught_up_at = 0.0
+        self.vault_revision = version_vault_revision()
 
 
 class UsnFeed:
@@ -157,10 +236,13 @@ class UsnFeed:
         state = load_state(self._state_path)
         opened: list[str] = []
         for root in self._roots:
+            journal = None
             try:
                 journal = usn.VolumeJournal(root)
                 info = journal.query()
             except OSError as exc:
+                if journal is not None:
+                    journal.close()
                 self.unavailable[root] = str(exc)
                 log.info("USN journal unavailable on %s: %s", root, exc)
                 continue
@@ -242,6 +324,10 @@ class UsnFeed:
 
     def _poll(self, vol: _Volume) -> None:
         journal = vol.journal
+        revision = version_vault_revision()
+        if vol.vault_revision != revision:
+            vol.dirs.clear()  # Previously visible/excluded parents may have changed.
+            vol.vault_revision = revision
         # 没有变化时只有这一次系统调用：这就是空闲开销几乎为零的原因
         info = journal.query()
         if info.journal_id != vol.journal_id:
@@ -362,15 +448,6 @@ class UsnFeed:
                 entry[1] = parent
                 if reason & _RENAME_OLD and not entry[2]:
                     entry[2] = parent
-                if reason & _CREATE and not reason & _DELETE:
-                    # 同一编号被删后复用的情形不会出现（编号带序列号），这里只合并原因
-                    pass
-        for fid, old_parent in list(vol.pending_moves.items()):
-            entry = files.get(fid)
-            if entry is not None:
-                entry[2] = old_parent
-                entry[0] |= _RENAME_OLD
-                del vol.pending_moves[fid]
         if dir_events:
             self._process_dir_events(vol, dir_events)
         if files:
@@ -383,7 +460,14 @@ class UsnFeed:
         check_dirs: set[str] = set()
         arrivals: list[tuple[str, int, str]] = []   # (新路径, 编号, 旧目录)
         other_dirs: set[str] = set()
+        name_changed = getattr(handler, "name_changed", None)
+        accept_content = getattr(handler, "accept_content_event", None)
         for fid, (reason, parent, old_parent) in files.items():
+            if vol.pending_moves:
+                pending_parent = vol.pending_moves.pop(fid, None)
+                if pending_parent is not None:
+                    old_parent = pending_parent
+                    reason |= _RENAME_OLD
             pure_data = bool(reason & _DATA_CHANGE) and not reason & ~(_DATA_CHANGE | _CLOSE)
             parent_path = self._dir_path(vol, parent)
             if reason & _DELETE:
@@ -433,7 +517,6 @@ class UsnFeed:
                 path_cache.popitem(last=False)
             path_cache[fid] = path
             # Everything 式逐条记账：文件名层直接收下这一个路径，不等整目录重列
-            name_changed = getattr(handler, "name_changed", None)
             name_recorded = False
             if name_changed is not None:
                 name_recorded = name_changed(path) is True
@@ -450,6 +533,8 @@ class UsnFeed:
                         arrivals.append((path, fid, old_dir))
                     else:
                         handler.on_created(FileCreatedEvent(path))
+                elif accept_content is not None:
+                    accept_content(path)
                 elif reason & _CREATE:
                     handler.on_created(FileCreatedEvent(path))
                 else:
@@ -509,6 +594,21 @@ class UsnFeed:
                 handler.on_deleted(FileDeletedEvent(path))
 
     # ---------------------------------------------------------------- 目录事件
+    @staticmethod
+    def _invalidate_subtree(vol: _Volume, directory: str | None) -> None:
+        """Drop stale paths without throwing away unrelated native lookups.
+
+        Unknown old paths (including excluded directories) cannot be matched
+        safely, so retain the conservative whole-volume fallback there.
+        """
+        if not directory:
+            vol.dirs.clear()
+            vol.files.clear()
+            vol.paths.clear()
+            return
+        for cache in (vol.dirs, vol.files, vol.paths):
+            cache.invalidate_subtree(directory)
+
     def _process_dir_events(self, vol: _Volume, events: list[usn.Record]) -> None:
         handler = self._handler
         cache = vol.dirs
@@ -520,7 +620,9 @@ class UsnFeed:
             if parent_path:
                 handler.other_dir_changed(parent_path)
             if reason & _RENAME_OLD:
-                vol.pending_dir_moves[fid] = (cache.get(fid), parent_path)
+                old = cache.get(fid)
+                vol.pending_dir_moves[fid] = (old, parent_path)
+                self._invalidate_subtree(vol, old)
                 if len(vol.pending_dir_moves) > 1000:
                     vol.pending_dir_moves.clear()
                 continue
@@ -531,6 +633,7 @@ class UsnFeed:
                     name_changed(created)
             if reason & _DELETE:
                 old = cache.pop(fid, None)
+                self._invalidate_subtree(vol, old)
                 if old:
                     self._dir_removed(old)
                 elif parent_path:
@@ -540,10 +643,7 @@ class UsnFeed:
                 continue
             if reason & _RENAME_NEW:
                 old, old_parent = vol.pending_dir_moves.pop(fid, (cache.get(fid), None))
-                # 目录改名：它和所有子目录缓存的路径都失效了，整张表清掉最简单也最稳
-                cache.clear()
-                vol.files.clear()
-                vol.paths.clear()
+                self._invalidate_subtree(vol, old)
                 new = self._dir_path(vol, fid)
                 if new and getattr(handler, "name_changed", None) is not None:
                     handler.name_changed(new)
@@ -558,9 +658,6 @@ class UsnFeed:
                     self._expand_subtree(new)
                 elif old_parent:
                     check_parents.add(old_parent)     # 挪进了排除目录（如回收站）
-        if vol.pending_dir_moves:
-            # 只见前半截：下一块才有后半截；旧路径已记下，缓存此时已经不准
-            cache.clear()
         for directory in check_parents:
             self._dir_removed(directory)
 
@@ -623,12 +720,16 @@ class UsnFeed:
                             self._note_subtree_overflow(directory)
                             return
                         try:
-                            if name_changed is not None and not entry.name.startswith("~$"):
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                            if is_dir:
+                                if handler.skip_directory(entry.path) or os.path.isjunction(entry.path):
+                                    continue
+                                stack.append(entry.path)
+                            elif is_temporary_file(entry.name) or handler.skip_path(entry.path):
+                                continue
+                            if name_changed is not None:
                                 name_changed(entry.path)
-                            if entry.is_dir(follow_symlinks=False):
-                                if not handler.skip_directory(entry.path):
-                                    stack.append(entry.path)
-                            elif handler.is_content_path(entry.path) and not handler.skip_path(entry.path):
+                            if not is_dir and handler.is_content_path(entry.path):
                                 handler.on_created(FileCreatedEvent(entry.path))
                         except OSError:
                             continue

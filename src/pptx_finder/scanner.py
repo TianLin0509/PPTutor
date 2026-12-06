@@ -8,12 +8,8 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from .config import EXCLUDE_DIR_NAMES, SUPPORTED_EXTS, data_dir
-from .path_policy import (
-    explicit_project_output_roots,
-    is_project_output_path,
-    system_temp_roots,
-)
+from .config import SUPPORTED_EXTS, data_dir
+from .path_policy import IndexPathPolicy, invalidate_project_marker_cache, is_temporary_file
 
 DRIVE_REMOVABLE = 2
 DRIVE_FIXED = 3
@@ -24,39 +20,8 @@ DRIVE_FIXED = 3
 #: 需要用户在设置里显式把 UNC 路径加成索引根。
 _INDEXED_DRIVE_TYPES = (DRIVE_FIXED, DRIVE_REMOVABLE)
 # v7: NameStore size u32→u64；v8: 排除真实 %TEMP%、构建缓存，不再顺着目录联接重复扫
-SCAN_POLICY_VERSION = "8"
-
-
-def _norm_path(path: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(path)))
-
-
-def _under(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
-    path_norm = _norm_path(path)
-    root_norm = _norm_path(root)
-    try:
-        return os.path.commonpath([path_norm, root_norm]) == root_norm
-    except ValueError:
-        return False
-
-
-def _is_system_temp_subtree(
-    path: str | os.PathLike[str],
-    scan_root: str | os.PathLike[str],
-) -> bool:
-    """Match AppData/Local/Temp only inside this scan root.
-
-    Using the relative path matters for tests and explicit user roots that may
-    themselves live under the OS temp directory. A business folder merely named
-    ``Temp`` is not a system cache and must remain searchable.
-    """
-    try:
-        rel = os.path.relpath(os.fspath(path), os.fspath(scan_root))
-    except (OSError, TypeError, ValueError):
-        return False
-    parts = [p.casefold() for p in rel.replace("/", "\\").split("\\") if p]
-    needle = ("appdata", "local", "temp")
-    return any(tuple(parts[i:i + 3]) == needle for i in range(max(0, len(parts) - 2)))
+# v9: unify source exclusions for generated runtime data and custom vaults.
+SCAN_POLICY_VERSION = "9"
 
 
 def fixed_drives() -> list[str]:
@@ -89,68 +54,49 @@ def iter_ppt_files(
     dir_cb: Callable[[str], None] | None = None,
 ) -> Iterator[Path]:
     """遍历 roots，产出受支持的演示文稿路径，剪枝排除目录与临时锁文件。"""
-    # inventory_all=True 时不按扩展名过滤、产出全部文件（Everything 式文件名盘点），
-    # 由调用方按扩展名分类；目录剪枝规则（EXCLUDE_DIR_NAMES / $ 前缀 / Temp /
-    # data_dir / 项目产出目录）与 ~$ 锁文件跳过保持不变。
-    ex = {e.lower() for e in (excludes if excludes is not None else EXCLUDE_DIR_NAMES)}
+    # inventory_all=True 时不按扩展名过滤，由调用方分类。
     allowed_exts = {
         e.lower() for e in (SUPPORTED_EXTS if supported_exts is None else supported_exts)
     }
-    hard_excluded_roots = [
-        _norm_path(p)
-        for p in (exclude_roots if exclude_roots is not None else [str(data_dir())])
-    ]
-    explicit_output_roots = explicit_project_output_roots(roots)
+    invalidate_project_marker_cache()
+    own_roots = (data_dir(),) if exclude_roots is None else exclude_roots
+    policy = IndexPathPolicy(roots, excludes=excludes, exclude_roots=own_roots)
     directories_seen = 0
     last_progress_at = 0.0
-    temp_roots = system_temp_roots()
     for root in roots:
-        # 根本身就选在临时目录里（测试、用户明确选择）时尊重这个选择
-        excluded_roots = hard_excluded_roots + [t for t in temp_roots if not _under(root, t)]
+        policy.refresh_vault()
+        if policy.skip(root, is_dir=True):
+            continue
         for dirpath, dirnames, filenames in os.walk(
             root,
             topdown=True,
             onerror=scan_error_cb,
         ):
             directories_seen += 1
-            now = time.monotonic()
-            if scan_progress_cb is not None and (
-                directories_seen == 1 or now - last_progress_at >= 0.5
-            ):
-                scan_progress_cb(directories_seen, dirpath)
-                last_progress_at = now
-            if any(_under(dirpath, skip_root) for skip_root in excluded_roots):
+            if scan_progress_cb is not None:
+                now = time.monotonic()
+                if directories_seen == 1 or now - last_progress_at >= 0.5:
+                    scan_progress_cb(directories_seen, dirpath)
+                    last_progress_at = now
+            normal = os.path.normcase(os.path.abspath(dirpath))
+            if policy.refresh_vault() and policy.skip_normalized(normal, is_dir=True):
                 dirnames[:] = []
                 continue
-            if _is_system_temp_subtree(dirpath, root):
-                dirnames[:] = []
-                continue
-            # 原地剪枝：跳过排除目录与 $ 开头的系统目录
-            dirnames[:] = [
-                d for d in dirnames
-                if (
-                    d.lower() not in ex
-                    and not d.startswith("$")
-                    and not is_project_output_path(
-                        os.path.join(dirpath, d),
-                        explicit_output_roots=explicit_output_roots,
-                    )
-                    and not _is_system_temp_subtree(os.path.join(dirpath, d), root)
-                    and not any(
-                        _under(os.path.join(dirpath, d), skip_root)
-                        for skip_root in excluded_roots
-                    )
-                    # 目录联接指向的内容在目标位置已经扫过；顺着走会把整棵树记两遍
-                    and not os.path.isjunction(os.path.join(dirpath, d))
-                )
-            ]
+            children = []
+            for name in dirnames:
+                child = os.path.join(normal, os.path.normcase(name))
+                if (not policy.skip_normalized(child, is_dir=True)
+                        and not os.path.isjunction(os.path.join(dirpath, name))):
+                    children.append(name)
+            dirnames[:] = children
             if dir_cb is not None:
                 # 文件夹本身也要能按名字搜到（Everything 的行为）。放在剪枝之后，
                 # 所以被排除的目录不会混进来；也在 yield 文件之前，顺序不重要但
                 # 保证每个走到这里的目录都恰好上报一次。
                 dir_cb(dirpath)
+            skip_transcripts = policy.skips_claude_transcripts(normal)
             for fn in filenames:
-                if fn.startswith("~$"):  # Office 临时锁文件
+                if is_temporary_file(fn) or (skip_transcripts and fn.casefold().endswith(".jsonl")):
                     continue
                 if inventory_all or os.path.splitext(fn)[1].lower() in allowed_exts:
                     yield Path(dirpath) / fn

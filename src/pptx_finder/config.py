@@ -103,12 +103,42 @@ EXCLUDE_DIR_NAMES: set[str] = {
     "node_modules", ".git", "__pycache__", ".venv", "venv", "env",
     # AI/开发自动化产物：PPT Doctor 自身压测与 agent artifacts 不应进入索引/版本库。
     ".selftest", ".arena", ".ai-team",
-    "$winreagent", "recovery", "msocache", "intel", "perflogs",
+    "$winreagent", "$extend", "$sysreset", "$windows.~bt", "$windows.~ws",
+    "recovery", "msocache", "intel", "perflogs",
     # 工具与浏览器缓存：名字足够专有，不误伤业务文件夹；它们每分钟都在变
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".ipynb_checkpoints",
     "gpucache", "code cache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
     "grshadercache", "shadercache", "cachestorage", "cache_data",
+    ".claude-session-hub", ".claude-profiles", ".codex-profiles",
+    ".antigravity-profiles", ".system_generated", ".opencode",
+    ".weclaw", ".vps-keeper", ".cache", ".gradle", ".cargo", ".rustup", ".nuget",
+    ".m2", ".pnpm-store", ".yarn", ".parcel-cache", ".next", ".nuxt", ".turbo",
+    ".svelte-kit", ".usn-test-work", "computecache", "localcache", "inetcache",
+    "webcache", "browserprofiles", ".tmp",
 }
+EXCLUDE_DIR_PREFIXES = ("pytest-of-", ".venv-", ".tmp-")
+EXCLUDE_AGENT_HOME = {
+    ".claude": (
+        "todos", "shell-snapshots", "statsig", "telemetry", "ide", "debug",
+        "file-history", "backups", "cache", "downloads", "session-env",
+    ),
+    ".codex": (
+        "sessions", "archived_sessions", "log", "logs", "tmp", ".tmp",
+        "shell_snapshots", "sqlite", "version_cache", "vendor_imports",
+    ),
+    ".cursor": (
+        "extensions", "cacheddata", "cachedextensionvsixs", "crashpad", "logs",
+        "user/workspacestorage", "user/globalstorage", "user/history",
+    ),
+    ".gemini": (
+        "tmp", "antigravity-cli", "antigravity/browser_recordings", "antigravity/code_tracker",
+    ),
+}
+EXCLUDE_APPDATA_LOCAL = (
+    "temp", "microsoft/edge/user data", "google/chrome/user data",
+    "uv/cache", "pip/cache", "npm-cache",
+)
+EXCLUDE_PACKAGE_CACHE_DIRS = frozenset({"tempstate", "ac", "systemappdata"})
 
 # 支持的扩展名
 PPTX_EXT = ".pptx"
@@ -291,6 +321,11 @@ def set_version_management_enabled(enabled: bool) -> None:
 
 
 DEFAULT_VERSION_VAULT_DIR = ""  # 空 = 默认 data_dir()/vault
+_version_vault_revision = 0
+
+
+def version_vault_revision() -> int:
+    return _version_vault_revision
 
 
 def get_version_vault_dir(default: str = DEFAULT_VERSION_VAULT_DIR) -> str:
@@ -300,7 +335,9 @@ def get_version_vault_dir(default: str = DEFAULT_VERSION_VAULT_DIR) -> str:
 
 
 def set_version_vault_dir(path: str) -> None:
+    global _version_vault_revision
     update_ui_settings(version_vault_dir=str(path or "").strip())
+    _version_vault_revision += 1
 
 
 def validate_version_vault_dir(path: str) -> str | None:

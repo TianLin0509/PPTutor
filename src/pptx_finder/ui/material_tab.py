@@ -531,7 +531,9 @@ class MaterialTabWidget(QWidget):
         self._accordion = False
         self._user_collapsed = False
         self._loaded = False
-        self._load_gen = 0
+        self._load_gen = 0      # 缩略图缓存的代号：素材库内容真变了才 +1（在途解码按它作废）
+        self._load_req = 0      # 读取请求序号：只认最后一次读取的结果
+        self._lib_sig = None    # 上次装载的素材库签名；切页重读时签名没变就整页不动
         self._decode_pending: set[tuple[int, str]] = set()
         self._last_menu = None
         self._personal_bytes = 0
@@ -982,9 +984,9 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 self._center.check_latest("materials")
             except Exception:  # noqa: BLE001
                 log.debug("check_latest unavailable", exc_info=True)
-        self._load_gen += 1
-        gen = self._load_gen
-        self._run(self._load, lambda data, g=gen: self._loaded_done(data, g), "读取素材库", op=False)
+        self._load_req += 1
+        req = self._load_req
+        self._run(self._load, lambda data, g=req: self._loaded_done(data, g), "读取素材库", op=False)
 
     def focus_search(self) -> None:
         self.search.setFocus()
@@ -1022,20 +1024,66 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             pass
         mine = [m for m in self.library.list() if m.id not in legacy_ids]
         personal = 0
+        mine_sig = []
         for m in mine:
+            files = []
             for f in (self.library.folder(m.id)).glob("*"):
                 try:
-                    personal += f.stat().st_size
+                    st = f.stat()
                 except OSError:
-                    pass
-        return {"team": team, "imported": imported, "mine": mine, "personal_bytes": personal}
+                    continue
+                personal += st.st_size
+                files.append((f.name, st.st_size, st.st_mtime_ns))
+            mine_sig.append((m, tuple(sorted(files))))
+        sig = (self._reader_sig(team), tuple(self._reader_sig(r) for r in imported), tuple(mine_sig))
+        return {"team": team, "imported": imported, "mine": mine, "personal_bytes": personal, "sig": sig}
+
+    @staticmethod
+    def _reader_sig(reader) -> tuple | None:
+        """素材包的签名：类别、位置、版本、条目清单，外加 pptx / 缩略图包的大小与修改时间。"""
+        if reader is None:
+            return None
+        stats = []
+        for attr in ("pptx", "_thumbs_path"):
+            path = getattr(reader, attr, None)
+            try:
+                st = Path(path).stat() if path is not None else None
+            except (OSError, TypeError):
+                st = None
+            stats.append((st.st_size, st.st_mtime_ns) if st is not None else None)
+        items = tuple(getattr(reader, "items", ()) or ())
+        library = getattr(reader, "_library", None)
+        if library is not None:
+            # 旧格式（逐页导入）的缩略图是每条素材各自目录里的 preview.png，也要算进签名
+            for item in items:
+                try:
+                    st = (library.folder(mat.pack_item_id(team_materials.PACK, item.id)) / "preview.png").stat()
+                    stats.append((st.st_size, st.st_mtime_ns))
+                except (OSError, ValueError, AttributeError):
+                    stats.append(None)
+        return (type(reader).__name__, str(getattr(reader, "folder", "")), getattr(reader, "source", ""),
+                str(getattr(reader, "version", "")), tuple(stats), items)
+
+    def _close_unused_readers(self, data: dict) -> None:
+        for reader in [data.get("team"), *(data.get("imported") or [])]:
+            if reader is not None and reader is not self._team_reader and reader not in self._imported_readers:
+                reader.close()
 
     def _loaded_done(self, data: dict, gen: int | None = None):
-        if gen is not None and gen != self._load_gen:
-            for reader in [data.get("team"), *(data.get("imported") or [])]:
-                if reader is not None and reader is not self._team_reader and reader not in self._imported_readers:
-                    reader.close()
+        if gen is not None and gen != self._load_req:
+            self._close_unused_readers(data)
             return
+        sig = data.get("sig")
+        if self._loaded and sig is not None and sig == self._lib_sig:
+            # 切进素材页的例行重读：素材库一点没变。沿用现有条目、读取器和已解码的缩略图，
+            # 不清缓存、不重建左栏、不重排网格——以前这里每次整屏重新解码，缩略图一闪一闪。
+            self._close_unused_readers(data)
+            if data.get("personal_bytes") != self._personal_bytes:
+                self._personal_bytes = data["personal_bytes"]
+                self._refresh_status()
+            return
+        self._lib_sig = sig
+        self._load_gen += 1
         for reader in [self._team_reader, *self._imported_readers]:
             if reader is not None and reader is not data["team"] and reader not in data["imported"]:
                 reader.close()

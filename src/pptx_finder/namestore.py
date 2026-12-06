@@ -48,6 +48,7 @@ size 用 u64 存。v3 曾用 u32 并声称“只显示不判断”，但 `size:`
 from __future__ import annotations
 
 import bisect
+import heapq
 import logging
 import mmap
 import os
@@ -56,6 +57,7 @@ import struct
 import tempfile
 import time
 from array import array
+from collections import deque
 from pathlib import Path
 
 from . import namequery
@@ -73,6 +75,7 @@ FORMAT_VERSION = 4
 HEADER_SIZE = 256
 _RECORD_STRUCT = struct.Struct("<IIQII")
 RECORD_SIZE = _RECORD_STRUCT.size
+_FUZZY_SCAN_BYTES = 1024 * 1024
 SIZE_CAP = 0xFFFFFFFFFFFFFFFF
 FLAG_DIR = 1 << 0
 
@@ -214,7 +217,12 @@ class _Spool:
 
     __slots__ = ("_fh", "_size")
 
-    def __init__(self, directory: Path | None) -> None:
+    def __init__(self, directory: Path | None, *, in_memory: bool = False) -> None:
+        if in_memory:
+            import io
+            self._fh = io.BytesIO()
+            self._size = 0
+            return
         try:
             if directory is not None:
                 directory.mkdir(parents=True, exist_ok=True)
@@ -252,20 +260,22 @@ class NameStoreBuilder:
     538 MB 的索引，光这一项峰值就超过 1 GB。
     """
 
-    def __init__(self) -> None:
-        try:
-            spool_dir: Path | None = data_dir()
-        except Exception:  # noqa: BLE001 数据目录不可用时退回系统临时目录
-            spool_dir = None
+    def __init__(self, *, in_memory: bool = False) -> None:
+        spool_dir: Path | None = None
+        if not in_memory:
+            try:
+                spool_dir = data_dir()
+            except Exception:  # noqa: BLE001 数据目录不可用时退回系统临时目录
+                spool_dir = None
         self._dir_ids: dict[str, int] = {}
-        self._dirs = _Spool(spool_dir)
-        self._dirnorm = _Spool(spool_dir)
+        self._dirs = _Spool(spool_dir, in_memory=in_memory)
+        self._dirnorm = _Spool(spool_dir, in_memory=in_memory)
         self._diroff = array("I")
         self._dirnormoff = array("I")
-        self._norm = _Spool(spool_dir)
+        self._norm = _Spool(spool_dir, in_memory=in_memory)
         self._normoff = array("I")
-        self._name = _Spool(spool_dir)
-        self._recs = _Spool(spool_dir)
+        self._name = _Spool(spool_dir, in_memory=in_memory)
+        self._recs = _Spool(spool_dir, in_memory=in_memory)
         self._count = 0
 
     def __len__(self) -> int:
@@ -346,6 +356,47 @@ class NameStoreBuilder:
             max(0, min(int(mtime), 0xFFFFFFFF)), int(flags),
         )
         self._count += 1
+
+    def to_bytes(self) -> bytes:
+        """直接序列化成完整索引字节（零磁盘文件 I/O，供内存热层使用）。"""
+        import io
+
+        blocks = {
+            "norm": self._norm,
+            "name": self._name,
+            "dirs": self._dirs,
+            "dirnorm": self._dirnorm,
+            "diroff": self._diroff,
+            "dirnormoff": self._dirnormoff,
+            "normoff": self._normoff,
+            "recs": self._recs,
+        }
+
+        def nbytes(block) -> int:
+            return len(block) * block.itemsize if isinstance(block, array) else len(block)
+
+        offset = HEADER_SIZE
+        spans: list[tuple[int, int]] = []
+        for key in _SECTIONS:
+            spans.append((offset, nbytes(blocks[key])))
+            offset += nbytes(blocks[key])
+
+        header = bytearray(HEADER_SIZE)
+        packed = _HEADER_STRUCT.pack(
+            MAGIC, FORMAT_VERSION, self._count, int(time.time()),
+            *[v for span in spans for v in span],
+        )
+        header[: len(packed)] = packed
+
+        out = io.BytesIO()
+        out.write(header)
+        for key in _SECTIONS:
+            block = blocks[key]
+            if isinstance(block, _Spool):
+                block.copy_to(out)
+            else:
+                out.write(block.tobytes())
+        return out.getvalue()
 
     def write(self, dest: Path | None = None, *, kind: str = MAIN) -> Path:
         """原子落盘，返回数据文件路径。半个索引比没有索引更糟。
@@ -481,6 +532,66 @@ class NameStoreError(RuntimeError):
     """索引文件缺失、版本不符或结构损坏。调用方据此降级，不要当致命错误。"""
 
 
+def _path_hash(key: str) -> int:
+    return hash(key)
+
+
+class _PathKeyBuildCancelled(Exception):
+    pass
+
+
+class _PathKeyIndex:
+    """12 bytes/row, with exact mmap path verification after hash lookup.
+
+    Full Python strings in a set cost ~60 MiB for a 200k-row overlay.
+    Hashes are process-local accelerators only; collisions never decide
+    membership and are deliberately tested with every key hashing to zero.
+    """
+
+    def __init__(self, store: "NameStore", *, cancel=None) -> None:
+        self._store = store
+        dir_prefixes: dict[int, str] = {}
+        pairs: list[tuple[int, int]] = []
+        append = pairs.append
+        for i in range(store.count):
+            if cancel is not None and (i & 0x3FF) == 0 and cancel():
+                raise _PathKeyBuildCancelled()
+            dir_id, name_off, _size, _mtime, _flags = store._record(i)
+            prefix = dir_prefixes.get(dir_id)
+            if prefix is None:
+                raw_dir = store.directory(dir_id)
+                if raw_dir:
+                    nd = os.path.normcase(raw_dir)
+                    prefix = nd if nd.endswith(os.sep) else nd + os.sep
+                else:
+                    prefix = ""
+                dir_prefixes[dir_id] = prefix
+            name = store._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
+            key = prefix + os.path.normcase(name) if prefix else os.path.normcase(name)
+            append((_path_hash(key), i))
+        if cancel is not None and cancel():
+            raise _PathKeyBuildCancelled()
+        pairs.sort()
+        self._hashes = array("q", (value for value, _i in pairs))
+        self._indices = array("I", (i for _value, i in pairs))
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __contains__(self, key: str) -> bool:
+        value = _path_hash(key)
+        pos = bisect.bisect_left(self._hashes, value)
+        while pos < len(self._hashes) and self._hashes[pos] == value:
+            if os.path.normcase(self._store.entry(self._indices[pos])[0]) == key:
+                return True
+            pos += 1
+        return False
+
+    def __iter__(self):
+        for i in range(self._store.count):
+            yield os.path.normcase(self._store.entry(i)[0])
+
+
 class NameStore:
     """只读打开一个索引文件；线性扫描搜索。
 
@@ -502,7 +613,7 @@ class NameStore:
         self._dir_offsets = array("I")
         self._dirnorm_offsets = array("I")
         self._name_offs: array | None = None
-        self._path_keys_cache: set[str] | None = None
+        self._path_keys_cache: _PathKeyIndex | None = None
         self.count = 0
         self.built_at = 0
         self._open()
@@ -618,23 +729,59 @@ class NameStore:
 
     def entry(self, i: int) -> tuple[str, str, int, int, bool]:
         """第 i 条记录 → (完整路径, 名字, 字节数, mtime, 是否文件夹)。"""
-        dir_id, _name_off, size, mtime, flags = self._record(i)
-        name = self.raw_name(i)
+        dir_id, name_off, size, mtime, flags = self._record(i)
+        name = self._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
         directory = self.directory(dir_id)
         return (os.path.join(directory, name) if directory else name,
                 name, int(size), int(mtime), bool(flags & FLAG_DIR))
 
-    def path_keys(self) -> set[str]:
-        """Cached case-insensitive paths, intended for the small overlay store."""
+    def iter_inventory_entries(self, policy=None):
+        """Stream small filename layers, resolving each stored parent once."""
+        from .path_policy import is_temporary_file
+
+        directories = {}
+        skip_parent = {}
+        transcript_parents = set()
+        for i in range(self.count):
+            dir_id, name_off, size, mtime, flags = self._record(i)
+            is_dir = bool(flags & FLAG_DIR)
+            if dir_id not in directories:
+                directory = self.directory(dir_id)
+                directories[dir_id] = directory
+                if policy is not None:
+                    skip_parent[dir_id] = policy.skip(directory, is_dir=True)
+                    if policy.skips_claude_transcripts(directory):
+                        transcript_parents.add(dir_id)
+            if not is_dir and skip_parent.get(dir_id, False):
+                continue
+            name = self._slice_until_newline("name", name_off).decode("utf-8", "surrogatepass")
+            if not is_dir and (is_temporary_file(name) or (
+                    dir_id in transcript_parents and name.casefold().endswith(".jsonl"))):
+                continue
+            path = os.path.join(directories[dir_id], name)
+            if is_dir and policy is not None and policy.skip(path, is_dir=True):
+                continue
+            yield i, path, size, mtime, is_dir
+
+    def path_keys(self) -> _PathKeyIndex:
+        """Exact case-insensitive membership, without retaining full path strings."""
         if self._path_keys_cache is None:
-            self._path_keys_cache = {
-                os.path.normcase(self.entry(i)[0]) for i in range(self.count)
-            }
+            self._path_keys_cache = _PathKeyIndex(self)
         return self._path_keys_cache
+
+    def warm_path_keys(self, *, cancel=None) -> bool:
+        """Prebuild path_keys cooperatively; return False if interrupted."""
+        if self._path_keys_cache is not None:
+            return True
+        try:
+            self._path_keys_cache = _PathKeyIndex(self, cancel=cancel)
+            return True
+        except _PathKeyBuildCancelled:
+            return False
 
     # ---------------------------------------------------------------- 搜索
 
-    def _find_in_norm(self, needle: bytes, start_rel: int) -> int:
+    def _find_in_norm(self, needle: bytes, start_rel: int, stop_rel: int | None = None) -> int:
         """在 norm 段里找子串，返回段内相对偏移；找不到 -1。
 
         直接问底层 mmap 要（它自带 find 且接受绝对起止），全程零拷贝——
@@ -642,7 +789,8 @@ class NameStore:
         """
         off, length = self._span["norm"]
         assert self._mm is not None
-        hit = self._mm.find(needle, off + start_rel, off + length)
+        end = length if stop_rel is None else min(length, stop_rel)
+        hit = self._mm.find(needle, off + start_rel, off + end)
         return -1 if hit < 0 else hit - off
 
     def dir_norm(self, dir_id: int) -> str:
@@ -721,7 +869,9 @@ class NameStore:
 
     def _iter_scan_prefiltered(self, query, branches, scope_norm, cancel):
         offsets = self._norm_offsets
-        found: set[int] = set()
+        # A single mmap scan already visits ordinals in ascending order.
+        # Only OR branches need a cross-branch deduplication set.
+        found = set() if len(branches) > 1 else None
         checked = 0
         for needles in branches:
             encoded = [n.encode("utf-8", "surrogatepass") for n in needles if n]
@@ -739,8 +889,9 @@ class NameStore:
                     seen_last = i
                     checked += 1
                     self._check_cancel(cancel, checked)
-                    if i not in found and self._accept(i, query, scope_norm):
-                        found.add(i)
+                    if (found is None or i not in found) and self._accept(i, query, scope_norm):
+                        if found is not None:
+                            found.add(i)
                         yield i
                 pos = self._find_in_norm(primary, pos + 1)
 
@@ -757,7 +908,7 @@ class NameStore:
             if self._accept(i, query, scope_norm):
                 yield i
 
-    def _path_candidates(self, query, *, cancel=None) -> list[int] | None:
+    def _path_candidates(self, query, *, cancel=None):
         """靠目录表把路径查询的候选先压小；压不动就返回 None（老老实实全扫）。
 
         路径 = 目录 + '/' + 名字，而目录只有 25 万个、被 200 万个文件共享。
@@ -783,29 +934,27 @@ class NameStore:
                 if d not in hit_dirs:
                     boundary[d] = tail
 
-        out: list[int] = []
-        off, length = self._span["recs"]
-        assert self._mm is not None
-        raw = memoryview(self._mm)[off: off + length]
-        try:
-            for i, (dir_id, _n, _s, _m, _f) in enumerate(
-                    _RECORD_STRUCT.iter_unpack(raw)):
+        def directory_hits():
+            if not hit_dirs and not boundary:
+                return
+            for i in range(self.count):
                 self._check_cancel(cancel, i)
-                if dir_id in hit_dirs:
-                    out.append(i)
-                elif dir_id in boundary and self.norm_name(i).startswith(boundary[dir_id]):
-                    out.append(i)
-        finally:
-            raw.release()
-        if not sep:
-            # 串整个落在文件名里的情形，用名字块快扫补齐（'/' 不可能出现在文件名里，
-            # 所以带分隔符时这一步没有意义）
-            seen = set(out)
-            for i in self._name_hits(needle):
-                if i not in seen:
-                    out.append(i)
-            out.sort()
-        return out
+                dir_id = self._record(i)[0]
+                if (dir_id in hit_dirs
+                        or (dir_id in boundary and self.norm_name(i).startswith(boundary[dir_id]))):
+                    yield i
+
+        if sep:
+            return directory_hits()
+
+        def merged_hits():
+            previous = -1
+            for i in heapq.merge(directory_hits(), self._name_hits(needle, cancel=cancel)):
+                if i != previous:
+                    yield i
+                    previous = i
+
+        return merged_hits()
 
     def _name_offsets(self) -> array:
         """每条记录在 NAME 段里的起始偏移。按录入顺序单调递增，可直接二分。
@@ -844,34 +993,60 @@ class NameStore:
                     out.append(i)
         except TimeoutError as exc:
             raise namequery.QueryError("正则扫描超时，请简化表达式") from exc
-        return sorted(set(out))
+        return out  # finditer returns ordered non-overlapping matches; seen_last deduplicates.
 
-    def _name_hits(self, needle: str) -> list[int]:
+    def _name_hits(self, needle: str, *, cancel=None, budget=None):
         encoded = needle.encode("utf-8", "surrogatepass")
         offsets = self._norm_offsets
-        out: list[int] = []
         seen_last = -1
-        pos = self._find_in_norm(encoded, 0)
-        while pos >= 0:
+        checked = 0
+        start = 0
+        length = self._span["norm"][1]
+        while start < length:
+            if budget is None:
+                pos = self._find_in_norm(encoded, start)
+                if pos < 0:
+                    return
+            else:
+                stop = min(length, start + _FUZZY_SCAN_BYTES)
+                pos = self._find_in_norm(encoded, start, stop + len(encoded) - 1)
+                if budget.time_exhausted():
+                    return
+                if pos < 0:
+                    start = stop
+                    yield None  # Let the next anchor run before the next mmap chunk.
+                    continue
             i = bisect.bisect_right(offsets, pos) - 1
             if i >= 0 and i != seen_last:
                 seen_last = i
-                out.append(i)
-            pos = self._find_in_norm(encoded, pos + 1)
-        return out
+                self._check_cancel(cancel, checked)
+                checked += 1
+                yield i
+            start = pos + 1
 
     def fuzzy_candidates(
-        self, anchors, *, limit: int = 20_000, cancel=None,
+        self, anchors, *, limit: int = 20_000, cancel=None, budget=None,
     ) -> list[int]:
-        """Union name n-gram hits; full fuzzy verification happens upstream."""
+        """Collect candidate ordinals in index order for callers needing a list."""
+        return sorted(self.iter_fuzzy_candidates(anchors, limit=limit, cancel=cancel, budget=budget))
+
+    def iter_fuzzy_candidates(self, anchors, *, limit: int = 20_000, cancel=None, budget=None):
+        """Rotate anchors and yield early so scoring shares the same deadline."""
         found: set[int] = set()
-        for anchor in anchors or ():
-            for i in self._name_hits(str(anchor)):
-                self._check_cancel(cancel, len(found))
+        streams = deque(self._name_hits(anchor, cancel=cancel, budget=budget)
+                        for anchor in dict.fromkeys(str(a) for a in anchors or () if a))
+        while streams and len(found) < max(1, int(limit)):
+            self._check_cancel(cancel)
+            if budget is not None and budget.time_exhausted():
+                return
+            stream = streams.popleft()
+            i = next(stream, -1)
+            if i == -1:
+                continue
+            streams.append(stream)
+            if i is not None and i not in found:
                 found.add(i)
-                if len(found) >= max(1, int(limit)):
-                    return sorted(found)
-        return sorted(found)
+                yield i
 
     def entries_for_directories(self, directories, *, cancel=None) -> dict[str, tuple]:
         """Return direct-child metadata for exact directories in one record pass.
