@@ -613,14 +613,16 @@ class VersionWindow(QWidget):
             return
         end = min(start + self._DOC_POPULATE_BATCH, len(docs))
         self.doc_list.setUpdatesEnabled(False)
-        for d in docs[start:end]:
-            name = os.path.basename(d["path"])
-            label = ("🗑 " + name + "（已删·可找回）") if d["status"] == "deleted" else name
-            it = QListWidgetItem(label)
-            it.setToolTip(str(d["path"]))
-            it.setData(Qt.UserRole, (d["doc_id"], d["path"], d["status"]))
-            self.doc_list.addItem(it)
-        self.doc_list.setUpdatesEnabled(True)
+        try:
+            for d in docs[start:end]:
+                name = os.path.basename(d["path"])
+                label = ("🗑 " + name + "（已删·可找回）") if d["status"] == "deleted" else name
+                it = QListWidgetItem(label)
+                it.setToolTip(str(d["path"]))
+                it.setData(Qt.UserRole, (d["doc_id"], d["path"], d["status"]))
+                self.doc_list.addItem(it)
+        finally:
+            self.doc_list.setUpdatesEnabled(True)
         if self._select_pending_focus():
             pass
         elif self.doc_list.currentRow() < 0 and selected_row < end:
@@ -726,11 +728,16 @@ class VersionWindow(QWidget):
                 groups[-1][1].append(v)
             else:
                 groups.append((key, [v]))
-        for _key, vs in groups:
-            header = self._session_label(vs)
-            for j, v in enumerate(vs):
-                # 会话头作为该组首个版本项的前缀行：既呈现分组，又保持「每版一项、row 0 是版本」
-                self.ver_list.addItem(self._make_version_item(v, doc_id, header if j == 0 else ""))
+        # 批量插入期间关掉重绘，避免几百个版本逐条重排重绘；finally 保证异常时也恢复。
+        self.ver_list.setUpdatesEnabled(False)
+        try:
+            for _key, vs in groups:
+                header = self._session_label(vs)
+                for j, v in enumerate(vs):
+                    # 会话头作为该组首个版本项的前缀行：既呈现分组，又保持「每版一项、row 0 是版本」
+                    self.ver_list.addItem(self._make_version_item(v, doc_id, header if j == 0 else ""))
+        finally:
+            self.ver_list.setUpdatesEnabled(True)
         self.ver_list.setCurrentRow(0)
         self._update_file_ops_state()
 
@@ -1255,6 +1262,16 @@ class VersionWindow(QWidget):
             self.ver_list.addItem(it)
             self._update_file_ops_state()
             return
+        # 批量插入期间关掉重绘（同版本时间线）；finally 保证异常时也恢复。
+        self.ver_list.setUpdatesEnabled(False)
+        try:
+            self._append_history_hits(rows)
+        finally:
+            self.ver_list.setUpdatesEnabled(True)
+        self.ver_list.setCurrentRow(0)
+        self._update_file_ops_state()
+
+    def _append_history_hits(self, rows: list) -> None:
         for row in rows:
             ts = _fmt_ts(float(row.get("ts") or 0))
             name = row.get("name") or os.path.basename(str(row.get("doc_path") or "")) or str(row.get("doc_id") or "")
@@ -1272,5 +1289,3 @@ class VersionWindow(QWidget):
                 "health_error": row.get("health_error") or "",
             })
             self.ver_list.addItem(it)
-        self.ver_list.setCurrentRow(0)
-        self._update_file_ops_state()

@@ -31,7 +31,7 @@ try:
 except Exception:  # noqa: BLE001
     _WIN = False
 
-from .. import actions, db, history, hot_names, indexer as indexer_mod, namestore, ppt_transfer, renderer as renderer_mod, search as search_mod, updater, __version__
+from .. import actions, db, history, hot_names, indexer as indexer_mod, namestore, renderer as renderer_mod, search as search_mod, __version__
 from ..config import (
     DOCX_EXT, PDF_EXT, PPTX_EXT, PPT_EXTS, SUPPORTED_EXTS, db_path as cfg_db_path,
     enabled_index_exts as cfg_enabled_index_exts, ext_path,
@@ -71,9 +71,76 @@ from .detail_panel import DetailPanel
 from .facet_panel import FacetPanel
 from .aurora_bg import AuroraCentral
 from .dashboard_view import DashboardView
-from .update_ui import UpdateController
 
 _log = logging.getLogger(__name__)
+
+# 冷启动延迟导入：这几个模块首屏用不到。updater 会连带拖进 urllib.request /
+# http.client / email.*（实测占全应用导入时间的一大块），而更新检查要 4 秒后才跑；
+# ppt_transfer 只在「插入到已打开的 PPT」时用。模块属性照旧可访问
+# （``main_window.updater``、``monkeypatch.setattr(main_window.ppt_transfer, ...)``），
+# 第一次访问时才真正导入；测试把属性整个换掉（setattr(main_window, "updater", x)）
+# 也照样生效，因为代码里一律经 _lazy_module 先查模块全局。
+_LAZY_MODULES = {
+    "updater": "pptx_finder.updater",
+    "ppt_transfer": "pptx_finder.ppt_transfer",
+}
+
+
+def _lazy_module(name: str):
+    mod = globals().get(name)
+    if mod is None:
+        import importlib
+        mod = importlib.import_module(_LAZY_MODULES[name])
+        globals()[name] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    if name in _LAZY_MODULES:
+        return _lazy_module(name)
+    if name == "UpdateController":
+        from .update_ui import UpdateController
+        return UpdateController
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_INTERACTION_EVENTS = frozenset((QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel))
+
+
+def _is_frozen() -> bool:
+    """与 updater.is_frozen 同口径，但不为了这一个判断就把 updater 整个导进来。"""
+    mod = globals().get("updater")
+    if mod is not None:
+        return bool(mod.is_frozen())
+    return bool(getattr(sys, "frozen", False))
+
+
+def _presentation_running() -> bool:
+    """本机 PowerPoint 正在全屏放映吗？纯 Win32 查窗口类，零 COM、零弹窗、亚毫秒。
+
+    PowerPoint 放映窗口的类名是 ``screenClass``（各版本一致）。查不到或非 Windows
+    一律当没在放映，绝不因为探测本身影响后台任务。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("screenClass", None)
+        return bool(hwnd) and bool(user32.IsWindowVisible(hwnd))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _trim_process_heap() -> None:
+    """把 C 运行库堆里已空闲的整块还给系统（Windows）。只动空闲块，不换出在用的页。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.cdll.ucrtbase._heapmin()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _make_icon(draw, color: str = "#8A8A8A", size: int = 18) -> QIcon:
@@ -965,9 +1032,28 @@ class MainWindow(QMainWindow):
     # 用户刚改过查询词的宽限期，期间后台重搜不抢跑（用户主动操作永不节流）
     _USER_INPUT_GRACE_SEC = 5.0
     _FULL_COVERAGE_INTERVAL_SEC = 7 * 24 * 60 * 60
-    # 盘点目录对账节拍：60 秒够「刚存的文件马上搜得到」，又足够稀疏，
-    # 不会把 churn 目录变成持续的后台 IO。
+    # 盘点目录对账节拍（窗口在前台时）：15 秒一轮。新文件靠热层 1 秒内可搜，
+    # 这一轮主要收「目录级」变化（删除、整目录改名）并把热层并进增量层。
     _INVENTORY_RECONCILE_INTERVAL_MS = 15_000
+    # ---- 托盘待机双态（2026-12-07）----
+    # 99% 的时间窗口躺在托盘里没人搜。此时热层落盘、增量层整份重写都是白烧：
+    # 黄区一轮对账 1.2 秒 CPU、20 万条增量层每 15~100 秒整份重写一次。
+    # 待机态把落盘合并到几分钟一次；刚记账未落盘的路径由搜索线程的「内存热层」
+    # 直接参与检索（SearchWorker.set_hot_overlay），唤起即搜、结果逐条一致。
+    # 只有真正进过托盘（hideEvent）才进入待机态：构造后从没 show 过的窗口
+    # （测试、启动早期）保持原来的 1 秒节拍。
+    _STANDBY_HOT_WRITE_MS = 180_000          # 待机态热层落盘合并窗口
+    _STANDBY_HOT_PENDING_MAX = 2_000         # 未落盘条目攒满这么多就提前落一次盘
+    _STANDBY_RECONCILE_INTERVAL_MS = 600_000  # 待机态增量层对账：10 分钟一轮
+    _STANDBY_WAKE_HOT_WRITE_MS = 10_000       # 唤起后补落一次热层（内存热层先兜着可搜性）
+    _STANDBY_SLIM_DELAY_MS = 90_000          # 隐藏满 90 秒仍没唤起 → 内存瘦身一次
+    _SLIM_SECOND_GC_DELAY_MS = 3_000
+    # 礼让：PowerPoint 全屏放映或用户 30 秒内在本窗口打字/翻页时，非紧急的增量层
+    # 对账往后推（它在后台线程里跑纯 Python 循环，会抢 GIL 让界面掉帧）；
+    # 最多推 2 分钟，免得一直在用就一直不对账。
+    _INTERACTION_QUIET_SEC = 30.0
+    _RECONCILE_MAX_DEFER_SEC = 120.0
+    _UPDATER_INIT_DELAY_MS = 1_500
     _INVENTORY_DIRS_MAX = 20_000   # 脏目录集合上限；溢出即放弃增量，交给下次完整扫描
     _INVENTORY_DIRS_PER_ROUND = 300  # 每轮最多对账多少个目录（有界后台任务）
     _HOT_WRITE_DEBOUNCE_MS = 1000    # 热层落盘防抖：存盘风暴合成一次写
@@ -1287,9 +1373,32 @@ class MainWindow(QMainWindow):
         self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)
         self._hot_write_timer.timeout.connect(self._write_hot_layer)
         self._hot_write_failures = 0
+        # 已记账、还没确认落盘的热层路径：归一化键 → (路径, 本地序号)。
+        # 搜索线程拿它的不可变快照建内存热层；落盘成功/并入增量层后按序号撤掉。
+        self._hot_pending: dict[str, tuple[str, int]] = {}
+        self._hot_pending_seq = 0
+        self._hot_write_cut = 0
+        self._reconcile_cut = 0
+        self._tray_standby = False
+        self._standby_entered_at = 0.0
+        self._standby_stats = {"entered": 0, "hot_writes": 0, "reconciles": 0,
+                               "slimmed": 0, "deferred_reconciles": 0}
+        self._last_interaction_ts = 0.0
+        self._reconcile_deferred_since = 0.0
+        self._preview_slimmed = False
+        self._standby_slim_timer = QTimer(self)
+        self._standby_slim_timer.setSingleShot(True)
+        self._standby_slim_timer.setInterval(self._STANDBY_SLIM_DELAY_MS)
+        self._standby_slim_timer.timeout.connect(self._slim_hidden_memory)
         if self._index_all_files_enabled:
             try:
-                self._hot_names.restore_from_disk()
+                try:
+                    # 新版热层恢复时顺手剔掉已被索引规则排除的路径（旧数据自净）
+                    self._hot_names.restore_from_disk(index_roots=self._index_roots)
+                except TypeError:
+                    self._hot_names.restore_from_disk()
+                if getattr(self._hot_names, "needs_disk_cleanup", False):
+                    self._hot_write_timer.start()   # 剔过条目：重写一次热层文件
             except Exception:  # noqa: BLE001 热层坏了就当空的，不影响启动
                 _log.warning("hot name layer restore failed", exc_info=True)
         self._last_full_scan_wall = 0.0  # 上次完整扫描成功结束的时间（time.time）
@@ -1299,6 +1408,10 @@ class MainWindow(QMainWindow):
         self._inventory_reconcile_timer.timeout.connect(self._run_inventory_reconcile)
         if do_index and self._index_all_files_enabled:
             self._inventory_reconcile_timer.start()
+        self._overlay_purge_retried = False
+        if do_index and self._index_all_files_enabled and self._overlay_purge_supported():
+            # 启动后延后做一次空批净化：把历史增量层里已被排除规则覆盖的旧条目清掉
+            QTimer.singleShot(self._OVERLAY_PURGE_DELAY_MS, self._run_overlay_purge)
         if do_index:
             self._schedule_startup_index_check(self._index_roots, workers)
             self._render_cache_maintenance_timer.start()
@@ -1309,25 +1422,35 @@ class MainWindow(QMainWindow):
         self._enable_native_frame()  # 无边框窗口找回系统缩放/Snap/最大化/Win11 圆角
         # 增量自动更新：仅打包态后台静默检查；发现新版在标题栏给非模态 chip。dev/测试不联网不打扰
         self._updater = None
-        if do_index and updater.is_frozen():
-            self._updater = UpdateController(
-                self.update_chip, update_base_url(), self.force_quit, self)
-            QTimer.singleShot(4000, self._updater.start_check)
-            # 有没看过的新版本 → 侧栏「设置」挂红点；侧栏版本号可点开更新中心
-            # 有新版本时红点亮在侧栏「更新」上（入口从设置挪到侧栏左下角）
-            self._updater.state_changed.connect(self._refresh_update_rail)
-            self._updater.unread_changed.connect(lambda *_a: self._refresh_update_rail())
-            if getattr(self, "gt_ver", None) is not None:
-                self.gt_ver.setCursor(Qt.PointingHandCursor)
-                self.gt_ver.setToolTip("点击检查更新")
-                self.gt_ver.installEventFilter(self)
-            # 上次一键更新的结果（成功 / 已回滚）只提示一次
-            QTimer.singleShot(2500, lambda: self._updater is not None
-                              and self._updater.announce_last_result(self._toast))
+        if do_index and _is_frozen():
+            # 首屏画出来之后再导入更新模块（连带 urllib/http/email），检查时刻不变：
+            # 原来 2.5 秒提示上次更新结果、4 秒开始检查，这里 1.5 秒建好后再各等 1/2.5 秒。
+            QTimer.singleShot(self._UPDATER_INIT_DELAY_MS, self._init_updater)
         QTimer.singleShot(0, self._start_ui_loop_monitor)
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+
+    def _init_updater(self) -> None:
+        if self._closing or self._updater is not None:
+            return
+        from .update_ui import UpdateController
+        self._updater = UpdateController(
+            self.update_chip, update_base_url(), self.force_quit, self)
+        QTimer.singleShot(4000 - self._UPDATER_INIT_DELAY_MS, self._updater.start_check)
+        # 有没看过的新版本 → 侧栏「设置」挂红点；侧栏版本号可点开更新中心
+        # 有新版本时红点亮在侧栏「更新」上（入口从设置挪到侧栏左下角）
+        self._updater.state_changed.connect(self._refresh_update_rail)
+        self._updater.unread_changed.connect(lambda *_a: self._refresh_update_rail())
+        if getattr(self, "gt_ver", None) is not None:
+            self.gt_ver.setCursor(Qt.PointingHandCursor)
+            self.gt_ver.setToolTip("点击检查更新")
+            self.gt_ver.installEventFilter(self)
+        # 上次一键更新的结果（成功 / 已回滚）只提示一次
+        QTimer.singleShot(2500 - self._UPDATER_INIT_DELAY_MS,
+                          lambda: self._updater is not None
+                          and self._updater.announce_last_result(self._toast))
+        self._refresh_update_rail()
 
     def _record_ui_loop_tick(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -2843,7 +2966,11 @@ class MainWindow(QMainWindow):
 
         def run():
             try:
-                conn = db.connect(db_path)
+                # 只读连接：不发 journal_mode 等写 PRAGMA，也不排写锁（写锁竞争时普通连接可等 8 秒）
+                try:
+                    conn = db.connect_readonly(db_path)
+                except Exception:  # noqa: BLE001 只读打不开（内存库等）就退回普通连接
+                    conn = db.connect(db_path)
                 try:
                     st = db.stats(conn, exts=PPT_EXTS)
                 finally:
@@ -3069,6 +3196,8 @@ class MainWindow(QMainWindow):
     # ---------- 主题 ----------
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
+        if not self.isMinimized():
+            self._exit_tray_standby()
         if getattr(self, "_restore_maximized_on_show", False):
             # 只补一次，且推到事件循环里做：showEvent 里直接改窗口状态容易递归。
             self._restore_maximized_on_show = False
@@ -3091,6 +3220,135 @@ class MainWindow(QMainWindow):
         # 托盘常驻时不需要每秒唤醒 GUI 做卡顿采样；重新显示时 showEvent 会恢复。
         self._ui_loop_timer.stop()
         super().hideEvent(e)
+        if not self._closing and (not self.isVisible() or self.isMinimized()):
+            self._enter_tray_standby()
+
+    # ---------- 托盘待机双态 ----------
+    def _enter_tray_standby(self) -> None:
+        """进托盘：热层落盘与增量层对账改为低频，挂一个闲置瘦身定时器。"""
+        if self._tray_standby or self._closing:
+            return
+        self._tray_standby = True
+        self._standby_entered_at = time.monotonic()
+        self._standby_stats["entered"] += 1
+        timer = getattr(self, "_inventory_reconcile_timer", None)
+        if timer is not None:
+            timer.setInterval(self._STANDBY_RECONCILE_INTERVAL_MS)
+            if timer.isActive():
+                timer.start()            # 按新间隔重新计时
+        if (self._hot_write_timer.isActive()
+                and len(self._hot_pending) < self._STANDBY_HOT_PENDING_MAX):
+            # 已排着的 1 秒落盘推到待机窗口末尾：内存热层已能搜到它们，没人搜的时候不必急着写盘
+            self._hot_write_timer.setInterval(self._STANDBY_HOT_WRITE_MS)
+            self._hot_write_timer.start()
+        self._standby_slim_timer.start(self._STANDBY_SLIM_DELAY_MS)
+
+    def _exit_tray_standby(self) -> None:
+        """唤起：恢复前台节拍；未落盘的热层与积压的脏目录各补一轮（异步，不挡首帧）。"""
+        self._standby_slim_timer.stop()
+        if not self._tray_standby:
+            return
+        self._tray_standby = False
+        timer = getattr(self, "_inventory_reconcile_timer", None)
+        if timer is not None:
+            timer.setInterval(self._INVENTORY_RECONCILE_INTERVAL_MS)
+            if timer.isActive():
+                # 按前台节拍重新计时，不在唤起瞬间补跑：唤起后头几秒正是用户打字搜索的时候，
+                # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
+                # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
+                timer.start()
+        if self._hot_pending or self._hot_write_timer.isActive():
+            # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引
+            self._hot_write_timer.setInterval(self._STANDBY_WAKE_HOT_WRITE_MS)
+            self._hot_write_timer.start()
+        if self._index_all_files_enabled:
+            worker = getattr(self, "_search_worker", None)
+            warm = getattr(worker, "warmup_name_store", None)
+            if callable(warm):
+                warm()   # 非阻塞：搜索线程空闲时提前打开名称索引，唤起首搜不再冷建
+        if self._preview_slimmed:
+            self._preview_slimmed = False
+            if self._cur is not None and self._cur_pixmap is None:
+                # 瘦身时放掉了内存里的预览大图；磁盘缓存还在，重新请求一次毫秒级恢复
+                self._last_preview_key = None
+                QTimer.singleShot(0, self._request_preview)
+
+    def _slim_hidden_memory(self) -> None:
+        """隐藏满 90 秒仍没唤起：放掉只为「正在看」服务的内存（磁盘缓存一律不动）。"""
+        if self._closing or not self._tray_standby:
+            return
+        self._standby_stats["slimmed"] += 1
+        # 1) 预览大图（原图 + 缩放图，2560px 一张约 15~20 MB）
+        if self._cur_pixmap is not None:
+            self._cur_pixmap = None
+            self._preview_slimmed = True
+            try:
+                self.image_label.setPixmap(QPixmap())
+            except RuntimeError:
+                pass
+        try:
+            from PySide6.QtGui import QPixmapCache
+            QPixmapCache.clear()
+        except Exception:  # noqa: BLE001
+            pass
+        # 2) 搜索线程的名称索引映射、路径键表、内存热层与只读连接（不必等 600 秒）
+        worker = getattr(self, "_search_worker", None)
+        release = getattr(worker, "release_idle_resources", None)
+        if callable(release):
+            release()
+        elif worker is not None and hasattr(worker, "invalidate_name_store"):
+            worker.invalidate_name_store()
+        # 3) 主连接的 SQLite 页缓存
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.execute("PRAGMA shrink_memory")
+            except Exception:  # noqa: BLE001
+                pass
+        self._recent_cache = None
+        # 4) Python 垃圾与 C 运行库空闲堆。搜索线程是在自己线程里异步关映射的，
+        #    马上 collect 会赶在它之前；收两次：现在一次、等它放完再一次。
+        self._collect_garbage()
+        QTimer.singleShot(self._SLIM_SECOND_GC_DELAY_MS, self._collect_garbage)
+
+    def _collect_garbage(self) -> None:
+        if self._closing or not self._tray_standby:
+            return
+        import gc
+        gc.collect()
+        _trim_process_heap()
+
+    def _note_interaction(self) -> None:
+        self._last_interaction_ts = time.monotonic()
+
+    def _background_should_yield(self) -> bool:
+        """非紧急后台活（增量层对账）此刻要不要礼让：放映中，或用户刚在本窗口操作过。"""
+        if _presentation_running():
+            return True
+        last = self._last_interaction_ts
+        return bool(last) and time.monotonic() - last < self._INTERACTION_QUIET_SEC
+
+    def _push_hot_overlay(self) -> None:
+        worker = getattr(self, "_search_worker", None)
+        setter = getattr(worker, "set_hot_overlay", None)
+        if callable(setter):
+            setter(tuple(path for path, _seq in self._hot_pending.values()))
+
+    def _drop_hot_pending(self, keys, cut: int) -> None:
+        changed = False
+        for key in keys:
+            cur = self._hot_pending.get(key)
+            if cur is not None and cur[1] <= cut:
+                del self._hot_pending[key]
+                changed = True
+        if changed:
+            self._push_hot_overlay()
+
+    def standby_diagnostics(self) -> dict:
+        d = dict(self._standby_stats)
+        d["standby"] = self._tray_standby
+        d["hot_pending"] = len(self._hot_pending)
+        return d
 
     def _apply_islands_layout(self) -> None:
         """实色主题：灰画布上浮卡片、彼此留缝；玻璃主题：贴边铺满（见 theme.ISLAND_THEMES）。"""
@@ -3414,6 +3672,8 @@ class MainWindow(QMainWindow):
                     self._dirty_inventory_dirs.clear()
                     self._inventory_dirs_overflowed = False
                     self._hot_names.clear()
+                    self._hot_pending.clear()
+                    self._push_hot_overlay()
                     self._hot_write_timer.start()  # 空热层 → 撤掉索引文件
         if all_files_changed and not self._index_all_files_enabled:
             # 关闭后一次性清理非内容类型的 filename_only 盘点行（后台线程，单批 DELETE）
@@ -3438,6 +3698,9 @@ class MainWindow(QMainWindow):
         self._schedule_known_index_reconcile(self._startup_index_token)
         if time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC:
             self._schedule_full_coverage_scan(self._index_roots, "journal_gap")
+        else:
+            # 冷却期内不立即全扫，但留标记：冷却期满后由对账定时器补跑一次全量校准
+            self._inventory_dirs_overflowed = True
 
     def note_inventory_dir_dirty(self, directory: str) -> None:
         """watcher 上报的「有非内容文件变动的目录」入队（主线程槽，必须 O(1)）。"""
@@ -3456,15 +3719,28 @@ class MainWindow(QMainWindow):
             return
         urgent = False
         received = False
+        pending_changed = False
         for path in paths or ():
             path = str(path)
             received = True
             unpublished = self._hot_names.note(path)
+            if unpublished:
+                self._hot_pending_seq += 1
+                key = os.path.normcase(path)
+                self._hot_pending.pop(key, None)   # 挪到队尾，保持「最近的在后」
+                self._hot_pending[key] = (path, self._hot_pending_seq)
+                pending_changed = True
             urgent = urgent or unpublished or os.path.splitext(path)[1].lower() in SUPPORTED_EXTS
         if not received:
             return
+        if pending_changed:
+            # 先交给搜索线程：此刻起这个名字就能搜到，不必等落盘
+            self._push_hot_overlay()
         delay = (max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5)
                  if urgent else self._HOT_METADATA_DEBOUNCE_MS)
+        if self._tray_standby and len(self._hot_pending) < self._STANDBY_HOT_PENDING_MAX:
+            # 托盘待机：没人在搜，内存热层兜着可搜性，落盘合并到几分钟一次
+            delay = max(delay, self._STANDBY_HOT_WRITE_MS)
         if (not self._hot_write_timer.isActive()
                 or self._hot_write_timer.remainingTime() > delay):
             # 热层越大一次写越久（每条要 stat）：几百条 1 秒，2 万条放宽到 4 秒，
@@ -3482,6 +3758,9 @@ class MainWindow(QMainWindow):
         self._hot_write_again = False
         snap = self._hot_names.snapshot()
         self._hot_write_snapshot = snap
+        self._hot_write_cut = self._hot_pending_seq
+        if self._tray_standby:
+            self._standby_stats["hot_writes"] += 1
         task = BackgroundTask(lambda snap=snap: hot_names.refresh_hot_layer(snap), "hot-names")
         self._bg_tasks.append(task)
         task.done.connect(self._on_hot_written)
@@ -3496,6 +3775,9 @@ class MainWindow(QMainWindow):
             self._hot_write_again = True
         else:
             self._hot_write_failures = 0
+            # 落盘成功（或确认已删除）：这批不必再由内存热层兜着
+            self._drop_hot_pending([key for key, _path, _seq in snapshot],
+                                   getattr(self, "_hot_write_cut", 0))
             if self._hot_names.mark_written(snapshot, result.missing):
                 # A missing path was recreated while stat/publication ran.
                 self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
@@ -3540,6 +3822,14 @@ class MainWindow(QMainWindow):
             return
         if self._indexer is not None and self._indexer.isRunning():
             return  # 全盘扫描本身就在覆盖这些目录，不重复劳动
+        if self._background_should_yield():
+            now = time.monotonic()
+            if not self._reconcile_deferred_since:
+                self._reconcile_deferred_since = now
+            if now - self._reconcile_deferred_since < self._RECONCILE_MAX_DEFER_SEC:
+                self._standby_stats["deferred_reconciles"] += 1
+                return   # 放映中 / 用户正在操作：这一轮让路，下个节拍再看
+        self._reconcile_deferred_since = 0.0
         batch = list(self._dirty_inventory_dirs)[:self._INVENTORY_DIRS_PER_ROUND]
         for directory in batch:
             del self._dirty_inventory_dirs[directory]
@@ -3547,8 +3837,12 @@ class MainWindow(QMainWindow):
         if not batch and not hot:
             return
         self._inventory_reconcile_inflight = True
+        self._reconcile_cut = self._hot_pending_seq
+        if self._tray_standby:
+            self._standby_stats["reconciles"] += 1
         task = BackgroundTask(
-            lambda dirs=tuple(batch), hot=hot: self._reconcile_inventory_dirs_sync(dirs, hot),
+            lambda dirs=tuple(batch), hot=hot, roots=tuple(self._index_roots):
+                self._reconcile_inventory_dirs_sync(dirs, hot, index_roots=roots),
             "inventory-dir-reconcile",
         )
         self._bg_tasks.append(task)
@@ -3566,8 +3860,39 @@ class MainWindow(QMainWindow):
     #: 目录子项不多时整目录进增量层（改名也能搜到）；大目录只收快照之后新增或改过的
     _OVERLAY_FULL_DIR_MAX = 200
 
+    #: 启动后多久做一次增量层空批净化（避开首屏与启动检查）
+    _OVERLAY_PURGE_DELAY_MS = 5000
+
     @staticmethod
-    def _reconcile_inventory_dirs_sync(dirs, hot=()) -> dict:
+    def _overlay_purge_supported() -> bool:
+        from .. import inventory_overlay
+        return callable(getattr(inventory_overlay, "reconcile_overlay", None))
+
+    def _run_overlay_purge(self) -> None:
+        """空批净化：与常规对账共用在途标记串行执行；撞上在途或全扫则顺延重试一次。"""
+        if self._closing or not self._index_all_files_enabled:
+            return
+        if (self._inventory_reconcile_inflight
+                or (self._indexer is not None and self._indexer.isRunning())):
+            if not self._overlay_purge_retried:
+                self._overlay_purge_retried = True
+                QTimer.singleShot(self._OVERLAY_PURGE_DELAY_MS, self._run_overlay_purge)
+            return
+        self._inventory_reconcile_inflight = True
+        self._reconcile_cut = self._hot_pending_seq
+        task = BackgroundTask(
+            lambda roots=tuple(self._index_roots):
+                self._reconcile_inventory_dirs_sync((), (), index_roots=roots),
+            "inventory-overlay-purge",
+        )
+        self._bg_tasks.append(task)
+        task.done.connect(self._on_inventory_reconciled)
+        task.finished.connect(
+            lambda task=task: self._finish_inventory_reconcile(task))
+        task.start()
+
+    @staticmethod
+    def _reconcile_inventory_dirs_sync(dirs, hot=(), index_roots=()) -> dict:
         """把变化的目录重新列一遍，并入「增量层」索引。
 
         变化来自 NTFS 流水账或目录监听（见 versioning/usn_feed.py），这里只负责把
@@ -3576,7 +3901,19 @@ class MainWindow(QMainWindow):
         实现上不去改那份 mmap 的全量索引——它是只读、整份重建的。而是维护第二份
         同格式的小索引，搜索时两份一起扫、按路径去重。删除不用管：结果在显示前会
         逐条 stat，已经不存在的自然消失。
+
+        后端提供 inventory_overlay.reconcile_overlay 时整体委托给它（带索引排除规则）。
         """
+        from .. import inventory_overlay
+        reconcile_fn = getattr(inventory_overlay, "reconcile_overlay", None)
+        if callable(reconcile_fn):
+            return reconcile_fn(
+                dirs, hot,
+                index_roots=index_roots,
+                max_entries=MainWindow._OVERLAY_MAX_ENTRIES,
+                baseline_max_records=MainWindow._OVERLAY_BASELINE_MAX_RECORDS,
+                full_dir_max=MainWindow._OVERLAY_FULL_DIR_MAX,
+            )
         totals = {"added": 0, "dirs": 0, "overflowed": False, "hot_folded": []}
         builder = None
         try:
@@ -3714,6 +4051,9 @@ class MainWindow(QMainWindow):
         if bool(payload.get("overflowed")):
             self._inventory_dirs_overflowed = True
         folded = payload.get("hot_folded") or ()
+        if folded:
+            self._drop_hot_pending([key for key, _seq in folded],
+                                   getattr(self, "_reconcile_cut", 0))
         if folded and self._hot_names.drop_folded(folded):
             self._hot_write_timer.start()   # 已并入增量层：热层缩小后重写
         # 增量层越大，整份重写越贵：大到一定规模就放慢节奏，20 万条时约 100 秒一轮
@@ -6414,7 +6754,7 @@ class MainWindow(QMainWindow):
             self._welcome.hide()
             self._welcome.deleteLater()
             self._welcome = None
-        QTimer.singleShot(350, self._show_search_coach)  # 璋㈠箷鍚庡紩瀵兼悳绱㈡
+        QTimer.singleShot(350, self._show_search_coach)  # 谢幕后引导搜索框
 
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
@@ -6540,7 +6880,7 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 记不住尺寸不该拖垮关窗
             _log.debug("窗口几何保存失败", exc_info=True)
 
-    # ---------- 閿洏 ----------
+    # ---------- 键盘 ----------
     def _step_selectable_row(self, delta: int) -> None:
         row = self.result_list.currentRow() + delta
         if self.result_list.currentRow() < 0:
@@ -6567,6 +6907,8 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, ev):  # noqa: N802
         et = ev.type()
+        if et in _INTERACTION_EVENTS:
+            self._last_interaction_ts = time.monotonic()
         if obj is getattr(self, "facet_panel", None) and et == QEvent.Hide:
             self._restore_search_focus()
         if (et == QEvent.KeyPress and ev.key() == Qt.Key_Escape
@@ -6952,7 +7294,7 @@ class MainWindow(QMainWindow):
                 return {"error": "源文件已移动或删除，请刷新搜索结果后重试。"}
             except PermissionError:
                 return {"error": "源文件被占用或无读取权限，请关闭占用程序或检查权限后重试。"}
-            except ppt_transfer.TransferError as exc:
+            except _lazy_module("ppt_transfer").TransferError as exc:
                 return {"error": str(exc)}
             except Exception as exc:
                 _log.exception("preview slide transfer failed")
@@ -6980,7 +7322,7 @@ class MainWindow(QMainWindow):
 
     def _copy_preview_slide(self, source: str, page: int) -> None:
         self._run_slide_transfer(
-            lambda: ppt_transfer.copy_slide(source, page=page),
+            lambda: _lazy_module("ppt_transfer").copy_slide(source, page=page),
             lambda _: self._toast(f"已复制第 {page} 页，到 PPT 左侧缩略图区 Ctrl+V 粘贴"),
             "复制本页",
         )
@@ -7002,12 +7344,12 @@ class MainWindow(QMainWindow):
             if ok:
                 target = targets[labels.index(label)]
                 self._run_slide_transfer(
-                    lambda: ppt_transfer.append_slide(source, target, page=page),
+                    lambda: _lazy_module("ppt_transfer").append_slide(source, target, page=page),
                     lambda added: self._toast(f"已插入到《{target.name}》第 {added} 页"),
                     "插入本页",
                 )
 
-        self._run_slide_transfer(ppt_transfer.list_presentations, choose, "读取已打开的 PPT")
+        self._run_slide_transfer(_lazy_module("ppt_transfer").list_presentations, choose, "读取已打开的 PPT")
 
     def _activate_result_item(self, item: QListWidgetItem | None) -> None:
         if item is not None and self.result_list.currentItem() is not item:
@@ -7105,7 +7447,7 @@ class MainWindow(QMainWindow):
     def _reposition_toast(self) -> None:
         lbl = self._toast_label
         x = (self.width() - lbl.width()) // 2
-        y = self.height() - lbl.height() - 64  # 鎮簬鐘舵€佹爮涓婃柟
+        y = self.height() - lbl.height() - 64  # 悬于状态栏上方
         lbl.move(max(8, x), max(8, y))
 
     def _toast_with_action(self, msg: str, action_text: str, action) -> None:

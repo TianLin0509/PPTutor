@@ -7,14 +7,17 @@ query and lets the main window ignore stale completions by request id.
 from __future__ import annotations
 
 import inspect
+import io
 import logging
+import mmap
 import os
 import threading
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from .. import db, namestore, search as search_mod
+from .. import db, hot_names, namestore, search as search_mod
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +36,121 @@ def _accepts_kwarg(func, name: str) -> bool:
         return False
     return name in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+class _MemoryNameStore(namestore.NameStore):
+    """把一份完整的索引字节放进匿名内存映射里，当成普通 NameStore 用。
+
+    格式、归一化、path_keys 去重全部复用 NameStore 本身的代码，所以与落盘热层
+    逐条同口径；只是不碰磁盘、不碰任何指针文件。
+    """
+
+    def __init__(self, data: bytes) -> None:
+        self._memory_data = data
+        super().__init__(Path("<memory-hot>"))
+
+    def _open(self) -> None:
+        data = self._memory_data
+        try:
+            self._fh = None
+            mm = mmap.mmap(-1, max(1, len(data)))
+            mm.write(data)
+            mm.seek(0)
+            self._mm = mm
+        except (OSError, ValueError) as exc:
+            self.close()
+            raise namestore.NameStoreError(f"内存热层建不起来: {exc}") from exc
+        self._memory_data = b""          # 字节已拷进映射，原件不再留一份
+        try:
+            self._parse_header()
+        except Exception:
+            self.close()
+            raise
+
+
+def _hot_entries(paths) -> list[tuple[str, int, int, bool]]:
+    """与 hot_names.refresh_hot_layer 同口径地取 (路径, 大小, 时间, 是否目录)。"""
+    entries = []
+    for path in paths:
+        try:
+            entry = hot_names.stat_entry(path)
+        except hot_names.StatUnavailable:
+            entry = (path, 0, 0.0, False)
+        if entry is not None:
+            p, size, mtime, is_dir = entry
+            entries.append((p, size, int(mtime), is_dir))
+    return entries
+
+
+def _serialize_builder(builder) -> bytes:
+    """把 NameStoreBuilder 攒好的段原样拼成索引字节（与 NameStoreBuilder.write 同格式）。
+
+    不调 write()：它要落临时文件、fsync、再改名，内存热层图的就是一次磁盘都不碰。
+    namestore 内部结构一旦变了（字段改名），抛 AttributeError 由调用方退回落盘路径。
+    """
+    from array import array
+
+    blocks = {
+        "norm": builder._norm,
+        "name": builder._name,
+        "dirs": builder._dirs,
+        "dirnorm": builder._dirnorm,
+        "diroff": builder._diroff,
+        "dirnormoff": builder._dirnormoff,
+        "normoff": builder._normoff,
+        "recs": builder._recs,
+    }
+    if tuple(blocks) != tuple(namestore._SECTIONS):
+        raise AttributeError("namestore sections changed")
+
+    def nbytes(block) -> int:
+        return len(block) * block.itemsize if isinstance(block, array) else len(block)
+
+    offset = namestore.HEADER_SIZE
+    spans = []
+    for key in namestore._SECTIONS:
+        spans.append((offset, nbytes(blocks[key])))
+        offset += nbytes(blocks[key])
+    header = bytearray(namestore.HEADER_SIZE)
+    packed = namestore._HEADER_STRUCT.pack(
+        namestore.MAGIC, namestore.FORMAT_VERSION, len(builder), int(time.time()),
+        *[v for span in spans for v in span],
+    )
+    header[: len(packed)] = packed
+    out = io.BytesIO()
+    out.write(header)
+    for key in namestore._SECTIONS:
+        block = blocks[key]
+        if isinstance(block, array):
+            out.write(block.tobytes())
+        else:
+            block.copy_to(out)
+    return out.getvalue()
+
+
+def build_memory_hot_store(paths):
+    """把还没落盘的热层路径建成一份只在内存里的 NameStore；没有有效条目返回 None。"""
+    entries = _hot_entries(paths)
+    if not entries:
+        return None
+    builder = namestore.NameStoreBuilder()
+    try:
+        for p, size, mtime, is_dir in entries:
+            if is_dir:
+                builder.add_dir(p, mtime)
+            else:
+                builder.add(p, size, mtime)
+        try:
+            data = _serialize_builder(builder)
+        except AttributeError:
+            # namestore 内部结构变了：退回公开的 write()，写到私有临时目录再读回来
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="pptd-memhot-") as tmp:
+                dest = builder.write(Path(tmp) / "hot.idx")
+                data = Path(dest).read_bytes()
+        return _MemoryNameStore(data)
+    finally:
+        builder.close()
 
 
 class SearchWorker(QThread):
@@ -57,6 +175,17 @@ class SearchWorker(QThread):
         self._name_store_obj = None
         self._name_stamp = None
         self._names_invalidated = False
+        # 内存热层：主线程交来的「已记账、还没落盘」的路径（不可变元组，整引用替换，
+        # 搜索线程无锁读取）。托盘待机时热层落盘被放宽到几分钟一次，这一层保证
+        # 唤起窗口后刚建的文件照样立刻搜得到，结果与落盘后逐条一致。
+        self._hot_overlay_paths: tuple[str, ...] = ()
+        self._mem_store = None
+        self._mem_store_key: tuple[str, ...] | None = None
+        # 托盘闲置瘦身：下一次空闲时关掉只读连接（页缓存随之归还），下次搜索再懒开
+        self._release_conn_requested = False
+        # 唤起预热：窗口从托盘回来时提前打开名称索引，免得首次搜全部文件时冷建
+        self._warmup_names = False
+        self._warmup_count = 0
         self._diag_lock = threading.Lock()
         self._diag = {
             "total": 0,
@@ -119,6 +248,43 @@ class SearchWorker(QThread):
             self._names_invalidated = True
             self._cv.notify()
 
+    def set_hot_overlay(self, paths) -> None:
+        """主线程调用：换上一份「已记账未落盘」的热层路径快照。"""
+        self._hot_overlay_paths = tuple(paths or ())
+
+    def hot_overlay_size(self) -> int:
+        return len(self._hot_overlay_paths)
+
+    def release_idle_resources(self) -> None:
+        """托盘闲置瘦身：在搜索线程空闲时放掉名称索引映射与只读连接。"""
+        with self._cv:
+            self._names_invalidated = True
+            self._release_conn_requested = True
+            self._cv.notify()
+
+    def warmup_name_store(self) -> None:
+        """非阻塞：通知搜索线程在空闲时预热名称索引（有查询在排队就跳过）。"""
+        with self._cv:
+            self._warmup_names = True
+            self._cv.notify()
+
+    def _warm_name_store(self) -> None:
+        """在搜索线程里执行：打开名称索引，并为非 MAIN 的增量层预建路径键表。"""
+        try:
+            stores = list(self._name_store() or ())
+            # 全量层（MAIN）上千万条，不预建键表；只预热排在它后面的增量层
+            skip = 1 if (stores and namestore.current_data_path(namestore.MAIN) is not None) else 0
+            for store in stores[skip:]:
+                if self._pending is not None or self._stop:
+                    return   # 用户已经开搜：让路给真实查询
+                keys = getattr(store, "path_keys", None)
+                if callable(keys):
+                    keys()
+            if stores:
+                self._warmup_count += 1
+        except Exception:  # noqa: BLE001 预热是加速路径，失败等真实搜索时再开
+            log.debug("name store warmup failed", exc_info=True)
+
     def _interrupt_active_locked(self) -> None:
         conn = self._active_conn
         if conn is None:
@@ -155,6 +321,35 @@ class SearchWorker(QThread):
                 pass
         self._name_store_obj = None
         self._name_stamp = None
+        self._close_mem_store()
+
+    def _close_mem_store(self) -> None:
+        mem = self._mem_store
+        self._mem_store = None
+        self._mem_store_key = None
+        if mem is not None:
+            try:
+                mem.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _memory_hot_store(self):
+        """按当前快照取内存热层；快照没变就复用上次建好的。"""
+        paths = self._hot_overlay_paths
+        if not paths:
+            if self._mem_store is not None:
+                self._close_mem_store()
+            return None
+        if self._mem_store_key is paths:
+            return self._mem_store
+        self._close_mem_store()
+        try:
+            self._mem_store = build_memory_hot_store(paths)
+        except Exception:  # noqa: BLE001 内存热层是加速路径，坏了退回落盘层，不让搜索失败
+            log.warning("memory hot layer build failed", exc_info=True)
+            self._mem_store = None
+        self._mem_store_key = paths
+        return self._mem_store
 
     def _name_cancelled(self) -> bool:
         with self._cv:
@@ -163,7 +358,11 @@ class SearchWorker(QThread):
     def _search_names(self, query: str, exts, case_sensitive: bool,
                       sort_keys=None, descending: bool = False,
                       exact_match: bool = False) -> list:
-        stores = self._name_store()
+        stores = list(self._name_store() or ())
+        mem = self._memory_hot_store()
+        if mem is not None:
+            # 放在最后：同一路径以它为准（它记的是最新状态），与落盘热层的优先级一致
+            stores.append(mem)
         if not stores:
             return []
         kwargs = {"exact_match": True} if exact_match else {}
@@ -240,20 +439,41 @@ class SearchWorker(QThread):
     def run(self) -> None:
         own_conn = None
         conn = self._conn_injected
+        warm_now = False
         try:
             while True:
+                if warm_now:
+                    warm_now = False
+                    self._warm_name_store()   # 不持锁：主线程的 request() 不会被挡
                 with self._cv:
                     if self._names_invalidated:
                         self._close_name_store()
                         self._names_invalidated = False
                     while self._pending is None and not self._stop:
-                        timeout = self._NAME_STORE_IDLE_SEC if self._name_store_obj else None
+                        if self._warmup_names:
+                            self._warmup_names = False
+                            warm_now = True
+                            break
+                        if self._release_conn_requested:
+                            # 托盘闲置瘦身：只读连接连同页缓存一起还掉，下次搜索再懒开
+                            self._release_conn_requested = False
+                            if own_conn is not None:
+                                own_conn.close()
+                                if conn is own_conn:
+                                    conn = None
+                                own_conn = None
+                        timeout = (self._NAME_STORE_IDLE_SEC
+                                   if (self._name_store_obj or self._mem_store) else None)
                         notified = self._cv.wait(timeout)
                         if self._names_invalidated or not notified:
                             self._close_name_store()
                             self._names_invalidated = False
                     if self._stop:
                         return
+                    if warm_now:
+                        if self._pending is None:
+                            continue     # 出锁后到循环顶部预热
+                        warm_now = False  # 查询已到：真实搜索会自己打开索引
                     (req_id, query, mode_key, exts, case_sensitive, group_similar,
                      sort_keys, descending, exact_match) = self._pending
                     self._pending = None
