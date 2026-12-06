@@ -454,14 +454,28 @@ def content_insights(
         tuple(params),
     ).fetchone()
     total_pages = int(total_row["n"] if total_row else 0)
+    # At most N documents with actual pages can contribute to the first N
+    # pages. Keep this safe bound equal to the page budget, not an arbitrary
+    # smaller document limit; empty/newest files must not displace real pages.
+    # Rank page identifiers before fetching any large raw_text values.
     rows = conn.execute(
-        f"""SELECT p.file_id, p.page_no,
+        f"""WITH recent_f AS MATERIALIZED (
+                SELECT f.id, f.page_count, f.mtime FROM files AS f
+                WHERE {where}
+                  AND EXISTS (SELECT 1 FROM pages_raw AS p WHERE p.file_id=f.id)
+                ORDER BY f.mtime DESC, f.id LIMIT {MAX_CONTENT_PAGES}
+            ), selected AS MATERIALIZED (
+                SELECT p.file_id, p.page_no, f.page_count, f.mtime
+                FROM recent_f AS f JOIN pages_raw AS p ON p.file_id=f.id
+                ORDER BY f.mtime DESC, p.file_id, p.page_no
+                LIMIT {MAX_CONTENT_PAGES}
+            )
+            SELECT s.file_id, s.page_no,
                    substr(COALESCE(p.raw_text,''),1,{MAX_PAGE_SAMPLE_CHARS}) AS raw_text,
-                   f.page_count, f.mtime
-            FROM pages_raw AS p JOIN files AS f ON f.id=p.file_id
-            WHERE {where}
-            ORDER BY f.mtime DESC, p.file_id, p.page_no
-            LIMIT {MAX_CONTENT_PAGES}""",
+                   s.page_count, s.mtime
+            FROM selected AS s JOIN pages_raw AS p
+              ON p.file_id=s.file_id AND p.page_no=s.page_no
+            ORDER BY s.mtime DESC, s.file_id, s.page_no""",
         tuple(params),
     ).fetchall()
 

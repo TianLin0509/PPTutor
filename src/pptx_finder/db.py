@@ -219,6 +219,12 @@ def connect_readonly(
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Retire the candidate-only mtime index, including databases that already
+    # built it. On a 15,632-row real metadata clone, each 1,000 non-PPT inserts
+    # or mtime updates emitted 13-23 extra index WAL frames. A PPT-only partial
+    # index was not chosen by the parameterized report query; keep the earlier
+    # lightweight-row SQL optimization without taxing all-file inventory writes.
+    conn.execute("DROP INDEX IF EXISTS idx_files_ext_mtime")
     # 顺序有讲究：格式版本守门必须排在文件名索引回填之前。反过来（旧顺序）撞上
     # INDEX_VERSION 升级时，会先把全表 name_norm + FTS 老老实实重建一遍，下一句
     # 就 DELETE 清空——回填的活 100% 白干，还是在 GUI 线程上白干。

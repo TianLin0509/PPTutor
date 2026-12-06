@@ -275,21 +275,25 @@ def summary_stats(conn) -> dict[str, int]:
                AND COALESCE(v.health,'ok')='ok'
              GROUP BY b.doc_id
            ), effective AS (
-             SELECT d.doc_id, COALESCE(o.n,0)+COALESCE(i.n,0) AS n
+             SELECT d.doc_id, d.status, COALESCE(o.n,0)+COALESCE(i.n,0) AS n
              FROM managed_docs AS d
              LEFT JOIN own AS o ON o.doc_id=d.doc_id
              LEFT JOIN inherited AS i ON i.doc_id=d.doc_id
            )
-           SELECT
-             (SELECT COUNT(*) FROM managed_docs) AS managed_docs,
-             (SELECT COUNT(*) FROM managed_docs WHERE status='active') AS active_docs,
-             (SELECT COUNT(*) FROM managed_docs WHERE status='deleted') AS deleted_docs,
-             (SELECT COUNT(*) FROM versions) AS total_versions,
-             (SELECT COUNT(*) FROM versions WHERE COALESCE(health,'ok')='ok') AS healthy_versions,
-             (SELECT COUNT(*) FROM effective WHERE n>=1) AS protected_docs,
-             (SELECT COUNT(*) FROM effective WHERE n>=2) AS rollback_docs,
-             (SELECT COUNT(*) FROM effective WHERE n=1) AS single_version_docs,
-             (SELECT COUNT(*) FROM versions WHERE health<>'ok') AS unhealthy_versions
+           SELECT * FROM (
+             SELECT COUNT(*) AS managed_docs,
+                    SUM(status='active') AS active_docs,
+                    SUM(status='deleted') AS deleted_docs,
+                    SUM(n>=1) AS protected_docs,
+                    SUM(n>=2) AS rollback_docs,
+                    SUM(n=1) AS single_version_docs
+             FROM effective
+           ) CROSS JOIN (
+             SELECT COUNT(*) AS total_versions,
+                    SUM(COALESCE(health,'ok')='ok') AS healthy_versions,
+                    SUM(health<>'ok') AS unhealthy_versions
+             FROM versions
+           )
         """
     ).fetchone()
     return {key: int(row[key] or 0) for key in row.keys()}

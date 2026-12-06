@@ -16,7 +16,7 @@ from collections import deque
 import sys
 import time
 
-from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QPropertyAnimation, QRect, QSize, Qt, QStringListModel, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt, QStringListModel, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDrag, QFontMetrics, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QComboBox, QCompleter, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -891,7 +891,7 @@ class ResultItem(QWidget):
         self._sel = sel
         self._apply("sel" if sel else "normal", active)
 
-    def _apply(self, state: str, active: bool) -> None:
+    def _state_colors(self, state: str, active: bool) -> tuple[str, str]:
         t = self._tok
         if state == "sel":
             bg = t["sel"] if active else t["selblur"]
@@ -900,8 +900,33 @@ class ResultItem(QWidget):
             bg, bar = t["hover"], "transparent"
         else:
             bg, bar = "transparent", "transparent"
-        # HUB-H 列表项：12px 圆角 + 细描边（原 3px 左粗线在 Qt 里会把圆角切出尖角）
-        self.setStyleSheet(f"ResultItem{{background:{bg};border-radius:12px;border:1px solid {bar};}}")
+        return bg, bar
+
+    def _apply(self, state: str, active: bool) -> None:
+        bg, bar = self._state_colors(state, active)
+        # HUB-H 列表项：12px 圆角 + 细描边（原 3px 左粗线在 Qt 里会把圆角切出尖角）。
+        # 四种状态的样式一次写进卡片自己的样式表，切换时只改动态属性、只重新套用卡片本身：
+        # 以前每次 setStyleSheet 会让卡片连同十来个子标签整棵重新解析样式（实测每次约 4 ms，
+        # 上下键切一条要两张卡、鼠标划过列表每张卡两次），快速翻列表时明显发黏。画法仍走样式表，像素不变。
+        key = (bg, bar)
+        if key == getattr(self, "_paint_key", None):
+            return
+        self._paint_key = key
+        sheets = getattr(self, "_state_sheets", None)
+        if sheets is None or key not in sheets:
+            sheets = dict(sheets or {})
+            for st_key in (key, *(self._state_colors(n, a) for n, a in
+                                  (("normal", True), ("hover", True), ("sel", True), ("sel", False)))):
+                sheets.setdefault(st_key, f"s{len(sheets)}")
+            self._state_sheets = sheets
+            self.setStyleSheet("".join(
+                f'ResultItem[rstate="{name}"]{{background:{b};border-radius:12px;border:1px solid {c};}}'
+                for (b, c), name in sheets.items()))
+        self.setProperty("rstate", sheets[key])
+        st = self.style()
+        st.unpolish(self)
+        st.polish(self)
+        self.update()
 
 
 class _PopupHideFilter(QObject):
@@ -946,6 +971,7 @@ class MainWindow(QMainWindow):
     _INVENTORY_DIRS_MAX = 20_000   # 脏目录集合上限；溢出即放弃增量，交给下次完整扫描
     _INVENTORY_DIRS_PER_ROUND = 300  # 每轮最多对账多少个目录（有界后台任务）
     _HOT_WRITE_DEBOUNCE_MS = 1000    # 热层落盘防抖：存盘风暴合成一次写
+    _HOT_METADATA_DEBOUNCE_MS = 30_000  # 已可搜的普通文件，仅大小/时间变化合并刷新
     _HOT_FOLD_MIN_ENTRIES = 2000     # 没有脏目录时，热层攒到这么多也开一轮并入增量层
     # 脏目录溢出后补一次全盘校准，但离上次完整扫描至少隔这么久。v2.0.3 及以前
     # 溢出就立刻重扫：一轮全盘扫描要 8 分钟，这期间临时目录、浏览器缓存照样在变，
@@ -2087,7 +2113,7 @@ class MainWindow(QMainWindow):
             conn_path = _sqlite_file_path(self._conn)
             if conn_path:
                 if self._type_conn is None:
-                    self._type_conn = db.connect(conn_path)
+                    self._type_conn = db.connect_readonly(conn_path)
                 conn = self._type_conn
             else:
                 conn = self._conn
@@ -2592,7 +2618,9 @@ class MainWindow(QMainWindow):
         if key == "health":
             win = self._health_page_win
             if win is not None:
-                win.refresh()  # 进入健康页即重新体检（构造内的首次扫描有 _scan_inflight 挡重）
+                # 进入健康页：库没变就沿用上次体检，不再每次闪「正在体检…」、锁按钮；
+                # 变了在后台静默重扫。「重新体检」按钮仍是立即重扫。
+                win.refresh_if_stale()
             self._refresh_health_diagnostics()
         if key == "material":
             tab = self._material_tab
@@ -2741,32 +2769,51 @@ class MainWindow(QMainWindow):
         db_path = self._health_db_path()
 
         def _scan():
-            conn = db.connect(db_path)
+            conn = db.connect_readonly(db_path)
             try:
                 return health.scan_health(conn)
             finally:
                 conn.close()
 
+        def _fingerprint():
+            # 体检报告只取决于 files 表：条数、最大行号、各列合计任何一项变了都会重扫。
+            # 一条聚合查询走 C 层，几千份 PPT 不到几毫秒，远比整份体检便宜。
+            conn = db.connect(db_path)
+            try:
+                return tuple(conn.execute(
+                    "SELECT count(*), coalesce(max(id), 0), total(mtime), total(size),"
+                    " total(indexed_at), total(page_count), sum(coalesce(status, 'ok') != 'ok')"
+                    " FROM files").fetchone())
+            finally:
+                conn.close()
+
         win = HealthWindow(
             self._tok, _scan, self._recycle_health_paths_and_sync_index, self,
-            embedded=True,
+            embedded=True, fingerprint_fn=_fingerprint,
         )
         self._health_page_lay.addWidget(win)
         self._health_page_win = win
         self._refresh_health_diagnostics()
         return win
 
-    def _refresh_health_diagnostics(self) -> None:
-        """健康页底部 4 盏离线诊断灯：只读已有状态，不联网、不启动 PowerPoint。"""
+    def _refresh_health_diagnostics(self, *, fetch: bool = True) -> None:
+        """健康页底部 4 盏离线诊断灯：只读已有状态，不联网、不启动 PowerPoint。
+
+        索引统计要扫整张 files 表，以前每次切进健康页都在界面线程同步算（大库几十毫秒）。
+        现在先用上次的数字立即画灯，统计放后台重算，数字真变了才再画一遍。"""
         win = getattr(self, "_health_page_win", None)
         if win is None or not hasattr(win, "set_diagnostics"):
             return
+        if fetch:
+            self._start_health_index_stats()
         items = []
-        try:
-            st = db.stats(self._conn, exts=PPT_EXTS)
-            items.append(("索引", "ok", f"{st['file_count']:,} 份 PPT · {st['page_count']:,} 页", "", None))
-        except Exception:  # noqa: BLE001
+        st = getattr(self, "_health_index_stats", None)
+        if st is None:
+            items.append(("索引", "idle", "正在统计索引…", "", None))
+        elif st == "error":
             items.append(("索引", "warn", "暂时读不到索引统计", "重新扫描", self._request_full_rescan))
+        else:
+            items.append(("索引", "ok", f"{st[0]:,} 份 PPT · {st[1]:,} 页", "", None))
         if self._version_feature_enabled():
             items.append(("版本库", "ok", "版本留存已开启", "", None))
         else:
@@ -2788,6 +2835,43 @@ class MainWindow(QMainWindow):
             else:
                 items.append(("内源更新", "ok", "当前已是最新", "检查", self._open_update_center))
         win.set_diagnostics(items, copy_fn=lambda: self.open_settings_page("健康诊断"))
+
+    def _start_health_index_stats(self) -> None:
+        if getattr(self, "_health_stats_inflight", False) or getattr(self, "_closing", False):
+            return
+        db_path = self._health_db_path()
+
+        def run():
+            try:
+                conn = db.connect(db_path)
+                try:
+                    st = db.stats(conn, exts=PPT_EXTS)
+                finally:
+                    conn.close()
+                return (int(st["file_count"]), int(st["page_count"]))
+            except Exception:  # noqa: BLE001
+                _log.warning("health index stats failed", exc_info=True)
+                return "error"
+
+        self._health_stats_inflight = True
+        task = BackgroundTask(run, "health-index-stats")
+        self._bg_tasks.append(task)
+        task.done.connect(self._on_health_index_stats)
+        task.finished.connect(lambda task=task: self._finish_health_index_stats(task))
+        task.start()
+
+    def _finish_health_index_stats(self, task) -> None:
+        self._health_stats_inflight = False
+        if task in self._bg_tasks:
+            self._bg_tasks.remove(task)
+
+    def _on_health_index_stats(self, stats: object) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if stats == getattr(self, "_health_index_stats", None):
+            return
+        self._health_index_stats = stats
+        self._refresh_health_diagnostics(fetch=False)
 
     def _on_rail_page_clicked(self, key: str) -> None:
         """导航轨点页：这是用户显式选页，选了哪页就稳稳停在哪页。
@@ -3370,13 +3454,22 @@ class MainWindow(QMainWindow):
         """流水账/目录监听逐条报上来的新文件路径（主线程槽，每条 O(1)）。"""
         if not self._index_all_files_enabled or self._closing:
             return
+        urgent = False
+        received = False
         for path in paths or ():
-            self._hot_names.note(str(path))
-        if not self._hot_write_timer.isActive():
+            path = str(path)
+            received = True
+            unpublished = self._hot_names.note(path)
+            urgent = urgent or unpublished or os.path.splitext(path)[1].lower() in SUPPORTED_EXTS
+        if not received:
+            return
+        delay = (max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5)
+                 if urgent else self._HOT_METADATA_DEBOUNCE_MS)
+        if (not self._hot_write_timer.isActive()
+                or self._hot_write_timer.remainingTime() > delay):
             # 热层越大一次写越久（每条要 stat）：几百条 1 秒，2 万条放宽到 4 秒，
             # churn 再凶也不会让后台一直在重写
-            self._hot_write_timer.setInterval(
-                max(self._HOT_WRITE_DEBOUNCE_MS, len(self._hot_names) // 5))
+            self._hot_write_timer.setInterval(delay)
             self._hot_write_timer.start()
 
     def _write_hot_layer(self) -> None:
@@ -3388,24 +3481,32 @@ class MainWindow(QMainWindow):
         self._hot_write_inflight = True
         self._hot_write_again = False
         snap = self._hot_names.snapshot()
-        task = BackgroundTask(lambda snap=snap: hot_names.write_hot_layer(snap), "hot-names")
+        self._hot_write_snapshot = snap
+        task = BackgroundTask(lambda snap=snap: hot_names.refresh_hot_layer(snap), "hot-names")
         self._bg_tasks.append(task)
         task.done.connect(self._on_hot_written)
         task.finished.connect(lambda task=task: self._finish_hot_write(task))
         task.start()
 
     def _on_hot_written(self, result) -> None:
+        snapshot = getattr(self, "_hot_write_snapshot", ())
         # BackgroundTask 出异常时回 None：写失败要自己重试，否则没有新事件就再也不写
         if result is None:
             self._hot_write_failures += 1
             self._hot_write_again = True
         else:
             self._hot_write_failures = 0
-            if self._all_files_scope():
-                self._after_name_index_update()
+            if self._hot_names.mark_written(snapshot, result.missing):
+                # A missing path was recreated while stat/publication ran.
+                self._hot_write_timer.start(self._HOT_WRITE_DEBOUNCE_MS)
+            if result.changed:
+                self._invalidate_name_store()
+                if self._all_files_scope():
+                    self._after_name_index_update()
 
     def _finish_hot_write(self, task) -> None:
         self._hot_write_inflight = False
+        self._hot_write_snapshot = ()
         if task in self._bg_tasks:
             self._bg_tasks.remove(task)
         if self._hot_write_again and not self._closing:
@@ -3606,6 +3707,8 @@ class MainWindow(QMainWindow):
     def _on_inventory_reconciled(self, payload: object) -> None:
         if not isinstance(payload, dict):
             return
+        if not payload.get("unchanged"):
+            self._invalidate_name_store()
         if self._all_files_scope() and not payload.get("unchanged"):
             self._after_name_index_update()
         if bool(payload.get("overflowed")):
@@ -3978,7 +4081,7 @@ class MainWindow(QMainWindow):
     def _load_recent_files(self, conn_path: str | None) -> list[FileResult]:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 return list(db.recent_files(own, limit=20, exts=exts))
             finally:
@@ -4354,7 +4457,7 @@ class MainWindow(QMainWindow):
 
     def _load_query_suggestions(self, conn_path: str | None, query: str) -> list[str]:
         if conn_path:
-            conn = db.connect(conn_path)
+            conn = db.connect_readonly(conn_path)
             try:
                 return search_mod.suggest_queries(conn, query, limit=1)
             finally:
@@ -4883,7 +4986,7 @@ class MainWindow(QMainWindow):
             now_ts = datetime.datetime.now().timestamp()
             idx = 0
             for label, items in group_by_time(results, now_ts):
-                plan.append(("h", f"{label} 路 {len(items)}"))
+                plan.append(("h", f"{label} · {len(items)}"))
                 for r in items:
                     plan.append(("i", idx, r, None))
                     idx += 1
@@ -5428,7 +5531,7 @@ class MainWindow(QMainWindow):
                 versions = []
         titles = []
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 titles = db.page_titles(own, r.file_id)
             except Exception:  # noqa: BLE001
@@ -6700,7 +6803,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _load_page_text(conn_path: str, file_id: int, page: int) -> str:
-        conn = db.connect(conn_path)
+        conn = db.connect_readonly(conn_path)
         try:
             return db.get_page_text(conn, file_id, page)
         finally:
@@ -7520,6 +7623,10 @@ class MainWindow(QMainWindow):
         """后台 live 线程索引完一个文件（信号已切回主线程）→ 刷新状态 / 结果。"""
         self._after_live_index()
 
+    def _invalidate_name_store(self) -> None:
+        if self._search_worker is not None:
+            self._search_worker.invalidate_name_store()
+
     def _after_name_index_update(self) -> None:
         """文件名层更新后刷新「全部文件」结果。开发机上热层每秒都在重写，若每次都把
         2.5 秒去抖计时器往后推，刷新就永远轮不到；已经排上了就不再推迟。"""
@@ -7770,6 +7877,7 @@ class MainWindow(QMainWindow):
         self._index_search_ready = True
         self._index_last_summary = dict(summary or {})
         self._remember_name_index_result(summary)
+        self._invalidate_name_store()
         if self._welcome is not None:
             self._welcome.finish_index(summary)
         self._index_status_cache = None
@@ -7836,7 +7944,7 @@ class MainWindow(QMainWindow):
     def _load_status_stats(self, conn_path: str | None) -> dict:
         exts = self._enabled_index_exts()
         if conn_path:
-            own = db.connect(conn_path)
+            own = db.connect_readonly(conn_path)
             try:
                 stats = dict(db.stats(own, exts=exts))
                 stats["index_rebuild_reason"] = db.meta_value(own, db.META_INDEX_REBUILD_REASON)

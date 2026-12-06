@@ -34,7 +34,7 @@ def _build_report_off_ui(conn, *, year=None, version_db_path=None):
         kwargs["version_db_path"] = version_db_path
     path = _conn_path(conn)
     if path:
-        own = db.connect(path)
+        own = db.connect_readonly(path)
         try:
             return stats.build_report(own, **kwargs)
         finally:

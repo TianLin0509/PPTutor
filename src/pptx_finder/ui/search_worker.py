@@ -40,6 +40,7 @@ class SearchWorker(QThread):
     _SLOW_DIAG_MS = 1000.0
     _DIAG_SAMPLE_LIMIT = 64
     _READ_BUSY_TIMEOUT_MS = 400
+    _NAME_STORE_IDLE_SEC = 600.0
 
     def __init__(self, db_path: str | None = None, parent=None, conn=None) -> None:
         super().__init__(parent)
@@ -55,6 +56,7 @@ class SearchWorker(QThread):
         self._cancel_active = False
         self._name_store_obj = None
         self._name_stamp = None
+        self._names_invalidated = False
         self._diag_lock = threading.Lock()
         self._diag = {
             "total": 0,
@@ -109,6 +111,12 @@ class SearchWorker(QThread):
             with self._diag_lock:
                 self._diag["pending_query_chars"] = 0
             self._interrupt_active_locked()
+            self._cv.notify()
+
+    def invalidate_name_store(self) -> None:
+        """Retire mappings on their owning thread after any active query ends."""
+        with self._cv:
+            self._names_invalidated = True
             self._cv.notify()
 
     def _interrupt_active_locked(self) -> None:
@@ -235,8 +243,15 @@ class SearchWorker(QThread):
         try:
             while True:
                 with self._cv:
+                    if self._names_invalidated:
+                        self._close_name_store()
+                        self._names_invalidated = False
                     while self._pending is None and not self._stop:
-                        self._cv.wait()
+                        timeout = self._NAME_STORE_IDLE_SEC if self._name_store_obj else None
+                        notified = self._cv.wait(timeout)
+                        if self._names_invalidated or not notified:
+                            self._close_name_store()
+                            self._names_invalidated = False
                     if self._stop:
                         return
                     (req_id, query, mode_key, exts, case_sensitive, group_similar,
