@@ -261,7 +261,7 @@ class _Handler(FileSystemEventHandler):
             if self._stopped:
                 return
             old = self._timers.get(path)
-            if attempt and old is not None:
+            if self._draining and attempt and old is not None and old.attempt == 0:
                 return  # A newer filesystem event already scheduled a fresh save.
             if old is None and len(self._timers) >= PENDING_SAVE_LIMIT:
                 self._save_gap.add(volume_root(path) or os.path.splitdrive(path)[0] + os.sep)
@@ -308,10 +308,10 @@ class _Handler(FileSystemEventHandler):
         if self._wake_timer is not None:
             self._wake_timer.cancel()
         self._wake_generation += 1
+        gen = self._wake_generation
         timer = threading.Timer(
             max(0.0, deadline - time.monotonic()),
-            self._drain_due,
-            (self._wake_generation,),
+            lambda gen=gen: self._drain_due(gen),
         )
         timer.daemon = True
         self._wake_timer = timer
@@ -372,7 +372,7 @@ class _Handler(FileSystemEventHandler):
             if not _scheduled:
                 self._timers.pop(path, None)
         ext = os.path.splitext(path)[1].lower()
-        if ext not in self._allowed_exts() or self._skip_path(path):
+        if ext not in self._allowed_exts() or (_scheduled and self._skip_path(path)):
             return
         callback = self._on_saved if ext == PPTX_EXT else self._on_content_saved
         if callback is None:

@@ -39,7 +39,12 @@ from .config import (
     ext_path,
 )
 from .document_parser import parse_document
-from .path_policy import IndexPathPolicy, is_project_output_path, is_temporary_file
+from .path_policy import (
+    IndexPathPolicy,
+    invalidate_project_marker_cache,
+    is_project_output_path,
+    is_temporary_file,
+)
 from .text_tokenize import normalize, tokenize
 
 log = logging.getLogger(__name__)
@@ -1189,6 +1194,7 @@ def index_single(
     if is_temporary_file(p.name):
         # Office 临时锁文件：与 scanner 口径一致，watcher 增量同样不登记
         return False
+    invalidate_project_marker_cache()
     try:
         ext = p.suffix.lower()
         allowed_exts = {

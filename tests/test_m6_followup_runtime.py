@@ -21,7 +21,7 @@ def test_watcher_shares_all_scan_exclusions_but_honors_exact_selected_root(segme
         assert handler.skip_path(path)
         assert not selected.skip_directory(root)
         assert not selected.skip_path(path)
-        assert not handler.skip_path(os.path.join('C:/work', segment+'-docs', 'deck.pptx'))
+        assert not handler.skip_path(os.path.join('C:/work', segment+'_docs', 'deck.pptx'))
     finally:
         handler.stop()
         selected.stop()

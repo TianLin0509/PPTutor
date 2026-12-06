@@ -103,7 +103,8 @@ EXCLUDE_DIR_NAMES: set[str] = {
     "node_modules", ".git", "__pycache__", ".venv", "venv", "env",
     # AI/开发自动化产物：PPT Doctor 自身压测与 agent artifacts 不应进入索引/版本库。
     ".selftest", ".arena", ".ai-team",
-    "$winreagent", "recovery", "msocache", "intel", "perflogs",
+    "$winreagent", "$extend", "$sysreset", "$windows.~bt", "$windows.~ws",
+    "recovery", "msocache", "intel", "perflogs",
     # 工具与浏览器缓存：名字足够专有，不误伤业务文件夹；它们每分钟都在变
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".ipynb_checkpoints",
     "gpucache", "code cache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
@@ -115,7 +116,7 @@ EXCLUDE_DIR_NAMES: set[str] = {
     ".svelte-kit", ".usn-test-work", "computecache", "localcache", "inetcache",
     "webcache", "browserprofiles", ".tmp",
 }
-EXCLUDE_DIR_PREFIXES = ("$", "pytest-of-", ".venv-", ".tmp-")
+EXCLUDE_DIR_PREFIXES = ("pytest-of-", ".venv-", ".tmp-")
 EXCLUDE_AGENT_HOME = {
     ".claude": (
         "todos", "shell-snapshots", "statsig", "telemetry", "ide", "debug",

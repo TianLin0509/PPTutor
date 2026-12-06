@@ -211,8 +211,7 @@ class SearchWorker(QThread):
         with self._cv:
             self._hot_overlay_paths = tuple(paths or ())
             if invalidate_disk:
-                self._names_invalidated = True
-                self._cv.notify()
+                self.invalidate_name_store()
 
     def hot_overlay_size(self) -> int:
         with self._cv:

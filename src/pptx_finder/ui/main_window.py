@@ -3762,6 +3762,8 @@ class MainWindow(QMainWindow):
             self._hot_write_failures += 1
             self._hot_write_again = True
         else:
+            if isinstance(result, int):
+                result = hot_names.HotWriteResult(int(result), True, ())
             self._hot_write_failures = 0
             if self._hot_names.mark_written(snapshot, result.missing):
                 # A missing path was recreated while stat/publication ran.
