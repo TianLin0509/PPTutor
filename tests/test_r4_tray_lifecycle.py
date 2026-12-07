@@ -1018,6 +1018,38 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         found_names = {os.path.basename(p) for p in scan_res["paths"]}
         assert found_names == {"selectedadoc.ppt", "selectedbdoc.ppt"}
 
+        # 1b) 当用户显式将该 NTFS junction 本身配置为 index_roots 时：根级与子目录文档均正常发现，而其内部若再嵌套逃逸 junction 仍阻断
+        (outside / "explicitroot_top.ppt").write_bytes(b"ppt")
+        escape_target = tmp_path / "EscapeFromExplicitJunc"
+        escape_target.mkdir()
+        (escape_target / "escaped_doc.ppt").write_bytes(b"ppt")
+        nested_escape_junc = outside / "nested_escape_junc"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(nested_escape_junc), str(escape_target)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            explicit_junc_res = main_window_mod._scan_known_index_changes(
+                str(tmp_path / "ui.db"),
+                supported_exts=(".ppt",),
+                extra_dirs=(str(junc_inside_a),),
+                capped_roots=(str(junc_inside_a),),
+                index_roots=(str(junc_inside_a),),
+                limit=200,
+            )
+            explicit_names = {os.path.basename(p) for p in explicit_junc_res["paths"]}
+            assert "explicitroot_top.ppt" in explicit_names
+            assert "outsidesecretdoc.ppt" in explicit_names
+            assert "escaped_doc.ppt" not in explicit_names
+        finally:
+            try:
+                os.rmdir(nested_escape_junc)
+            except OSError:
+                pass
+
         # 2) 超 4096 目录截断且处于退避期时：挂入 _coverage_scan_timer，且绝不把 self._index_roots 缩小成局部目录
         orig_roots = [str(root_a), str(root_b)]
         win._index_roots = list(orig_roots)

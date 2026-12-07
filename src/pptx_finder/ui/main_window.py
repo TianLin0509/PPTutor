@@ -385,29 +385,75 @@ def _scan_known_index_changes(
                 rr = nr
             if rr:
                 real_roots.append((rr, rr + os.sep))
+    exact_root_set = {nr for nr, _ in norm_roots}
+    reparse_cache: dict[str, bool] = {}
+    dir_scope_cache: dict[str, bool] = {}
 
-    def _is_reparse_dir(d: str) -> bool:
+    def _lexical_inside_roots_norm(np: str) -> bool:
+        if not norm_roots:
+            return True
+        return any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots)
+
+    def _is_blocked_reparse_dir(d: str, nd: str | None = None) -> bool:
+        key = nd if nd is not None else os.path.normcase(os.path.abspath(d)).rstrip("\\/")
+        if key in exact_root_set:
+            # 用户显式将 Junction/Symlink 本身配置为索引根时放行根自身，仅阻断其内部子目录跳转（与 scanner.py 对齐）
+            return False
+        cached = reparse_cache.get(key)
+        if cached is not None:
+            return cached
         ep = ext_path(d)
         try:
-            return bool(
+            res = bool(
                 os.path.islink(ep)
                 or (hasattr(os.path, "isjunction") and os.path.isjunction(ep))
             )
         except OSError:
-            return False
+            res = False
+        reparse_cache[key] = res
+        return res
 
-    def _inside_configured_roots(p: str) -> bool:
-        if not norm_roots:
-            return True
-        np = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
-        if not any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots):
+    def _dir_in_scope(d: str) -> bool:
+        if not d:
+            return False
+        nd = os.path.normcase(os.path.abspath(d)).rstrip("\\/")
+        cached = dir_scope_cache.get(nd)
+        if cached is not None:
+            return cached
+        # 先做零系统调用的纯字符串词法范围过滤：范围外目录不触发任何 isjunction / realpath 系统调用
+        if not _lexical_inside_roots_norm(nd):
+            dir_scope_cache[nd] = False
+            return False
+        if _is_blocked_reparse_dir(d, nd):
+            dir_scope_cache[nd] = False
             return False
         if real_roots:
             try:
-                rp = os.path.normcase(os.path.realpath(p)).rstrip("\\/")
+                rp = os.path.normcase(os.path.realpath(d)).rstrip("\\/")
             except OSError:
+                dir_scope_cache[nd] = True
                 return True
             if not any(rp == rr or rp.startswith(rr_sep) for rr, rr_sep in real_roots):
+                dir_scope_cache[nd] = False
+                return False
+        dir_scope_cache[nd] = True
+        return True
+
+    def _file_in_scope(p: str) -> bool:
+        if not norm_roots:
+            return True
+        parent = os.path.dirname(p)
+        if not _dir_in_scope(parent):
+            return False
+        np = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
+        if not _lexical_inside_roots_norm(np):
+            return False
+        if real_roots:
+            try:
+                if os.path.islink(ext_path(p)):
+                    rp = os.path.normcase(os.path.realpath(p)).rstrip("\\/")
+                    return any(rp == rr or rp.startswith(rr_sep) for rr, rr_sep in real_roots)
+            except OSError:
                 return False
         return True
 
@@ -422,24 +468,17 @@ def _scan_known_index_changes(
         )
 
     known_paths = {os.path.normcase(str(row["path"])) for row in rows}
-    known_dirs = {
-        d
-        for d in (os.path.dirname(str(row["path"])) for row in rows)
-        if d and not _is_reparse_dir(d) and _inside_configured_roots(d)
-    }
+    raw_row_dirs = {os.path.dirname(str(row["path"])) for row in rows}
+    known_dirs = {d for d in raw_row_dirs if d and _dir_in_scope(d)}
     if extra_dirs:
-        known_dirs.update(
-            str(d)
-            for d in extra_dirs
-            if d and not _is_reparse_dir(str(d)) and _inside_configured_roots(str(d))
-        )
+        known_dirs.update(str(d) for d in extra_dirs if d and _dir_in_scope(str(d)))
     excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
     capped_walk_truncated = False
     if capped_roots:
         if "*" in capped_roots:
             capped_walk_truncated = True
         # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
-        # 严格限制在用户配置的 index_roots 边界内并阻断 NTFS junction / 符号链接越界（与 scanner.py 对齐）。
+        # 严格限制在用户配置的 index_roots 边界内并阻断内部 NTFS junction / 符号链接越界（显式选定为根的除外）。
         bfs_q = deque(sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold))
         visited_capped: set[str] = set()
         capped_dir_budget = 4096
@@ -449,9 +488,9 @@ def _scan_known_index_changes(
             if ck in visited_capped:
                 continue
             visited_capped.add(ck)
-            if _is_reparse_dir(cdir) or not _can_descend_for_roots(cdir):
+            if not _can_descend_for_roots(cdir) or _is_blocked_reparse_dir(cdir):
                 continue
-            within_root = _inside_configured_roots(cdir)
+            within_root = _dir_in_scope(cdir)
             if within_root:
                 if policy is not None:
                     if policy.skip(cdir, is_dir=True):
@@ -469,20 +508,27 @@ def _scan_known_index_changes(
                 continue
             with sub_entries:
                 for sub in sub_entries:
+                    sub_path = os.path.join(cdir, sub.name)
+                    if not _can_descend_for_roots(sub_path):
+                        continue
+                    sub_norm = os.path.normcase(os.path.abspath(sub_path)).rstrip("\\/")
+                    is_explicit_root = sub_norm in exact_root_set
                     try:
-                        is_reparse = bool(
-                            sub.is_symlink()
-                            or (hasattr(sub, "is_junction") and sub.is_junction())
-                        )
-                        is_sub_dir = (not is_reparse) and sub.is_dir(follow_symlinks=False)
+                        if is_explicit_root:
+                            is_sub_dir = sub.is_dir(follow_symlinks=True)
+                        else:
+                            is_reparse = bool(
+                                sub.is_symlink()
+                                or (hasattr(sub, "is_junction") and sub.is_junction())
+                            )
+                            is_sub_dir = (not is_reparse) and sub.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
-                    if not is_sub_dir:
+                    if not is_sub_dir or _is_blocked_reparse_dir(sub_path, sub_norm):
                         continue
-                    sub_path = os.path.join(cdir, sub.name)
-                    if _is_reparse_dir(sub_path) or not _can_descend_for_roots(sub_path):
-                        continue
-                    if _inside_configured_roots(sub_path):
+                    if _lexical_inside_roots_norm(sub_norm):
+                        if not _dir_in_scope(sub_path):
+                            continue
                         if policy is not None:
                             if policy.skip(sub_path, is_dir=True):
                                 continue
@@ -496,7 +542,7 @@ def _scan_known_index_changes(
                         capped_walk_truncated = True
     for row in rows:
         path = str(row["path"])
-        if not _inside_configured_roots(path):
+        if not _file_in_scope(path):
             continue
         changed = False
         try:
@@ -563,7 +609,7 @@ def _scan_known_index_changes(
         if new_paths >= new_scan_budget:
             scan_truncated = True
             break
-        if _is_reparse_dir(directory) or not _inside_configured_roots(directory):
+        if not _dir_in_scope(directory):
             continue
         if policy is not None:
             if policy.skip(directory, is_dir=True):
@@ -593,7 +639,7 @@ def _scan_known_index_changes(
                 if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
                     continue
                 path = os.path.join(directory, entry.name)
-                if not _inside_configured_roots(path):
+                if not _file_in_scope(path):
                     continue
                 if os.path.normcase(path) in known_paths:
                     continue
