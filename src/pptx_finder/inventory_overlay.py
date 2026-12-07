@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import logging
 import os
+from array import array
 from itertools import chain, islice
 
 from . import hot_names, namestore
+from .config import ext_path
 from .path_policy import IndexPathPolicy, is_temporary_file
 
 log = logging.getLogger(__name__)
@@ -23,7 +25,16 @@ def _metadata(path, size, mtime, is_dir):
             max(0, min(int(mtime), 0xFFFFFFFF)), bool(is_dir))
 
 
-def _directory_delta(directory, *, baseline, snapshot_at, full_dir_max, policy, strict=True):
+def _directory_delta(
+    directory,
+    *,
+    baseline,
+    snapshot_at,
+    full_dir_max,
+    policy,
+    strict=True,
+    unreadable_keys: set[str] | None = None,
+):
     """One scandir, with bounded lookahead to detect a large directory."""
     with os.scandir(directory) as entries:
         head = list(islice(entries, full_dir_max + 1)) if snapshot_at else ()
@@ -36,9 +47,13 @@ def _directory_delta(directory, *, baseline, snapshot_at, full_dir_max, policy, 
                 if policy is not None and policy.skip(entry.path, is_dir=is_dir):
                     continue
                 st = entry.stat()
+            except FileNotFoundError:
+                continue
             except OSError:
                 if strict:
                     raise
+                if unreadable_keys is not None:
+                    unreadable_keys.add(os.path.normcase(entry.path))
                 continue
             if large and max(st.st_mtime, st.st_ctime) < snapshot_at - 120:
                 continue
@@ -104,23 +119,28 @@ def unchanged_overlay(dirs, hot, *, baseline, snapshot_at, full_dir_max, policy=
         if prior != expected:
             return None
         return {"added": 0, "dirs": checked, "entries": previous.count,
-                "overflowed": False, "hot_folded": folded, "unchanged": True}
+                "overflowed": False, "evicted": 0, "evicted_uncovered": 0,
+                "hot_folded": folded, "unchanged": True}
     finally:
         previous.close()
 
 
 def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
-                      baseline_max_records=1_000_000, full_dir_max=200):
+                      baseline_max_records=15_000_000, full_dir_max=200):
     """Merge the latest paths and dirty directories into a bounded filename layer.
 
     The caller serializes invocations with the existing inventory task. An empty
     batch can remove excluded legacy entries before the next full scan.
     """
     global _clean_overlay
+    hot = tuple(hot)
     policy = IndexPathPolicy(index_roots) if index_roots else None
     if policy is not None:
         dirs = tuple(d for d in dirs if not policy.skip(d, is_dir=True))
-    totals = {"added": 0, "dirs": 0, "overflowed": False, "hot_folded": []}
+    totals = {
+        "added": 0, "dirs": 0, "overflowed": False,
+        "evicted": 0, "evicted_uncovered": 0, "hot_folded": [],
+    }
     builder = None
     previous = None
     try:
@@ -147,64 +167,229 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
         if previous is None and not dirs and not hot:
             return {**totals, "entries": 0, "unchanged": True}
         builder = namestore.NameStoreBuilder()
-        seen = set()
-        dirty = {os.path.normcase(os.path.abspath(d)) for d in dirs}
-        hot_keys = {key for key, _path, _seq in hot}
-
-        if previous is not None:
-            for i, path, size, mtime, is_dir in previous.iter_inventory_entries(policy):
-                key = os.path.normcase(path)
-                if (os.path.normcase(os.path.dirname(path)) in dirty
-                        or key in hot_keys or key in seen):
-                    continue
-                if len(seen) >= max_entries:
-                    totals["overflowed"] = True
-                    break
-                seen.add(key)
-                builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
-            previous.close()
-            previous = None
+        hot_latest = {}
+        dir_latest = {}
+        completed_dirty: set[str] = set()
+        unreadable_in_dirty: set[str] = set()
+        hot_resolved_keys: set[str] = set()
 
         for key, path, seq in hot:
             try:
                 item = hot_names.stat_entry(path)
             except hot_names.StatUnavailable:
                 continue
+            hot_resolved_keys.add(key)
             if item is not None:
                 p, size, mtime, is_dir = item
                 if policy is None or not policy.skip(p, is_dir=is_dir):
-                    if len(seen) >= max_entries:
+                    if key not in hot_latest and len(hot_latest) >= max_entries:
                         totals["overflowed"] = True
-                        break
-                    if key not in seen:
-                        seen.add(key)
-                        if is_dir:
-                            builder.add_dir(p, mtime)
-                        else:
-                            builder.add(p, size, mtime)
-                        totals["added"] += 1
+                        continue
+                    hot_latest[key] = _metadata(p, size, mtime, is_dir)
             totals["hot_folded"].append((key, seq))
 
         for directory in dirs:
+            truncated_dir = False
             try:
-                for key, (p, size, mtime, is_dir) in _directory_delta(
+                for key, record in _directory_delta(
                     directory, baseline=baseline, snapshot_at=snapshot_at,
                     full_dir_max=full_dir_max, policy=policy, strict=False,
+                    unreadable_keys=unreadable_in_dirty,
                 ):
-                    if key in seen:
+                    if key in hot_latest or key in dir_latest:
                         continue
-                    if len(seen) >= max_entries:
+                    if len(hot_latest) + len(dir_latest) >= max_entries:
                         totals["overflowed"] = True
+                        truncated_dir = True
                         break
-                    seen.add(key)
-                    if is_dir:
-                        builder.add_dir(p, mtime)
-                    else:
-                        builder.add(p, size, mtime)
-                    totals["added"] += 1
+                    dir_latest[key] = record
                 totals["dirs"] += 1
+                if not truncated_dir:
+                    completed_dirty.add(os.path.normcase(os.path.abspath(directory)))
+                else:
+                    break
             except OSError:
                 continue
+        if previous is not None:
+            # Entries are serialized oldest first so the next batch can
+            # drop exactly the oldest history when new rows take its slots.
+            eligible = array("I")
+            seen = set()
+            dir_reverified_keys: set[str] = set()
+            for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
+                key = os.path.normcase(path)
+                if key in dir_latest and key not in hot_latest and key not in hot_resolved_keys:
+                    dir_reverified_keys.add(key)
+                in_completed_dirty = (
+                    os.path.normcase(os.path.dirname(path)) in completed_dirty
+                    and key not in unreadable_in_dirty
+                )
+                if (key in hot_latest or key in dir_latest or key in hot_resolved_keys
+                        or key in seen or in_completed_dirty):
+                    continue
+                seen.add(key)
+                eligible.append(i)
+            del seen
+            need_drop = max(0, len(hot_latest) + len(dir_latest) + len(eligible) - max_entries)
+            if need_drop == 0:
+                totals["evicted"] = 0
+                for i in eligible:
+                    path, _name, size, mtime, is_dir = previous.entry(i)
+                    builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
+            else:
+                # 1) 先在全量 eligible 上按 4096 块分批用紧凑目录映射筛出「主索引已覆盖」条目（纯内存、零磁盘 stat）；
+                # 2) 若仍不足 need_drop，在有界本地窗口（<=8192）内淘汰磁盘已不存在条目（跳过 UNC 远程路径）；
+                # 3) 若仍有缺口且存在批量脏目录新增 dir_latest，优先裁剪 dir_latest 溢出部分，绝不让单个脏目录
+                #    批量灌入把 previous 中未入主索引的存活旧孤本挤丢；
+                # 4) 仅当显式 hot_latest + 存活孤本总和仍超 max_entries 时，才 FIFO 淘汰最老孤本并置 overflowed=True。
+                drop_positions: set[int] = set()
+                covered_positions: set[int] = set()
+                cached_paths: dict[int, str] = {}
+                if header is not None and header[0] <= baseline_max_records and len(eligible) > 0:
+                    main = namestore.open_store(namestore.MAIN)
+                    if main is not None:
+                        with main:
+                            chunk_step = 4096
+                            for start in range(0, len(eligible), chunk_step):
+                                if len(drop_positions) >= need_drop:
+                                    break
+                                stop = min(len(eligible), start + chunk_step)
+                                chunk_paths = []
+                                chunk_dirs = set()
+                                for pos in range(start, stop):
+                                    p = previous.entry(eligible[pos])[0]
+                                    cached_paths[pos] = p
+                                    chunk_paths.append((pos, p))
+                                    parent = os.path.dirname(p)
+                                    if parent:
+                                        chunk_dirs.add(parent)
+                                if not chunk_dirs:
+                                    continue
+                                covered = set(main.entries_for_directories(chunk_dirs))
+                                if not covered:
+                                    continue
+                                for pos, p in chunk_paths:
+                                    if os.path.normcase(p) in covered:
+                                        covered_positions.add(pos)
+                                        if len(drop_positions) < need_drop:
+                                            drop_positions.add(pos)
+                protected_positions: set[int] = set()
+                mounted_drives: dict[str, bool] = {}
+
+                def _is_offline_or_unc_path(p: str) -> bool:
+                    if p.startswith("\\\\"):
+                        return True
+                    drive, _ = os.path.splitdrive(p)
+                    if not drive:
+                        return False
+                    dkey = os.path.normcase(drive)
+                    mounted = mounted_drives.get(dkey)
+                    if mounted is None:
+                        try:
+                            mounted = os.path.isdir(drive + os.sep)
+                        except OSError:
+                            mounted = False
+                        mounted_drives[dkey] = mounted
+                    return not mounted
+
+                if len(drop_positions) < need_drop:
+                    # 8192 次有界实际 lstat 拆分为「队首最老窗口 4096 + 队尾最新窗口反向剩余预算（>=4096）+ 首段余量回补」：
+                    # 离线卷/UNC 不消耗 lstat 预算且不写入 cached_paths（零额外内存增长），确保首尾含大量离线卷记录时仍能
+                    # 穿透至中段在线死项，同时对队首、首尾、队尾及 tail-64 等首尾窗口存活孤本实现双向保护。
+                    n_elig = len(eligible)
+                    mid_elig = (n_elig + 1) // 2
+                    lstat_budget = 8192
+                    head_lstat_cap = 4096
+                    lstat_calls = 0
+
+                    def _probe_span(positions, call_cap: int) -> None:
+                        nonlocal lstat_calls
+                        for pos in positions:
+                            if len(drop_positions) >= need_drop or lstat_calls >= call_cap:
+                                break
+                            if pos in drop_positions or pos in protected_positions:
+                                continue
+                            p = cached_paths.get(pos)
+                            if p is None:
+                                p = previous.entry(eligible[pos])[0]
+                            if _is_offline_or_unc_path(p):
+                                protected_positions.add(pos)
+                                continue
+                            lstat_calls += 1
+                            try:
+                                os.lstat(ext_path(p))
+                            except (FileNotFoundError, ValueError):
+                                drop_positions.add(pos)
+                            except OSError as exc:
+                                # WinError 123 无效文件名可直接淘汰；PermissionError / 共享锁等保留不误删
+                                if getattr(exc, "winerror", None) == 123:
+                                    drop_positions.add(pos)
+                                else:
+                                    protected_positions.add(pos)
+                            else:
+                                protected_positions.add(pos)
+
+                    _probe_span(range(0, mid_elig), head_lstat_cap)
+                    if len(drop_positions) < need_drop and lstat_calls < lstat_budget:
+                        _probe_span(range(n_elig - 1, mid_elig - 1, -1), lstat_budget)
+                    if len(drop_positions) < need_drop and lstat_calls < lstat_budget:
+                        _probe_span(range(0, mid_elig), lstat_budget)
+                if len(drop_positions) < need_drop and dir_latest:
+                    gap = need_drop - len(drop_positions)
+                    net_new_keys = [
+                        k for k in reversed(dir_latest) if k not in dir_reverified_keys
+                    ]
+                    trimmed = 0
+                    for k in net_new_keys[:gap]:
+                        del dir_latest[k]
+                        trimmed += 1
+                    if trimmed > 0:
+                        totals["overflowed"] = True
+                        need_drop -= trimmed
+                evicted_uncovered = 0
+                if len(drop_positions) < need_drop:
+                    # 三级回退顺序：1) 未探测的在线槽位 -> 2) 已证实存活的在线槽位（可由后台补扫恢复）
+                    # -> 3) 离线卷/UNC 槽位（卷离线期间无法靠扫描恢复，只要存在在线槽位就绝不先驱逐离线条目）。
+                    for tier in (0, 1, 2):
+                        if len(drop_positions) >= need_drop:
+                            break
+                        for pos in range(len(eligible)):
+                            if len(drop_positions) >= need_drop:
+                                break
+                            if pos in drop_positions:
+                                continue
+                            if tier < 2:
+                                p = cached_paths.get(pos)
+                                if p is None:
+                                    p = previous.entry(eligible[pos])[0]
+                                if _is_offline_or_unc_path(p):
+                                    continue
+                                if tier == 0 and pos in protected_positions:
+                                    continue
+                            drop_positions.add(pos)
+                            if pos not in covered_positions:
+                                evicted_uncovered += 1
+                del cached_paths
+                totals["evicted"] = len(drop_positions)
+                totals["evicted_uncovered"] = evicted_uncovered
+                if evicted_uncovered > 0:
+                    totals["overflowed"] = True
+                log.info(
+                    "overlay evicted %d entries (%d uncovered; overflowed=%s)",
+                    totals["evicted"], evicted_uncovered, totals["overflowed"],
+                )
+                for pos, i in enumerate(eligible):
+                    if pos in drop_positions:
+                        continue
+                    path, _name, size, mtime, is_dir = previous.entry(i)
+                    builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
+        for store_dict in (hot_latest, dir_latest):
+            for path, size, mtime, is_dir in store_dict.values():
+                if is_dir:
+                    builder.add_dir(path, mtime)
+                else:
+                    builder.add(path, size, mtime)
+        totals["added"] = len(hot_latest) + len(dir_latest)
         path = builder.write(kind=namestore.OVERLAY)
         if policy is not None:
             _clean_overlay = (path, policy.cache_key())

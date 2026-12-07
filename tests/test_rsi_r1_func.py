@@ -116,6 +116,7 @@ def test_welcome_progress_and_terminal_states(win, qtbot):
     assert "PPT 内容已可搜索" in ov._progress_label.text() and "磁盘空间不足" in ov._progress_label.text()
     qtbot.waitExposed(win)
     target = Path(__file__).resolve().parents[1] / "artifacts" / "rsi-welcome.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
     assert ov.grab().save(str(target))
     win._on_index_done({"error": "读取失败"})
     assert "读取失败" in ov._progress_label.text() and "正在首次扫描" not in ov._progress_label.text()

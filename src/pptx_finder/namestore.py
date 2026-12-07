@@ -55,6 +55,7 @@ import os
 import shutil
 import struct
 import tempfile
+import threading
 import time
 from array import array
 from collections import deque
@@ -75,6 +76,10 @@ FORMAT_VERSION = 4
 HEADER_SIZE = 256
 _RECORD_STRUCT = struct.Struct("<IIQII")
 RECORD_SIZE = _RECORD_STRUCT.size
+_DIRECTORY_LOOKUP_MIN_RECORDS = 1_000_000
+_DIRECTORY_HASH_MASK = 0xFFFF
+_directory_lookup_lock = threading.Lock()
+_directory_lookup = None
 _FUZZY_SCAN_BYTES = 1024 * 1024
 SIZE_CAP = 0xFFFFFFFFFFFFFFFF
 FLAG_DIR = 1 << 0
@@ -592,6 +597,56 @@ class _PathKeyIndex:
             yield os.path.normcase(self._store.entry(i)[0])
 
 
+class _DirectoryLookup:
+    """One packed lookup for MAIN; pay the linear pass once per snapshot.
+
+    Each directory can have several disjoint runs, including directory rows
+    interleaved with files. Link runs by directory ID and verify exact strings
+    after hashing, since distinct paths may fold to the same directory key.
+    """
+
+    def __init__(self, store: "NameStore", cancel):
+        dir_count = len(store._dirnorm_offsets)
+        self.heads = array("I", [0]) * dir_count
+        self.starts = array("I", [0])
+        self.next_runs = array("I", [0])
+        self.buckets = array("I", [0]) * (_DIRECTORY_HASH_MASK + 1)
+        self.next_dirs = array("I", [0]) * dir_count
+        for dir_id in range(dir_count):
+            if cancel is not None:
+                store._check_cancel(cancel, dir_id)
+            bucket = hash(store._dir_norm_bytes(dir_id)) & _DIRECTORY_HASH_MASK
+            self.next_dirs[dir_id] = self.buckets[bucket]
+            self.buckets[bucket] = dir_id + 1
+        previous = -1
+        with store._record_dir_ids() as dir_ids:
+            for i, dir_id in enumerate(dir_ids):
+                if cancel is not None:
+                    store._check_cancel(cancel, i)
+                if dir_id != previous:
+                    run = len(self.starts)
+                    self.starts.append(i)
+                    self.next_runs.append(self.heads[dir_id])
+                    self.heads[dir_id] = run
+                    previous = dir_id
+        self.starts.append(store.count)
+
+    def matching_rows(self, store: "NameStore", needles: set[bytes]):
+        ranges = []
+        for needle in needles:
+            link = self.buckets[hash(needle) & _DIRECTORY_HASH_MASK]
+            while link:
+                dir_id = link - 1
+                if store._dir_norm_bytes(dir_id) == needle:
+                    run = self.heads[dir_id]
+                    while run:
+                        ranges.append((self.starts[run], self.starts[run + 1]))
+                        run = self.next_runs[run]
+                link = self.next_dirs[dir_id]
+        for start, stop in sorted(ranges):
+            yield from range(start, stop)
+
+
 class NameStore:
     """只读打开一个索引文件；线性扫描搜索。
 
@@ -741,6 +796,7 @@ class NameStore:
 
         directories = {}
         skip_parent = {}
+        extensions = {}
         transcript_parents = set()
         for i in range(self.count):
             dir_id, name_off, size, mtime, flags = self._record(i)
@@ -758,6 +814,12 @@ class NameStore:
             if not is_dir and (is_temporary_file(name) or (
                     dir_id in transcript_parents and name.casefold().endswith(".jsonl"))):
                 continue
+            if not is_dir and policy is not None:
+                if dir_id not in extensions:
+                    extensions[dir_id] = policy.file_extensions(os.path.normcase(directories[dir_id]))
+                allowed = extensions[dir_id]
+                if allowed is not None and os.path.splitext(name)[1].lower() not in allowed:
+                    continue
             path = os.path.join(directories[dir_id], name)
             if is_dir and policy is not None and policy.skip(path, is_dir=True):
                 continue
@@ -795,8 +857,13 @@ class NameStore:
 
     def dir_norm(self, dir_id: int) -> str:
         """某个目录的归一化路径。建库时已经算好，这里只是切一段出来。"""
-        return self._slice_until_newline(
-            "dirnorm", self._dirnorm_offsets[dir_id]).decode("utf-8", "surrogatepass")
+        return self._dir_norm_bytes(dir_id).decode("utf-8", "surrogatepass")
+
+    def _dir_norm_bytes(self, dir_id: int) -> bytes:
+        offset, length = self._span["dirnorm"]
+        offsets = self._dirnorm_offsets
+        end = offsets[dir_id + 1] if dir_id + 1 < len(offsets) else length
+        return self._mm[offset + offsets[dir_id]:offset + end - 1]
 
     def _dirs_matching(self, needle: str) -> set[int]:
         """归一化路径里含 needle 的目录 id。
@@ -1055,30 +1122,56 @@ class NameStore:
         last full snapshot.  Without a baseline, one noisy 34k-entry cache
         directory is copied wholesale and permanently consumes the 50k overlay.
         """
-        wanted_ids: set[int] = set()
-        for directory in directories or ():
-            clean = os.path.abspath(str(directory))
-            needle = namequery.fold(clean).replace("\\", "/")
-            for dir_id in self._dirs_matching(needle):
-                if self.dir_norm(dir_id) == needle:
-                    wanted_ids.add(dir_id)
-        if not wanted_ids:
+        needles = {
+            namequery.fold(os.path.abspath(str(directory))).replace("\\", "/")
+            for directory in directories or ()
+        }
+        if not needles:
             return {}
+        if self.count >= _DIRECTORY_LOOKUP_MIN_RECORDS and self._fh is not None:
+            rows = self._main_directory_lookup(cancel).matching_rows(
+                self, {needle.encode("utf-8", "surrogatepass") for needle in needles})
+        else:
+            if len(needles) <= 8:
+                wanted_ids = {
+                    i for needle in needles for i in self._dirs_matching(needle)
+                    if self.dir_norm(i) == needle
+                }
+            else:
+                encoded = {needle.encode("utf-8", "surrogatepass") for needle in needles}
+                wanted_ids = {i for i in range(len(self._dirnorm_offsets))
+                              if self._dir_norm_bytes(i) in encoded}
+            if not wanted_ids:
+                return {}
+            rows = self._matching_small_directory_rows(wanted_ids, cancel)
         out: dict[str, tuple] = {}
-        off, length = self._span["recs"]
-        assert self._mm is not None
-        raw = memoryview(self._mm)[off: off + length]
-        try:
-            for i, (dir_id, _name, _size, _mtime, _flags) in enumerate(
-                    _RECORD_STRUCT.iter_unpack(raw)):
-                self._check_cancel(cancel, i)
-                if dir_id not in wanted_ids:
-                    continue
-                path, name, size, mtime, is_dir = self.entry(i)
-                out[os.path.normcase(path)] = (path, name, size, mtime, is_dir)
-        finally:
-            raw.release()
+        for i, row in enumerate(rows):
+            self._check_cancel(cancel, i)
+            entry = self.entry(row)
+            out[os.path.normcase(entry[0])] = entry
         return out
+
+    def _record_dir_ids(self) -> memoryview:
+        off, length = self._span["recs"]
+        # The Windows index uses little-endian records. Select only their
+        # first u32 without allocating a tuple or copying the mapped data.
+        return memoryview(self._mm)[off:off + length].cast("I")[::RECORD_SIZE // 4]
+
+    def _matching_small_directory_rows(self, wanted_ids, cancel):
+        with self._record_dir_ids() as dir_ids:
+            for i, dir_id in enumerate(dir_ids):
+                self._check_cancel(cancel, i)
+                if dir_id in wanted_ids:
+                    yield i
+
+    def _main_directory_lookup(self, cancel) -> _DirectoryLookup:
+        global _directory_lookup
+        stat = os.fstat(self._fh.fileno())
+        key = (self.path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        with _directory_lookup_lock:
+            if _directory_lookup is None or _directory_lookup[0] != key:
+                _directory_lookup = (key, _DirectoryLookup(self, cancel))
+            return _directory_lookup[1]
 
     def _iter_scan_metadata_only(self, query, cancel):
         """只看大小/时间/是否目录的查询：直接遍历定长记录，一个字符串都不解码。

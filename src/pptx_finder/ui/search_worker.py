@@ -414,6 +414,8 @@ class SearchWorker(QThread):
                 self._diag["samples"] = self._diag["samples"][-self._DIAG_SAMPLE_LIMIT:]
 
     def run(self) -> None:
+        from ..thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-SearchWorker")
         own_conn = None
         conn = self._conn_injected
         warm_now = False

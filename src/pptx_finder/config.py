@@ -101,6 +101,7 @@ EXCLUDE_DIR_NAMES: set[str] = {
     "$recycle.bin", "system volume information",
     "local settings",  # AppData 正式纳入覆盖；系统 Temp 由 scanner 按完整路径排除
     "node_modules", ".git", "__pycache__", ".venv", "venv", "env",
+    "site-packages", "dist-packages",
     # AI/开发自动化产物：PPT Doctor 自身压测与 agent artifacts 不应进入索引/版本库。
     ".selftest", ".arena", ".ai-team",
     "$winreagent", "$extend", "$sysreset", "$windows.~bt", "$windows.~ws",
@@ -136,9 +137,25 @@ EXCLUDE_AGENT_HOME = {
 }
 EXCLUDE_APPDATA_LOCAL = (
     "temp", "microsoft/edge/user data", "google/chrome/user data",
-    "uv/cache", "pip/cache", "npm-cache",
+    "uv/cache", "pip/cache", "npm-cache", "programs", "claude-cli-nodejs", "pnpm",
 )
 EXCLUDE_PACKAGE_CACHE_DIRS = frozenset({"tempstate", "ac", "systemappdata"})
+EXCLUDE_RUNTIME_PATHS = (
+    "/appdata/roaming/uv/", "/pnpm/store/", "/uv/cache/", "/cache/uv/",
+    "/aipeers/worktrees/", "/aihub-collab/follow/", "/aihub-collab/public-clone/",
+    "/android/sdk/", "/android/legacy-sdk/", "/deveco studio/sdk/", "/deveco studio/plugins/",
+)
+REPO_DOCUMENT_EXTS = frozenset({
+    ".pptx", ".ppt", ".pps", ".ppsx", ".pot", ".potx", ".pptm", ".ppsm", ".potm",
+    ".docx", ".doc", ".docm", ".dot", ".dotx", ".xlsx", ".xls", ".xlsm", ".xlsb",
+    ".csv", ".tsv", ".ods", ".odp", ".odt", ".wps", ".et", ".dps", ".ofd",
+    ".pdf", ".md", ".markdown", ".mdc", ".txt", ".rtf", ".html", ".htm", ".mhtml",
+    ".epub", ".xmind", ".mmap", ".drawio", ".vsdx", ".vsd", ".mpp", ".one",
+    ".msg", ".eml", ".dwg", ".dxf", ".psd", ".ai", ".ipynb",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".bmp", ".tif", ".tiff", ".webp", ".ico",
+    ".heic", ".avif", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav",
+    ".m4a", ".aac", ".flac", ".ogg", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz",
+})
 
 # 支持的扩展名
 PPTX_EXT = ".pptx"

@@ -311,11 +311,26 @@ def _backend_is_initialized(manager) -> bool:
         return False
 
 
+def _volume_root_mounted(path: str) -> bool:
+    drive, _ = os.path.splitdrive(path)
+    if not drive:
+        return True
+    try:
+        return os.path.isdir(drive + os.sep)
+    except OSError:
+        return False
+
+
 def _scan_known_index_changes(
     conn_path: str,
     *,
     limit: int = 200,
     supported_exts: tuple[str, ...] | set[str] | None = None,
+    extra_dirs: tuple[str, ...] | set[str] | None = None,
+    capped_roots: tuple[str, ...] | set[str] | None = None,
+    check_missing: bool = False,
+    index_roots: tuple[str, ...] | list[str] | None = None,
+    explicit_output_roots: tuple[str, ...] | set[str] | None = None,
 ) -> dict:
     """Cheap startup reconciliation that never walks the disks.
 
@@ -323,10 +338,16 @@ def _scan_known_index_changes(
     handed to ``LiveIndexer`` later, so this worker performs no parsing and
     cannot monopolise a CPU core like the former 24-hour full-drive scan.
     """
-    conn = db.connect(conn_path)
+    from .. import config as config_mod
+    from ..path_policy import IndexPathPolicy, is_project_output_path, is_temporary_file
+
+    rconn = db.connect_readonly(conn_path, busy_timeout_ms=3000)
     now = time.time()
     candidates: list[str] = []
     pending_paths: list[str] = []
+    mounted_cache: dict[str, bool] = {}
+    explicit_out = tuple(explicit_output_roots or ())
+    policy = IndexPathPolicy(index_roots) if index_roots else None
     try:
         allowed_exts = {
             ext.lower()
@@ -336,118 +357,407 @@ def _scan_known_index_changes(
         # 全表拉进 Python 再过滤会拖垮启动 reconcile（内容口径不变，仍只看 allowed_exts）。
         qmarks = ",".join("?" * len(allowed_exts))
         rows = [
-            row for row in conn.execute(
+            row for row in rconn.execute(
                 "SELECT path, ext, size, mtime, status, parse_failures, retry_after FROM files "
                 f"WHERE lower(ext) IN ({qmarks})",
                 tuple(sorted(allowed_exts)),
             ).fetchall()
             if str(row["ext"] or "").lower() in allowed_exts
         ]
-        known_paths = {os.path.normcase(str(row["path"])) for row in rows}
-        known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
-        for row in rows:
-            path = str(row["path"])
-            changed = False
-            try:
-                stat = os.stat(ext_path(path))
-            except FileNotFoundError:
-                # A missing path is ambiguous at startup: the file may be on a
-                # detached/remapped drive. Live watcher deletes are definitive;
-                # startup reconciliation deliberately preserves the searchable
-                # row until the user runs a full rescan.
-                continue
-            except OSError:
-                # Offline/cloud drives can make stat fail transiently. Treating
-                # that as deletion would create a false-negative search result.
-                continue
-            else:
-                if row["status"] == "pending":
-                    pending_paths.append(path)
-                    continue
-                changed = (
-                    int(stat.st_size) != int(row["size"])
-                    or abs(float(stat.st_mtime) - float(row["mtime"])) > 1e-6
-                )
-                if not changed and row["status"] == "cloud_placeholder":
-                    # Hydration can flip only file attributes while preserving
-                    # logical size and mtime.
-                    changed = not indexer_mod._is_cloud_placeholder(path, stat)
-                elif not changed and row["status"] == "error":
-                    changed = (
-                        int(row["parse_failures"] or 0)
-                        < indexer_mod.MAX_UNCHANGED_PARSE_FAILURES
-                        and now >= float(row["retry_after"] or 0)
-                    )
-            if changed:
-                candidates.append(path)
+        cursor = db.meta_value(rconn, db.META_KNOWN_RECONCILE_CURSOR, "")
+        dir_cursor = db.meta_value(rconn, db.META_KNOWN_RECONCILE_DIR_CURSOR, "")
+    finally:
+        rconn.close()
 
-        # Discover offline-created siblings without recursing across disks.
-        # This covers normal "saved a new deck next to existing work" while
-        # keeping the daily check proportional to known folders.
-        folders_checked = 0
-        new_paths = 0
-        for directory in sorted(known_dirs, key=str.casefold):
-            if not directory:
+    norm_roots: list[tuple[str, str]] = []
+    paired_roots: list[tuple[str, str, str, str]] = []
+    explicit_root_seeds: list[tuple[str, str]] = []
+    if index_roots:
+        for r in index_roots:
+            if not r:
                 continue
+            abs_r = os.path.abspath(str(r))
+            nr = os.path.normcase(abs_r).rstrip("\\/")
+            if not nr:
+                continue
+            norm_roots.append((nr, nr + os.sep))
+            explicit_root_seeds.append((nr, abs_r))
             try:
-                entries = os.scandir(ext_path(directory))
+                rr = os.path.normcase(os.path.realpath(str(r))).rstrip("\\/")
+            except OSError:
+                rr = nr
+            if rr:
+                paired_roots.append((nr, nr + os.sep, rr, rr + os.sep))
+    exact_root_set = {nr for nr, _ in norm_roots}
+    reparse_cache: dict[str, bool] = {}
+    dir_scope_cache: dict[str, bool] = {}
+
+    def _lexical_inside_roots_norm(np: str) -> bool:
+        if not norm_roots:
+            return True
+        return any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots)
+
+    def _is_blocked_reparse_dir(d: str, nd: str | None = None) -> bool:
+        key = nd if nd is not None else os.path.normcase(os.path.abspath(d)).rstrip("\\/")
+        if key in exact_root_set:
+            # 用户显式将 Junction/Symlink 本身配置为索引根时放行根自身，仅阻断其内部子目录跳转（与 scanner.py 对齐）
+            return False
+        cached = reparse_cache.get(key)
+        if cached is not None:
+            return cached
+        ep = ext_path(d)
+        try:
+            res = bool(
+                os.path.islink(ep)
+                or (hasattr(os.path, "isjunction") and os.path.isjunction(ep))
+            )
+        except OSError:
+            res = False
+        reparse_cache[key] = res
+        return res
+
+    def _dir_in_scope(d: str) -> bool:
+        if not d:
+            return False
+        abs_d = os.path.abspath(d)
+        nd = os.path.normcase(abs_d).rstrip("\\/")
+        cached = dir_scope_cache.get(nd)
+        if cached is not None:
+            return cached
+        # 先做零系统调用的纯字符串词法范围过滤：范围外目录不触发任何 isjunction / realpath 系统调用
+        if not _lexical_inside_roots_norm(nd):
+            dir_scope_cache[nd] = False
+            return False
+        # 递归校验父目录链（命中 dir_scope_cache O(1)）：一旦配置根之下的任意中间目录是非显式 Junction（如 A\J\kids），其后代一律阻断
+        if nd not in exact_root_set:
+            parent_d = os.path.dirname(abs_d.rstrip("\\/"))
+            parent_nd = os.path.normcase(parent_d).rstrip("\\/") if parent_d else ""
+            if parent_nd and parent_nd != nd and not _dir_in_scope(parent_d):
+                dir_scope_cache[nd] = False
+                return False
+        if _is_blocked_reparse_dir(abs_d, nd):
+            dir_scope_cache[nd] = False
+            return False
+        if paired_roots:
+            try:
+                rp = os.path.normcase(os.path.realpath(abs_d)).rstrip("\\/")
+            except OSError:
+                dir_scope_cache[nd] = True
+                return True
+            # 逐个配对核对：词法落入哪个配置根，其物理 realpath 就必须落入该配置根对应的物理根（而非所有配置根的并集）
+            if not any(
+                (nd == nr or nd.startswith(nr_sep)) and (rp == rr or rp.startswith(rr_sep))
+                for nr, nr_sep, rr, rr_sep in paired_roots
+            ):
+                dir_scope_cache[nd] = False
+                return False
+        dir_scope_cache[nd] = True
+        return True
+
+    def _file_in_scope(p: str) -> bool:
+        parent = os.path.dirname(p)
+        if not _dir_in_scope(parent):
+            return False
+        if not norm_roots:
+            return True
+        np = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
+        if not _lexical_inside_roots_norm(np):
+            return False
+        if paired_roots:
+            try:
+                if os.path.islink(ext_path(p)):
+                    rp = os.path.normcase(os.path.realpath(p)).rstrip("\\/")
+                    return any(
+                        (np == nr or np.startswith(nr_sep))
+                        and (rp == rr or rp.startswith(rr_sep))
+                        for nr, nr_sep, rr, rr_sep in paired_roots
+                    )
+            except OSError:
+                return False
+        return True
+
+    def _can_descend_for_roots(d: str) -> bool:
+        if not norm_roots:
+            return True
+        nd = os.path.normcase(os.path.abspath(d)).rstrip("\\/")
+        nd_sep = nd + os.sep
+        return any(
+            nd == nr or nd.startswith(nr_sep) or nr.startswith(nd_sep)
+            for nr, nr_sep in norm_roots
+        )
+
+    known_paths = {os.path.normcase(str(row["path"])) for row in rows}
+    raw_row_dirs = {os.path.dirname(str(row["path"])) for row in rows}
+    known_dirs = {d for d in raw_row_dirs if d and _dir_in_scope(d)}
+    if extra_dirs:
+        known_dirs.update(str(d) for d in extra_dirs if d and _dir_in_scope(str(d)))
+    excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
+    capped_walk_truncated = False
+    if capped_roots:
+        if "*" in capped_roots:
+            capped_walk_truncated = True
+        # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
+        # 严格限制在用户配置的 index_roots 边界内并阻断内部 NTFS junction / 符号链接及其全部后代越界；
+        # 若被剪枝的目录或上层公共前缀覆盖了更深层的显式配置根（如配置 [A, A\J\kids\selected] 而输入 A\J\kids），
+        # 直接将该显式后代配置根作为 BFS 种子入队，对未选的中间 Junction 后代保持零枚举（0 次 scandir）。
+        bfs_q: deque[str] = deque()
+        visited_capped: set[str] = set()
+        queued_capped: set[str] = set()
+        capped_dir_budget = 4096
+
+        def _enqueue_capped_dir(target_dir: str, target_norm: str | None = None) -> None:
+            nonlocal capped_walk_truncated
+            tk = (
+                target_norm
+                if target_norm is not None
+                else os.path.normcase(os.path.abspath(target_dir)).rstrip("\\/")
+            )
+            if not tk or tk in visited_capped or tk in queued_capped:
+                return
+            if len(visited_capped) + len(queued_capped) < capped_dir_budget:
+                queued_capped.add(tk)
+                bfs_q.append(target_dir)
+            else:
+                capped_walk_truncated = True
+
+        def _seed_descendant_explicit_roots(prefix_norm: str) -> None:
+            if not explicit_root_seeds:
+                return
+            p_sep = prefix_norm + os.sep
+            for nr, raw_r in explicit_root_seeds:
+                if nr.startswith(p_sep):
+                    _enqueue_capped_dir(raw_r, nr)
+
+        for init_r in sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold):
+            _enqueue_capped_dir(init_r)
+        while bfs_q:
+            cdir = bfs_q.popleft()
+            abs_cdir = os.path.abspath(cdir)
+            ck = os.path.normcase(abs_cdir).rstrip("\\/")
+            queued_capped.discard(ck)
+            if ck in visited_capped:
+                continue
+            visited_capped.add(ck)
+            if not _can_descend_for_roots(abs_cdir):
+                continue
+            if not _lexical_inside_roots_norm(ck):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            if not _dir_in_scope(abs_cdir):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            if policy is not None:
+                if policy.skip(cdir, is_dir=True):
+                    _seed_descendant_explicit_roots(ck)
+                    continue
+            else:
+                cleaf = os.path.basename(abs_cdir).casefold()
+                if cleaf in excluded_dir_names:
+                    _seed_descendant_explicit_roots(ck)
+                    continue
+            if is_project_output_path(cdir, explicit_output_roots=explicit_out):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            known_dirs.add(cdir)
+            _seed_descendant_explicit_roots(ck)
+            try:
+                sub_entries = os.scandir(ext_path(cdir))
             except OSError:
                 continue
-            folders_checked += 1
-            with entries:
-                for entry in entries:
+            with sub_entries:
+                for sub in sub_entries:
+                    sub_path = os.path.join(cdir, sub.name)
+                    if not _can_descend_for_roots(sub_path):
+                        continue
+                    sub_norm = os.path.normcase(os.path.abspath(sub_path)).rstrip("\\/")
+                    is_explicit_root = sub_norm in exact_root_set
                     try:
-                        is_file = entry.is_file(follow_symlinks=False)
+                        if is_explicit_root:
+                            is_sub_dir = sub.is_dir(follow_symlinks=True)
+                        else:
+                            is_reparse = bool(
+                                sub.is_symlink()
+                                or (hasattr(sub, "is_junction") and sub.is_junction())
+                            )
+                            is_sub_dir = (not is_reparse) and sub.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
-                    if not is_file or entry.name.startswith("~$"):
+                    if not is_sub_dir or _is_blocked_reparse_dir(sub_path, sub_norm):
+                        _seed_descendant_explicit_roots(sub_norm)
                         continue
-                    if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
+                    if not _dir_in_scope(sub_path):
+                        _seed_descendant_explicit_roots(sub_norm)
                         continue
-                    path = os.path.join(directory, entry.name)
-                    if os.path.normcase(path) in known_paths:
+                    if policy is not None:
+                        if policy.skip(sub_path, is_dir=True):
+                            _seed_descendant_explicit_roots(sub_norm)
+                            continue
+                    elif sub.name.casefold() in excluded_dir_names:
+                        _seed_descendant_explicit_roots(sub_norm)
                         continue
+                    if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
+                        _seed_descendant_explicit_roots(sub_norm)
+                        continue
+                    _enqueue_capped_dir(sub_path, sub_norm)
+    for row in rows:
+        path = str(row["path"])
+        if not _file_in_scope(path):
+            continue
+        changed = False
+        try:
+            stat = os.stat(ext_path(path))
+        except FileNotFoundError:
+            # 冷启动时整盘/U 盘未挂载不能当成删除；但运行期 LiveIndexer 队列满载
+            # 丢弃过事件后，所在盘符在线而文件消失就是真实删除，交给 index_single 清理。
+            if check_missing:
+                drive_key = os.path.normcase(os.path.splitdrive(path)[0])
+                mounted = mounted_cache.get(drive_key)
+                if mounted is None:
+                    mounted = _volume_root_mounted(path)
+                    mounted_cache[drive_key] = mounted
+                if mounted:
                     candidates.append(path)
-                    known_paths.add(os.path.normcase(path))
-                    new_paths += 1
-
-        ordered = sorted(set(candidates), key=str.casefold)
-        cap = max(1, int(limit))
-        cursor = db.meta_value(conn, db.META_KNOWN_RECONCILE_CURSOR, "")
-        start = 0
-        if cursor and ordered:
-            if cursor in ordered:
-                start = (ordered.index(cursor) + 1) % len(ordered)
-            else:
-                cursor_key = cursor.casefold()
-                start = next(
-                    (i for i, path in enumerate(ordered) if path.casefold() > cursor_key),
-                    0,
+            continue
+        except OSError:
+            # Offline/cloud drives can make stat fail transiently. Treating
+            # that as deletion would create a false-negative search result.
+            continue
+        else:
+            if row["status"] == "pending":
+                pending_paths.append(path)
+                continue
+            changed = (
+                int(stat.st_size) != int(row["size"])
+                or abs(float(stat.st_mtime) - float(row["mtime"])) > 1e-6
+            )
+            if not changed and row["status"] == "cloud_placeholder":
+                # Hydration can flip only file attributes while preserving
+                # logical size and mtime.
+                changed = not indexer_mod._is_cloud_placeholder(path, stat)
+            elif not changed and row["status"] == "error":
+                changed = (
+                    int(row["parse_failures"] or 0)
+                    < indexer_mod.MAX_UNCHANGED_PARSE_FAILURES
+                    and now >= float(row["retry_after"] or 0)
                 )
-        rotated = ordered[start:] + ordered[:start]
-        selected = rotated[:cap]
-        remaining = max(0, len(ordered) - len(selected))
-        # Advance the freshness marker only after a clean pass. When changes
-        # are merely queued, keep it stale so a quick shutdown cannot lose
-        # those paths for the next 24 hours.
-        if not ordered and not pending_paths:
-            db.set_meta(conn, db.META_LAST_KNOWN_RECONCILE_AT, str(now))
-            db.delete_meta(conn, db.META_KNOWN_RECONCILE_CURSOR)
-        elif selected:
-            # Rotate capped batches across launches so a permanently failing
-            # early path cannot starve later changes.
-            db.set_meta(conn, db.META_KNOWN_RECONCILE_CURSOR, selected[-1])
-        conn.commit()
-        return {
-            "checked": len(rows),
-            "paths": selected,
-            "pending_paths": sorted(set(pending_paths), key=str.casefold),
-            "remaining": remaining,
-            "folders_checked": folders_checked,
-            "new_paths": new_paths,
-        }
-    finally:
-        conn.close()
+        if changed:
+            candidates.append(path)
+
+    # Discover offline-created siblings without recursing across disks.
+    # Pre-filter excluded/project-output directories and rotate directory cursor on
+    # budget truncation so an early noisy folder can never starve later valid folders.
+    cap = max(1, int(limit))
+    new_scan_budget = max(cap * 2, 4096)
+    scan_truncated = False
+    last_scanned_dir = ""
+    folders_checked = 0
+    new_paths = 0
+    sorted_dirs = sorted((d for d in known_dirs if d), key=str.casefold)
+    if dir_cursor and sorted_dirs:
+        if dir_cursor in sorted_dirs:
+            d_start = (sorted_dirs.index(dir_cursor) + 1) % len(sorted_dirs)
+        else:
+            dc_key = dir_cursor.casefold()
+            d_start = next(
+                (i for i, d in enumerate(sorted_dirs) if d.casefold() > dc_key),
+                0,
+            )
+        sorted_dirs = sorted_dirs[d_start:] + sorted_dirs[:d_start]
+    excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
+    for directory in sorted_dirs:
+        if new_paths >= new_scan_budget:
+            scan_truncated = True
+            break
+        if not _dir_in_scope(directory):
+            continue
+        if policy is not None:
+            if policy.skip(directory, is_dir=True):
+                continue
+        else:
+            leaf = os.path.basename(directory.rstrip("\\/")).casefold()
+            if leaf in excluded_dir_names:
+                continue
+        if is_project_output_path(directory, explicit_output_roots=explicit_out):
+            continue
+        try:
+            entries = os.scandir(ext_path(directory))
+        except OSError:
+            continue
+        folders_checked += 1
+        last_scanned_dir = directory
+        with entries:
+            for entry in entries:
+                try:
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if entry.is_symlink():
+                    continue
+                if not is_file or is_temporary_file(entry.name):
+                    continue
+                if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
+                    continue
+                path = os.path.join(directory, entry.name)
+                if not _file_in_scope(path):
+                    continue
+                if os.path.normcase(path) in known_paths:
+                    continue
+                if policy is not None and policy.skip(path, is_dir=False):
+                    continue
+                if is_project_output_path(path, explicit_output_roots=explicit_out):
+                    continue
+                candidates.append(path)
+                known_paths.add(os.path.normcase(path))
+                new_paths += 1
+                if new_paths >= new_scan_budget:
+                    scan_truncated = True
+                    break
+
+    ordered = sorted(set(candidates), key=str.casefold)
+    start = 0
+    if cursor and ordered:
+        if cursor in ordered:
+            start = (ordered.index(cursor) + 1) % len(ordered)
+        else:
+            cursor_key = cursor.casefold()
+            start = next(
+                (i for i, path in enumerate(ordered) if path.casefold() > cursor_key),
+                0,
+            )
+    rotated = ordered[start:] + ordered[:start]
+    selected = rotated[:cap]
+    remaining = max(0, len(ordered) - len(selected)) + (1 if scan_truncated else 0)
+    try:
+        wconn = db.connect(conn_path)
+        try:
+            if not ordered and not pending_paths and not scan_truncated:
+                db.set_meta(wconn, db.META_LAST_KNOWN_RECONCILE_AT, str(now))
+                db.delete_meta(wconn, db.META_KNOWN_RECONCILE_CURSOR)
+                db.delete_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR)
+            else:
+                if selected:
+                    db.set_meta(wconn, db.META_KNOWN_RECONCILE_CURSOR, selected[-1])
+                if scan_truncated and last_scanned_dir:
+                    db.set_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR, last_scanned_dir)
+                elif not scan_truncated:
+                    db.delete_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR)
+            wconn.commit()
+        finally:
+            wconn.close()
+    except sqlite3.OperationalError:
+        _log.debug("known reconcile cursor update skipped due to busy database", exc_info=True)
+    return {
+        "checked": len(rows),
+        "paths": selected,
+        "pending_paths": sorted(set(pending_paths), key=str.casefold),
+        "remaining": remaining,
+        "folders_checked": folders_checked,
+        "new_paths": new_paths,
+        "capped_walk_truncated": capped_walk_truncated,
+    }
+
+
+_ORIG_SCAN_KNOWN_INDEX_CHANGES = _scan_known_index_changes
 
 
 def _count_inventory_leftovers(conn) -> int:
@@ -1010,6 +1320,13 @@ class _PopupHideFilter(QObject):
 
 
 class MainWindow(QMainWindow):
+    #: LiveIndexer 积压溢出（可能在任意线程发出，排队切回主线程处理）
+    _live_overflow_signal = Signal()
+    #: 实时内容解析队列容量上限：超出不再入队，改由一次合并的已知文件对账兜底
+    _LIVE_MAX_PENDING = 4096
+    #: 自动全扫失败退避（秒）：首败 5 分钟，逐次翻倍，封顶 60 分钟
+    _FULL_SCAN_BACKOFF_BASE_SEC = 300.0
+    _FULL_SCAN_BACKOFF_MAX_SEC = 3600.0
     _SEARCH_SLOW_HINT_MS = 1000
     _AUTO_PREVIEW_DELAY_MS = 420
     _RESIZE_PREVIEW_DELAY_MS = 45
@@ -1261,6 +1578,9 @@ class MainWindow(QMainWindow):
         self._debounce.timeout.connect(self._on_debounce_timeout)
         # 后台重搜被推迟时置位：用户不在搜索页就只记一笔，回到搜索页再刷
         self._search_stale = False
+        # 托盘待机期间被拦下的后台刷新：概览 / 状态栏各记一笔，唤起时各补一次
+        self._dashboard_stale = False
+        self._status_stale = False
         self._passive_search = False  # 为真时本次 _do_search 是后台被动重搜（不切页）
         self._search_slow_hint_timer = QTimer(self)
         self._search_slow_hint_timer.setSingleShot(True)
@@ -1347,6 +1667,8 @@ class MainWindow(QMainWindow):
         # 实时索引后台线程：保存事件不在主线程 parse/写库（防 UI 冻结）。
         # do_index=False 的测试无此线程，走 _index_file_live 的同步兜底。
         self._live: LiveIndexer | None = None
+        self._live_overflow_extra_dirs: dict[str, str] = {}
+        self._live_overflow_signal.connect(self._on_live_overflow, Qt.QueuedConnection)
         if do_index:
             self._live = LiveIndexer(
                 self._db_path,
@@ -1354,6 +1676,10 @@ class MainWindow(QMainWindow):
                 compute_content_hash_provider=lambda: self._smart_grouping_enabled,
                 explicit_output_roots_provider=self.explicit_output_roots,
                 index_all_files_provider=lambda: self._index_all_files_enabled,
+                max_pending=self._LIVE_MAX_PENDING,
+                # 溢出与泄压都在后台/任意线程触发：只发信号，排队切回主线程再处理
+                on_overflow=self._live_overflow_signal.emit,
+                on_overflow_drained=self._live_overflow_signal.emit,
             )
             self._live.indexed.connect(self._on_live_indexed)
             self._live.start()
@@ -1364,6 +1690,9 @@ class MainWindow(QMainWindow):
         # 用户刚存文件的那个目录可能一直轮不到（2026-11-21 真机：5 分钟仍搜不到）
         self._dirty_inventory_dirs: dict[str, None] = {}
         self._inventory_dirs_overflowed = False
+        self._doc_coverage_pending = False
+        self._doc_coverage_pending_reason = ""
+        self._live_overflow_capped_roots: dict[str, str] = {}
         # 文件名热层：流水账逐条报上来的路径，1 秒内单独落一份小索引（hot_names.py）
         self._hot_names = hot_names.HotNames()
         self._hot_write_inflight = False
@@ -1384,9 +1713,10 @@ class MainWindow(QMainWindow):
         self._standby_slim_timer.setSingleShot(True)
         self._standby_slim_timer.setInterval(self._STANDBY_SLIM_DELAY_MS)
         self._standby_slim_timer.timeout.connect(self._slim_hidden_memory)
+        self._use_policy_roots = bool(do_index or roots is not None)
         if self._index_all_files_enabled:
             try:
-                if do_index or roots is not None:
+                if self._use_policy_roots:
                     try:
                         # 生产启动或显式指定 roots 时顺手剔掉已被索引规则排除的路径（旧数据自净）
                         self._hot_names.restore_from_disk(index_roots=self._index_roots)
@@ -1398,7 +1728,17 @@ class MainWindow(QMainWindow):
                     self._hot_write_timer.start()   # 剔过条目：重写一次热层文件
             except Exception:  # noqa: BLE001 热层坏了就当空的，不影响启动
                 _log.warning("hot name layer restore failed", exc_info=True)
+        if do_index and self._db_path:
+            QTimer.singleShot(12_000, self._schedule_background_fts_verify)
         self._last_full_scan_wall = 0.0  # 上次完整扫描成功结束的时间（time.time）
+        # 已知文件对账单飞：最多 1 轮在途 + 1 轮尾随，断档风暴不再一次建十几个线程
+        self._known_reconcile_inflight = False
+        self._known_reconcile_pending = False
+        self._known_reconcile_pending_token = 0
+        # 自动全扫失败退避：5 → 10 → 20 → 60 分钟封顶；手动重扫不受限并清零
+        self._full_scan_failures = 0
+        self._full_scan_backoff_until = 0.0
+        self._current_scan_automatic = False
         self._inventory_reconcile_inflight = False
         self._inventory_reconcile_timer = QTimer(self)
         self._inventory_reconcile_timer.setInterval(self._INVENTORY_RECONCILE_INTERVAL_MS)
@@ -2735,6 +3075,14 @@ class MainWindow(QMainWindow):
             # 离开期间攒下的后台变更或被作废的清空防抖：回到搜索页这一刻补一次
             self._search_stale = False
             self._run_passive_search()
+        if (
+            key == "dashboard"
+            and getattr(self, "_dashboard_stale", False)
+            and not getattr(self, "_tray_standby", False)
+            and not getattr(self, "_closing", False)
+        ):
+            self._dashboard_stale = False
+            self._show_recent(dashboard_force_refresh=True, recent_force_refresh=True)
         if key == "health":
             win = self._health_page_win
             if win is not None:
@@ -3042,6 +3390,10 @@ class MainWindow(QMainWindow):
         """
         if self._closing:
             return
+        if getattr(self, "_tray_standby", False):
+            # 托盘待机没人在看：不重搜（否则会把刚瘦身放掉的名称索引映射重新打开），唤起时补一次
+            self._search_stale = True
+            return
         if self._current_page_key() != "search" or self._overlay_active():
             # 浮层盖着搜索页时也不重建列表 / 预览：演示中不在浮层背后闪，关浮层再补
             self._search_stale = True
@@ -3228,6 +3580,18 @@ class MainWindow(QMainWindow):
         self._tray_standby = True
         self._standby_entered_at = time.monotonic()
         self._standby_stats["entered"] += 1
+        # 已排着的后台视图刷新 / 状态栏查库一并撤下，转记脏标记，唤起时各补一次
+        live_refresh = getattr(self, "_live_refresh", None)
+        if (live_refresh is not None and live_refresh.isActive()) or getattr(
+                self, "_live_refresh_pending", False):
+            if live_refresh is not None:
+                live_refresh.stop()
+            self._mark_view_stale_for_standby()
+        self._live_refresh_pending = False
+        status_refresh = getattr(self, "_live_status_refresh", None)
+        if status_refresh is not None and status_refresh.isActive():
+            status_refresh.stop()
+            self._status_stale = True
         timer = getattr(self, "_inventory_reconcile_timer", None)
         if timer is not None:
             timer.setInterval(self._STANDBY_RECONCILE_INTERVAL_MS)
@@ -3269,6 +3633,39 @@ class MainWindow(QMainWindow):
                 # 瘦身时放掉了内存里的预览大图；磁盘缓存还在，重新请求一次毫秒级恢复
                 self._last_preview_key = None
                 QTimer.singleShot(0, self._request_preview)
+        self._catch_up_after_standby()
+
+    def _mark_view_stale_for_standby(self) -> None:
+        """托盘待机时被拦下的一次视图刷新：按当前视图记到搜索或概览的脏标记上。"""
+        query = self.search_box.text().strip()
+        if query or self._current_page_key() == "search":
+            self._search_stale = True
+        if not query and getattr(self, "_showing_recent", False):
+            self._dashboard_stale = True
+
+    def _catch_up_after_standby(self) -> None:
+        """唤起瞬间把待机期间攒下的刷新各补一次（搜索请求本身是异步的，不挡首帧）。"""
+        if self._closing:
+            return
+        if getattr(self, "_status_stale", False):
+            self._status_stale = False
+            celebrate = bool(getattr(self, "_pending_index_celebrate", False))
+            self._pending_index_celebrate = False
+            self._refresh_status(celebrate=celebrate)
+        query = self.search_box.text().strip()
+        page = self._current_page_key()
+        if getattr(self, "_search_stale", False) and page == "search" and not self._overlay_active():
+            self._search_stale = False
+            if query:
+                self._run_passive_search()
+            else:
+                dash_force = bool(getattr(self, "_dashboard_stale", False))
+                self._dashboard_stale = False
+                self._show_recent(dashboard_force_refresh=dash_force, recent_force_refresh=True)
+            return
+        if getattr(self, "_dashboard_stale", False) and not query and page in ("", "dashboard"):
+            self._dashboard_stale = False
+            self._show_recent(dashboard_force_refresh=True, recent_force_refresh=True)
 
     def _slim_hidden_memory(self) -> None:
         """隐藏满 90 秒仍没唤起：放掉只为「正在看」服务的内存（磁盘缓存一律不动）。"""
@@ -3668,6 +4065,12 @@ class MainWindow(QMainWindow):
                     self._hot_names.clear()
                     self._push_hot_overlay()
                     self._hot_write_timer.start()  # 空热层 → 撤掉索引文件
+                    if getattr(self, "_doc_coverage_pending", False):
+                        # 全文件模式退避/冷却期内积攒的断档或目录封顶补扫待办在切回仅文档模式时无缝交接
+                        pending_reason = (
+                            getattr(self, "_doc_coverage_pending_reason", "") or "journal_gap"
+                        )
+                        self._arm_doc_coverage_timer_for_due(pending_reason)
         if all_files_changed and not self._index_all_files_enabled:
             # 关闭后一次性清理非内容类型的 filename_only 盘点行（后台线程，单批 DELETE）
             self._purge_inventory_rows()
@@ -3677,6 +4080,32 @@ class MainWindow(QMainWindow):
             else:
                 self._show_recent(recent_force_refresh=True)
             self._refresh_status()
+
+    def _arm_doc_coverage_timer_for_due(
+        self, reason: str, *, honor_cooldown: bool | None = None
+    ) -> None:
+        if honor_cooldown is None:
+            honor_cooldown = reason == "journal_gap"
+        now_wall = time.time()
+        cool_rem = (
+            max(0.0, self._OVERFLOW_RESCAN_MIN_SEC - (now_wall - self._last_full_scan_wall))
+            if honor_cooldown
+            else 0.0
+        )
+        backoff_rem = max(0.0, self._full_scan_backoff_until - now_wall)
+        wait_rem = max(cool_rem, backoff_rem)
+        delay_ms = max(
+            self._FULL_COVERAGE_DELAY_MS,
+            int(wait_rem * 1000) + 50 if wait_rem > 0 else 0,
+        )
+        if self._coverage_scan_timer.isActive() and self._coverage_scan_reason:
+            rem_ms = self._coverage_scan_timer.remainingTime()
+            if honor_cooldown or (0 <= rem_ms <= delay_ms):
+                return
+        self._coverage_scan_roots = list(self._index_roots) if self._index_roots else None
+        self._coverage_scan_reason = reason
+        self._coverage_scan_timer.setInterval(delay_ms)
+        self._coverage_scan_timer.start()
 
     def on_journal_gap(self, root: str, reason: str) -> None:
         """变更流水账断档（离线太久被覆盖等）：补一次低开销对账，太久没全扫才全扫。"""
@@ -3689,11 +4118,31 @@ class MainWindow(QMainWindow):
             return
         _log.info("change journal gap on %s: %s", root, reason)
         self._schedule_known_index_reconcile(self._startup_index_token)
-        if time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC:
+        now_wall = time.time()
+        cool_rem = self._OVERFLOW_RESCAN_MIN_SEC - (now_wall - self._last_full_scan_wall)
+        backoff_rem = self._full_scan_backoff_until - now_wall
+        if cool_rem <= 0:
+            if self._coverage_scan_timer.isActive() and self._coverage_scan_reason:
+                return   # 自动全扫已在倒计时：重复断档不把它往后推
+            if backoff_rem > 0:
+                # 上一轮自动全扫失败：全文件模式下留标记由周期对账定时器补；
+                # 仅文档模式下周期对账定时器未运行，直接按退避到期时刻挂起 _coverage_scan_timer。
+                self._doc_coverage_pending = True
+                if not getattr(self, "_doc_coverage_pending_reason", ""):
+                    self._doc_coverage_pending_reason = "journal_gap"
+                self._inventory_dirs_overflowed = True
+                if not self._index_all_files_enabled:
+                    self._arm_doc_coverage_timer_for_due("journal_gap", honor_cooldown=True)
+                return
             self._schedule_full_coverage_scan(self._index_roots, "journal_gap")
         else:
-            # 冷却期内不立即全扫，但留标记：冷却期满后由对账定时器补跑一次全量校准
+            # 冷却期内不立即全扫，留标记；仅文档模式同样按冷却/退避到期时刻挂起 _coverage_scan_timer
+            self._doc_coverage_pending = True
+            if not getattr(self, "_doc_coverage_pending_reason", ""):
+                self._doc_coverage_pending_reason = "journal_gap"
             self._inventory_dirs_overflowed = True
+            if not self._index_all_files_enabled:
+                self._arm_doc_coverage_timer_for_due("journal_gap", honor_cooldown=True)
 
     def note_inventory_dir_dirty(self, directory: str) -> None:
         """watcher 上报的「有非内容文件变动的目录」入队（主线程槽，必须 O(1)）。"""
@@ -3788,14 +4237,24 @@ class MainWindow(QMainWindow):
 
     def _run_inventory_reconcile(self) -> None:
         """定时把一批脏目录交给后台线程对账（新增登记 + 消失删除）。"""
+        bypass_cooldown = getattr(self, "_doc_coverage_pending_reason", "") in (
+            "live_dirs_capped",
+            "automatic_retry_backoff",
+        )
         if (
-            self._inventory_dirs_overflowed
-            and self._index_all_files_enabled
+            (self._inventory_dirs_overflowed or getattr(self, "_doc_coverage_pending", False))
             and not self._inventory_reconcile_inflight
             and not (self._indexer is not None and self._indexer.isRunning())
-            and time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC
+            and (
+                bypass_cooldown
+                or time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC
+            )
+            and time.time() >= self._full_scan_backoff_until
+            and not (self._coverage_scan_timer.isActive() and self._coverage_scan_reason)
         ):
             self._inventory_dirs_overflowed = False
+            self._doc_coverage_pending = False
+            self._doc_coverage_pending_reason = ""
             self._schedule_full_coverage_scan(
                 self._index_roots, "inventory_live_overflow")
             self._toast("文件变化较多，已安排后台全量校准")
@@ -3842,8 +4301,9 @@ class MainWindow(QMainWindow):
     #: 浏览器缓存这类目录一分钟能 churn 几千个文件，不封顶的话增量层会越滚越大，
     #: 而每轮对账都要把它整份重扫一遍。
     _OVERLAY_MAX_ENTRIES = 200_000
-    #: 全量索引超过这么多条时，不再为取基线整表过一遍（1100 万条 3 个目录要 2.4 秒、持有 GIL）
-    _OVERLAY_BASELINE_MAX_RECORDS = 1_000_000
+    #: 全量索引超过这么多条时，不再为取基线整表过一遍。后端已按目录编号快速过滤，
+    #: 与 NameStore.entries_for_directories 的默认上限保持一致
+    _OVERLAY_BASELINE_MAX_RECORDS = 15_000_000
     #: 目录子项不多时整目录进增量层（改名也能搜到）；大目录只收快照之后新增或改过的
     _OVERLAY_FULL_DIR_MAX = 200
 
@@ -7716,25 +8176,169 @@ class MainWindow(QMainWindow):
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
         task.start()
 
-    def _schedule_known_index_reconcile(self, token: int) -> None:
-        """Reconcile only paths already in the DB; never walk whole drives."""
+    def _schedule_background_fts_verify(self) -> None:
+        if self._closing:
+            return
         conn_path = _sqlite_file_path(self._conn)
         if not conn_path:
-            self._startup_index_check_error = "known_reconcile_no_db_path"
             return
         task = BackgroundTask(
-            lambda conn_path=conn_path, exts=self._enabled_index_exts():
-            _scan_known_index_changes(conn_path, supported_exts=exts),
-            "startup-known-file-reconcile",
+            lambda conn_path=conn_path: db.verify_fts_maps_full(conn_path),
+            "background-fts-map-verify",
         )
         self._bg_tasks.append(task)
-        task.done.connect(
-            lambda payload, token=token: self._on_known_index_reconciled(token, payload)
-        )
         task.finished.connect(
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None
         )
         task.start()
+
+    def _schedule_known_index_reconcile(self, token: int) -> None:
+        """Reconcile only paths already in the DB; never walk whole drives.
+
+        单飞合并：在途时再来的请求只记一笔尾随，结束后最多再补 1 轮。
+        """
+        if getattr(self, "_known_reconcile_inflight", False):
+            self._known_reconcile_pending = True
+            self._known_reconcile_pending_token = token
+            return
+        conn_path = _sqlite_file_path(self._conn)
+        if not conn_path:
+            self._startup_index_check_error = "known_reconcile_no_db_path"
+            return
+        extra_dirs: tuple[str, ...] = ()
+        capped_roots: tuple[str, ...] = ()
+        check_missing = False
+        live_max_pending = (
+            int(getattr(self._live, "_max_pending", self._LIVE_MAX_PENDING))
+            if self._live is not None
+            else self._LIVE_MAX_PENDING
+        )
+        live_pending_fn = getattr(self._live, "pending_count", None) if self._live is not None else None
+        live_pending = int(live_pending_fn()) if callable(live_pending_fn) else 0
+        can_drain_overflow = (
+            self._live is None
+            or live_pending <= max(1, live_max_pending // 2)
+        )
+        extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+        cap_map = getattr(self, "_live_overflow_capped_roots", None)
+        has_overflow_todo = bool(
+            extra_map or cap_map or getattr(self, "_live_overflow_check_missing", False)
+        )
+        if can_drain_overflow:
+            if extra_map:
+                extra_dirs = tuple(extra_map.values())
+                extra_map.clear()
+            if cap_map:
+                capped_roots = tuple(cap_map.values())
+                cap_map.clear()
+            if getattr(self, "_live_overflow_check_missing", False):
+                check_missing = True
+                self._live_overflow_check_missing = False
+        elif has_overflow_todo and self._live is not None:
+            # 队列当前仍高于半数水位：挂上泄压门闩，防止本批待办在队列排空后永久搁置
+            arm_fn = getattr(self._live, "arm_drain_callback", None)
+            if callable(arm_fn):
+                arm_fn()
+        batch_limit = (
+            max(200, live_max_pending // 2)
+            if (extra_dirs or capped_roots or check_missing) else 200
+        )
+        policy_roots = (
+            tuple(self._index_roots)
+            if getattr(self, "_use_policy_roots", False) and self._index_roots
+            else None
+        )
+        explicit_out = tuple(getattr(self, "_explicit_output_roots", ()) or ())
+        use_full_sig = (
+            bool(extra_dirs or capped_roots or check_missing)
+            or _scan_known_index_changes is _ORIG_SCAN_KNOWN_INDEX_CHANGES
+        )
+        self._known_reconcile_inflight = True
+        task = BackgroundTask(
+            (
+                lambda conn_path=conn_path, exts=self._enabled_index_exts(),
+                extra_dirs=extra_dirs, capped_roots=capped_roots,
+                batch_limit=batch_limit, check_missing=check_missing,
+                policy_roots=policy_roots, explicit_out=explicit_out:
+                _scan_known_index_changes(
+                    conn_path, supported_exts=exts,
+                    extra_dirs=extra_dirs, capped_roots=capped_roots,
+                    limit=batch_limit, check_missing=check_missing,
+                    index_roots=policy_roots,
+                    explicit_output_roots=explicit_out,
+                )
+            ) if use_full_sig else (
+                lambda conn_path=conn_path, exts=self._enabled_index_exts():
+                _scan_known_index_changes(conn_path, supported_exts=exts)
+            ),
+            "startup-known-file-reconcile",
+        )
+        self._bg_tasks.append(task)
+        task.done.connect(
+            lambda payload, token=token, extra_dirs=extra_dirs,
+            capped_roots=capped_roots, check_missing=check_missing:
+            self._on_known_index_reconciled(
+                token, payload, extra_dirs=extra_dirs,
+                capped_roots=capped_roots, check_missing=check_missing,
+            )
+        )
+        task.finished.connect(lambda task=task: self._finish_known_index_reconcile(task))
+        task.start()
+
+    def _finish_known_index_reconcile(self, task) -> None:
+        if task in self._bg_tasks:
+            self._bg_tasks.remove(task)
+        self._known_reconcile_inflight = False
+        if self._known_reconcile_pending and not self._closing:
+            self._known_reconcile_pending = False
+            self._schedule_known_index_reconcile(self._known_reconcile_pending_token)
+
+    def _on_live_overflow(self) -> None:
+        """LiveIndexer 积压封顶 / 泄压：溢出的父目录与删除对账合并进单飞对账分波收拢。"""
+        if self._closing:
+            return
+        if self._live is not None:
+            from .live_indexer import fold_capped_overflow_root
+
+            self._live_overflow_check_missing = True
+            take_dirs_fn = getattr(self._live, "take_overflow_dirs", None)
+            dirs, capped = take_dirs_fn() if callable(take_dirs_fn) else ((), False)
+            take_roots_fn = getattr(self._live, "take_overflow_capped_roots", None)
+            capped_roots = take_roots_fn() if callable(take_roots_fn) else ()
+            extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+            if extra_map is None:
+                extra_map = {}
+                self._live_overflow_extra_dirs = extra_map
+            cap_map = getattr(self, "_live_overflow_capped_roots", None)
+            if cap_map is None:
+                cap_map = {}
+                self._live_overflow_capped_roots = cap_map
+            for root in capped_roots:
+                if root == "*":
+                    cap_map["__saturated__"] = "*"
+                else:
+                    fold_capped_overflow_root(cap_map, root)
+            dir_cap = max(1, int(getattr(self._live, "_max_overflow_dirs", 512)))
+            for parent in dirs:
+                key = os.path.normcase(parent)
+                if key not in extra_map:
+                    if len(extra_map) < dir_cap:
+                        extra_map[key] = parent
+                    else:
+                        capped = True
+                        fold_capped_overflow_root(cap_map, parent)
+            if capped:
+                self._inventory_dirs_overflowed = True
+            pending_fn = getattr(self._live, "pending_count", None)
+            pending_now = int(pending_fn()) if callable(pending_fn) else 0
+            max_pending_now = int(getattr(self._live, "_max_pending", self._LIVE_MAX_PENDING))
+            if pending_now > max(1, max_pending_now // 2):
+                arm_fn = getattr(self._live, "arm_drain_callback", None)
+                if callable(arm_fn):
+                    arm_fn()
+                return
+        _log.info("live index queue overflow/drain event; scheduling merged known-file reconcile")
+        self._schedule_known_index_reconcile(self._startup_index_token)
 
     def _schedule_full_coverage_scan(self, roots: list[str] | None, reason: str) -> None:
         """Queue a complete but single-worker scan after the startup interaction burst."""
@@ -7745,6 +8349,11 @@ class MainWindow(QMainWindow):
 
     def _run_scheduled_coverage_scan(self) -> None:
         if self._closing or not self._coverage_scan_reason:
+            return
+        backoff_rem = self._full_scan_backoff_until - time.time()
+        if backoff_rem > 0:
+            self._coverage_scan_timer.setInterval(max(100, int(backoff_rem * 1000) + 50))
+            self._coverage_scan_timer.start()
             return
         index_busy = self._indexer is not None and self._indexer.isRunning()
         user_busy = (
@@ -7759,6 +8368,9 @@ class MainWindow(QMainWindow):
         roots = self._coverage_scan_roots
         self._coverage_scan_roots = None
         self._coverage_scan_reason = ""
+        self._inventory_dirs_overflowed = False
+        self._doc_coverage_pending = False
+        self._doc_coverage_pending_reason = ""
         # One parser worker caps automatic coverage at one CPU core. Manual and
         # first-run scans retain their normal parallelism.
         self._starting_automatic_coverage = True
@@ -7767,12 +8379,64 @@ class MainWindow(QMainWindow):
         finally:
             self._starting_automatic_coverage = False
 
-    def _on_known_index_reconciled(self, token: int, payload: object) -> None:
+    def _restore_live_overflow_todo(
+        self,
+        extra_dirs: tuple[str, ...],
+        check_missing: bool,
+        capped_roots: tuple[str, ...] = (),
+    ) -> None:
+        from .live_indexer import fold_capped_overflow_root
+
+        if check_missing:
+            self._live_overflow_check_missing = True
+        cap_map = getattr(self, "_live_overflow_capped_roots", None)
+        if cap_map is None:
+            cap_map = {}
+            self._live_overflow_capped_roots = cap_map
+        for root in capped_roots:
+            fold_capped_overflow_root(cap_map, root)
+        if extra_dirs:
+            extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+            if extra_map is None:
+                extra_map = {}
+                self._live_overflow_extra_dirs = extra_map
+            dir_cap = max(
+                1,
+                int(getattr(self._live, "_max_overflow_dirs", 512))
+                if self._live is not None
+                else 512,
+            )
+            for parent in extra_dirs:
+                key = os.path.normcase(parent)
+                if key not in extra_map:
+                    if len(extra_map) < dir_cap:
+                        extra_map[key] = parent
+                    else:
+                        self._inventory_dirs_overflowed = True
+                        fold_capped_overflow_root(cap_map, parent)
+
+    def _on_known_index_reconciled(
+        self,
+        token: int,
+        payload: object,
+        *,
+        extra_dirs: tuple[str, ...] = (),
+        capped_roots: tuple[str, ...] = (),
+        check_missing: bool = False,
+    ) -> None:
         if self._closing or token != self._startup_index_token:
             return
         if not isinstance(payload, dict):
             self._startup_index_check_error = "known_reconcile_failed"
+            if extra_dirs or capped_roots or check_missing:
+                # SQLITE_BUSY 等瞬时故障导致对账异常时：恢复溢出目录与删除核查标记并指数退避重试
+                self._restore_live_overflow_todo(extra_dirs, check_missing, capped_roots)
+                failures = min(6, int(getattr(self, "_known_reconcile_failures", 0)) + 1)
+                self._known_reconcile_failures = failures
+                delay_ms = min(5000, 100 * (2 ** (failures - 1)))
+                QTimer.singleShot(delay_ms, self._on_live_overflow)
             return
+        self._known_reconcile_failures = 0
         paths = [p for p in payload.get("paths", []) if isinstance(p, str) and p]
         pending_paths = [
             p for p in payload.get("pending_paths", []) if isinstance(p, str) and p
@@ -7782,6 +8446,32 @@ class MainWindow(QMainWindow):
         self._startup_known_remaining = int(payload.get("remaining", 0) or 0)
         for path in paths:
             self._submit_live_index(path)
+        if self._startup_known_remaining > 0 and (extra_dirs or capped_roots or check_missing):
+            if check_missing:
+                self._live_overflow_check_missing = True
+            if capped_roots:
+                from .live_indexer import fold_capped_overflow_root
+
+                cap_map = getattr(self, "_live_overflow_capped_roots", None)
+                if cap_map is None:
+                    cap_map = {}
+                    self._live_overflow_capped_roots = cap_map
+                for root in capped_roots:
+                    fold_capped_overflow_root(cap_map, root)
+            if self._live is not None:
+                if extra_dirs:
+                    # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
+                    self._live.seed_overflow_dirs(extra_dirs)
+                self._live.arm_drain_callback()
+            else:
+                QTimer.singleShot(20, self._on_live_overflow)
+        elif bool(payload.get("capped_walk_truncated")):
+            # 超大规模目录爆发超出 4096 目录有界展开上限：始终保持用户原有 self._index_roots 不缩小，
+            # 仅受失败退避约束（不受 24h 断档冷却限制），无退避时 30s 内启动补扫。
+            self._doc_coverage_pending = True
+            self._doc_coverage_pending_reason = "live_dirs_capped"
+            self._inventory_dirs_overflowed = True
+            self._arm_doc_coverage_timer_for_due("live_dirs_capped", honor_cooldown=False)
         self._queue_pending_index_resume(pending_paths)
 
     def _queue_pending_index_resume(self, paths: list[str]) -> None:
@@ -7964,8 +8654,13 @@ class MainWindow(QMainWindow):
     def _after_live_index(self) -> None:
         if self._closing:
             return
-        self._live_refresh_pending = True
         self._index_status_cache = None
+        if self._tray_standby:
+            # 托盘待机：不排刷新定时器、不查库刷状态栏，只记脏，唤起时各补一次
+            self._status_stale = True
+            self._mark_view_stale_for_standby()
+            return
+        self._live_refresh_pending = True
         self._live_status_refresh.start()  # 合并 watcher 风暴下的状态 DB 查询
         self._schedule_live_refresh()
 
@@ -7980,6 +8675,12 @@ class MainWindow(QMainWindow):
     def _do_live_refresh(self) -> None:
         """live 索引去抖到点：把风暴期间累积的新文件一次性并入当前视图。"""
         if self._closing:
+            return
+        if self._tray_standby:
+            # 窗口藏在托盘：不重搜、不刷概览、不排重试定时器，记脏等唤起
+            self._mark_view_stale_for_standby()
+            self._live_refresh_pending = False
+            self._live_refresh.stop()
             return
         if self._search_pending_req is not None and self.search_box.text().strip():
             self._live_refresh_after_search = True
@@ -8016,6 +8717,11 @@ class MainWindow(QMainWindow):
         if self._indexer is not None and self._indexer.isRunning():
             self._toast("正在扫描中，请稍候…")
             return False
+        self._current_scan_automatic = bool(getattr(self, "_starting_automatic_coverage", False))
+        if not self._current_scan_automatic:
+            # 用户（或首建）主动发起的扫描不受自动退避限制，并把退避清零
+            self._full_scan_failures = 0
+            self._full_scan_backoff_until = 0.0
         if roots:
             self._index_roots = self._resolve_index_roots(roots)
             self._explicit_output_roots = explicit_project_output_roots(
@@ -8027,6 +8733,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_dirty_inventory_dirs"):
             self._dirty_inventory_dirs.clear()
             self._inventory_dirs_overflowed = False
+            self._doc_coverage_pending = False
+            self._doc_coverage_pending_reason = ""
         # 两个低优先级隔离 worker 是“速度/前台流畅”折中上限；显式传入更大值
         # 也不允许应用把八个解析进程同时压到用户的 PowerPoint 上。
         worker_count = max(1, min(2, int(workers))) if workers is not None else 2
@@ -8211,6 +8919,26 @@ class MainWindow(QMainWindow):
         cancelled = bool(int((summary or {}).get("cancelled", 0) or 0))
         if not error and not cancelled:
             self._last_full_scan_wall = time.time()
+            self._full_scan_failures = 0
+            self._full_scan_backoff_until = 0.0
+        else:
+            # 失败或中途取消：不更新上次全扫时间，同时按指数退避推迟下一次「自动」全扫，
+            # 否则溢出标记仍在时对账定时器会每 15 秒重排一次全盘扫描
+            self._full_scan_failures = int(getattr(self, "_full_scan_failures", 0)) + 1
+            backoff = min(
+                self._FULL_SCAN_BACKOFF_MAX_SEC,
+                self._FULL_SCAN_BACKOFF_BASE_SEC * (2 ** (self._full_scan_failures - 1)),
+            )
+            self._full_scan_backoff_until = time.time() + backoff
+            if error and getattr(self, "_current_scan_automatic", False):
+                # 自动补漏全扫失败：保留补漏标记（或非全文件模式下按退避定时重排），仅等退避不等 24h 冷却
+                self._doc_coverage_pending = True
+                self._doc_coverage_pending_reason = "automatic_retry_backoff"
+                self._inventory_dirs_overflowed = True
+                if not self._index_all_files_enabled:
+                    self._arm_doc_coverage_timer_for_due(
+                        "automatic_retry_backoff", honor_cooldown=False
+                    )
         if error or cancelled:
             self.index_bar.hide()
             self.index_phase_label.hide()
@@ -8262,6 +8990,14 @@ class MainWindow(QMainWindow):
         celebrate = not getattr(self, "_index_celebrated", False)
         if celebrate:
             self._index_celebrated = True
+        if getattr(self, "_tray_standby", False):
+            # 托盘待机：不在隐藏态查库刷状态栏或重建最近/概览卡片，唤起时补刷
+            self._status_stale = True
+            self._dashboard_stale = True
+            if celebrate:
+                self._pending_index_celebrate = True
+            self._mark_view_stale_for_standby()
+            return
         self._refresh_status(summary, celebrate=celebrate)
         if self.search_box.text().strip():
             self._after_live_index()
@@ -8319,6 +9055,10 @@ class MainWindow(QMainWindow):
         return stats
 
     def _refresh_status(self, summary: dict | None = None, *, celebrate: bool = False) -> None:
+        if summary is None and not celebrate and getattr(self, "_tray_standby", False):
+            # 托盘待机：状态栏没人看，不为它查库；唤起时补一次
+            self._status_stale = True
+            return
         payload_summary = dict(summary or {}) if summary else None
         if (
             payload_summary is None

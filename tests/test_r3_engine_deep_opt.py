@@ -36,11 +36,11 @@ def test_inventory_policy_and_explicit_roots(tmp_path, monkeypatch):
     config.set_version_vault_dir(str(vault))
     roots = [str(tmp_path), str(hidden), str(vault)]
     assert set(scanner.iter_ppt_files(roots, inventory_all=True)) == {
-        paths[0], paths[5], paths[6],
+        paths[0], paths[5],
     }
     handler = watcher._Handler(lambda _: None, roots=roots)
     assert {path for path in paths if not handler.skip_path(str(path))} == {
-        paths[0], paths[5], paths[6],
+        paths[0], paths[5],
     }
 
 

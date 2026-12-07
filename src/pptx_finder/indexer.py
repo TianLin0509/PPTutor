@@ -15,6 +15,7 @@ import logging
 import hashlib
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import (
@@ -350,13 +351,9 @@ def _write_filename_only_batch(conn: sqlite3.Connection, rows: list[tuple]) -> i
     delete_ids = sorted(
         {int(fid) for path, fid in ids.items() if path in pre_existing}
     )
-    conn.executemany(
-        "DELETE FROM file_names_fts WHERE file_id=?",
-        [(fid,) for fid in delete_ids],
-    )
-    conn.executemany(
-        "INSERT INTO file_names_fts(content,file_id) VALUES(?,?)", fts_rows,
-    )
+    db.delete_filename_fts_rows(conn, delete_ids)
+    db.insert_filename_fts_rows(conn, fts_rows)
+    db.delete_meta(conn, "filename_only_fts_kept_exts")
     return len(fts_rows)
 
 
@@ -372,17 +369,20 @@ def purge_non_content_filename_only(
         for e in (content_exts if content_exts is not None else SUPPORTED_EXTS)
     )
     qmarks = ",".join("?" * len(keep))
-    conn.execute(
-        "DELETE FROM file_names_fts WHERE file_id IN ("
-        "SELECT id FROM files WHERE status='filename_only' "
-        f"AND lower(ext) NOT IN ({qmarks}))",
-        keep,
+    pages_already_unverified = (
+        db.meta_value(conn, "pages_fts_map_unverified", "") == "1"
     )
+    db.delete_non_content_filename_fts(conn, keep)
     cur = conn.execute(
         "DELETE FROM files WHERE status='filename_only' "
         f"AND lower(ext) NOT IN ({qmarks})",
         keep,
     )
+    db.delete_meta(conn, "filename_only_fts_kept_exts")
+    if pages_already_unverified:
+        db.mark_fts_maps_verified(conn, "file_names_fts")
+    else:
+        db.mark_fts_maps_verified(conn)
     conn.commit()
     return int(cur.rowcount or 0)
 
@@ -1176,6 +1176,13 @@ class _ScanSeen:
         return self.count
 
 
+_LIVE_BUSY_THREAD_LOCAL = threading.local()
+
+
+def set_propagate_sqlite_busy(enabled: bool) -> None:
+    _LIVE_BUSY_THREAD_LOCAL.enabled = bool(enabled)
+
+
 def index_single(
     conn: sqlite3.Connection,
     path: str,
@@ -1184,6 +1191,7 @@ def index_single(
     compute_content_hash: bool = True,
     explicit_output_roots: tuple[str, ...] | list[str] = (),
     index_all_files: bool = False,
+    _raise_on_busy: bool = False,
 ) -> bool:
     """实时增量：索引单个文件（watcher 捕获到新建/改存时调用）。
 
@@ -1263,10 +1271,24 @@ def index_single(
         conn.commit()
         return True
     except Exception as e:  # noqa: BLE001
+        is_busy = isinstance(e, sqlite3.OperationalError) and (
+            "locked" in str(e).lower() or "busy" in str(e).lower()
+        )
+        if is_busy:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            if _raise_on_busy or getattr(_LIVE_BUSY_THREAD_LOCAL, "enabled", False):
+                raise
         log.warning("index_single failed %s: %s", path, e)
         try:
             _mark_index_failure(conn, p, e)
             conn.commit()
         except Exception:  # noqa: BLE001
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
             log.debug("failed to persist live index error %s", path, exc_info=True)
         return False
