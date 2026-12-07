@@ -1064,6 +1064,26 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         win._full_scan_backoff_until = time.time() - 1.0
         win._run_scheduled_coverage_scan()
         assert len(started_scans) == 1
+
+        # 5) 全文件模式退避期收到断档后，期满前关闭「索引所有文件」：补扫待办无缝交接给 _coverage_scan_timer
+        monkeypatch.setattr(win, "_purge_inventory_rows", lambda: None)
+        win._coverage_scan_timer.stop()
+        win._coverage_scan_reason = ""
+        win._doc_coverage_pending = False
+        win._index_all_files_enabled = True
+        win._inventory_reconcile_timer.start()
+        win._last_full_scan_wall = 0.0
+        win._full_scan_backoff_until = time.time() + 60.0
+        win.on_journal_gap("D:\\", "usn_gap_before_toggle_off")
+        assert win._doc_coverage_pending is True
+        assert win._coverage_scan_timer.isActive() is False
+        win.apply_feature_flags(index_all_files_enabled=False)
+        assert win._index_all_files_enabled is False
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "journal_gap"
+        win._full_scan_backoff_until = time.time() - 1.0
+        win._run_scheduled_coverage_scan()
+        assert len(started_scans) == 2
     finally:
         win._coverage_scan_timer.stop()
         conn.close()

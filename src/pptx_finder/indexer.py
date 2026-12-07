@@ -369,6 +369,9 @@ def purge_non_content_filename_only(
         for e in (content_exts if content_exts is not None else SUPPORTED_EXTS)
     )
     qmarks = ",".join("?" * len(keep))
+    pages_already_unverified = (
+        db.meta_value(conn, "pages_fts_map_unverified", "") == "1"
+    )
     db.delete_non_content_filename_fts(conn, keep)
     cur = conn.execute(
         "DELETE FROM files WHERE status='filename_only' "
@@ -376,7 +379,10 @@ def purge_non_content_filename_only(
         keep,
     )
     db.delete_meta(conn, "filename_only_fts_kept_exts")
-    db.mark_fts_maps_verified(conn)
+    if pages_already_unverified:
+        db.mark_fts_maps_verified(conn, "file_names_fts")
+    else:
+        db.mark_fts_maps_verified(conn)
     conn.commit()
     return int(cur.rowcount or 0)
 

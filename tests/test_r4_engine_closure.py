@@ -781,3 +781,30 @@ def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, 
         kept = {store.entry(i)[0] for i in range(store.count)}
     assert offline_orphan in kept
     assert str(d_live) in kept
+
+    # 在线卷路径若遇到 PermissionError，lstat 不将其误判为已删除文件
+    perm_file = tmp_path / "perm_denied_deck.pptx"
+    perm_file.write_bytes(b"ppt")
+    ob2 = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob2.add(str(perm_file), 100, 10)
+        ob2.add(str(d_live), 100, 10)
+        ob2.write(kind=namestore.OVERLAY)
+    finally:
+        ob2.close()
+
+    real_lstat = os.lstat
+
+    def perm_lstat(p, *a, **kw):
+        if "perm_denied_deck.pptx" in str(p):
+            raise PermissionError(13, "Access is denied", str(p))
+        return real_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", perm_lstat)
+    res2 = inventory_overlay.reconcile_overlay((str(dirty_dir),), (), max_entries=2)
+    assert res2["overflowed"] is True
+    assert res2["evicted_uncovered"] == 0
+    with namestore.open_store(namestore.OVERLAY) as store2:
+        kept2 = {store2.entry(i)[0] for i in range(store2.count)}
+    assert str(perm_file) in kept2
+    assert str(d_live) in kept2

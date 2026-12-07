@@ -281,8 +281,13 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             if not mounted:
                                 # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
                                 continue
-                        if not os.path.lexists(ext_path(p)):
+                        try:
+                            os.lstat(ext_path(p))
+                        except FileNotFoundError:
                             drop_positions.add(pos)
+                        except OSError:
+                            # PermissionError / 共享冲突 / 瞬时 IO 异常绝不当成已删除文件静默淘汰
+                            continue
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)
                     net_new_keys = [
