@@ -273,12 +273,13 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                         covered_positions.add(pos)
                                         if len(drop_positions) < need_drop:
                                             drop_positions.add(pos)
-                stat_limit = 0
+                protected_positions: set[int] = set()
                 if len(drop_positions) < need_drop:
-                    stat_limit = min(len(eligible), max(need_drop * 8, 2048), 8192)
+                    lstat_budget = 8192
+                    lstat_calls = 0
                     mounted_drives: dict[str, bool] = {}
-                    for pos in range(stat_limit):
-                        if len(drop_positions) >= need_drop:
+                    for pos in range(len(eligible)):
+                        if len(drop_positions) >= need_drop or lstat_calls >= lstat_budget:
                             break
                         if pos in drop_positions:
                             continue
@@ -287,6 +288,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             p = previous.entry(eligible[pos])[0]
                             cached_paths[pos] = p
                         if p.startswith("\\\\"):
+                            protected_positions.add(pos)
                             continue
                         drive, _ = os.path.splitdrive(p)
                         if drive:
@@ -300,7 +302,9 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                 mounted_drives[dkey] = mounted
                             if not mounted:
                                 # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
+                                protected_positions.add(pos)
                                 continue
+                        lstat_calls += 1
                         try:
                             os.lstat(ext_path(p))
                         except (FileNotFoundError, ValueError):
@@ -309,7 +313,10 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             # WinError 123 无效文件名可直接淘汰；PermissionError / 共享锁等保留不误删
                             if getattr(exc, "winerror", None) == 123:
                                 drop_positions.add(pos)
-                            continue
+                            else:
+                                protected_positions.add(pos)
+                        else:
+                            protected_positions.add(pos)
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)
                     net_new_keys = [
@@ -324,16 +331,21 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         need_drop -= trimmed
                 evicted_uncovered = 0
                 if len(drop_positions) < need_drop:
-                    for pos in range(len(eligible)):
+                    # 优先淘汰尚未经 lstat 证实存在的未探测槽位（保守计入 evicted_uncovered 触发后台校准），
+                    # 绝不先淘汰已被 lstat 证实存活或受离线/权限保护的条目；仅当未探测槽位耗尽后才回退至 protected_positions。
+                    for prefer_unprotected in (True, False):
                         if len(drop_positions) >= need_drop:
                             break
-                        if pos in drop_positions:
-                            continue
-                        drop_positions.add(pos)
-                        if pos not in covered_positions:
-                            # pos < stat_limit 且未在步骤 2 被判定死亡 → 已知存活，无需再次 lexists；
-                            # pos >= stat_limit 超出有界 stat 预算 → 保守按存活孤本记数，防止 20 万次磁盘 stat。
-                            evicted_uncovered += 1
+                        for pos in range(len(eligible)):
+                            if len(drop_positions) >= need_drop:
+                                break
+                            if pos in drop_positions:
+                                continue
+                            if prefer_unprotected and pos in protected_positions:
+                                continue
+                            drop_positions.add(pos)
+                            if pos not in covered_positions:
+                                evicted_uncovered += 1
                 del cached_paths
                 totals["evicted"] = len(drop_positions)
                 totals["evicted_uncovered"] = evicted_uncovered

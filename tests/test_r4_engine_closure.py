@@ -871,3 +871,45 @@ def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, 
         kept3 = {store3.entry(i)[0] for i in range(store3.count)}
     assert str(same_dirty_old) in kept3
     assert str(d_live) in kept3
+    monkeypatch.setattr(os, "scandir", real_scandir)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    # 2049 槽满：前 2048 条存活、第 2049 条（队尾）已删除，新增 1 条热记录时，
+    # lstat 在 8192 预算内找到队尾死项并淘汰，2048 条旧存活文件 + 1 条新热记录 100% 保留
+    cap_2049 = 2049
+    live_first = tmp_path / "live_head_2049.pptx"
+    live_first.write_bytes(b"ppt")
+    hot_new = tmp_path / "hot_new_2049.pptx"
+    hot_new.write_bytes(b"ppt")
+    dead_tail = str(tmp_path / "dead_tail_2049.pptx")
+    live_virtual_prefix = str(tmp_path / "v_alive_")
+    ob4 = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob4.add(str(live_first), 100, 10)
+        for idx in range(1, cap_2049 - 1):
+            ob4.add(f"{live_virtual_prefix}{idx}.pptx", 100, 10)
+        ob4.add(dead_tail, 100, 10)
+        ob4.write(kind=namestore.OVERLAY)
+    finally:
+        ob4.close()
+
+    fake_st = live_first.stat()
+
+    def virtual_lstat(p, *a, **kw):
+        sp = str(p)
+        if "v_alive_" in sp:
+            return fake_st
+        return real_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", virtual_lstat)
+    hot_batch = ((os.path.normcase(str(hot_new)), str(hot_new), 1),)
+    res4 = inventory_overlay.reconcile_overlay((), hot_batch, max_entries=cap_2049)
+    assert res4["evicted"] == 1
+    assert res4["evicted_uncovered"] == 0
+    assert res4["overflowed"] is False
+    with namestore.open_store(namestore.OVERLAY) as store4:
+        kept4 = {store4.entry(i)[0] for i in range(store4.count)}
+    assert len(kept4) == cap_2049
+    assert str(live_first) in kept4
+    assert str(hot_new) in kept4
+    assert dead_tail not in kept4
