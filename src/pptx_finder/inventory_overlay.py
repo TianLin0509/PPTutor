@@ -11,6 +11,7 @@ from array import array
 from itertools import chain, islice
 
 from . import hot_names, namestore
+from .config import ext_path
 from .path_policy import IndexPathPolicy, is_temporary_file
 
 log = logging.getLogger(__name__)
@@ -105,7 +106,8 @@ def unchanged_overlay(dirs, hot, *, baseline, snapshot_at, full_dir_max, policy=
         if prior != expected:
             return None
         return {"added": 0, "dirs": checked, "entries": previous.count,
-                "overflowed": False, "evicted": 0, "hot_folded": folded, "unchanged": True}
+                "overflowed": False, "evicted": 0, "evicted_uncovered": 0,
+                "hot_folded": folded, "unchanged": True}
     finally:
         previous.close()
 
@@ -122,7 +124,10 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
     policy = IndexPathPolicy(index_roots) if index_roots else None
     if policy is not None:
         dirs = tuple(d for d in dirs if not policy.skip(d, is_dir=True))
-    totals = {"added": 0, "dirs": 0, "overflowed": False, "evicted": 0, "hot_folded": []}
+    totals = {
+        "added": 0, "dirs": 0, "overflowed": False,
+        "evicted": 0, "evicted_uncovered": 0, "hot_folded": [],
+    }
     builder = None
     previous = None
     try:
@@ -196,10 +201,60 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                 seen.add(key)
                 eligible.append(i)
             del seen
-            totals["evicted"] = max(0, len(eligible) - remaining)
-            for i in islice(eligible, totals["evicted"], None):
-                path, _name, size, mtime, is_dir = previous.entry(i)
-                builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
+            need_evict = max(0, len(eligible) - remaining)
+            totals["evicted"] = need_evict
+            if need_evict == 0:
+                for i in eligible:
+                    path, _name, size, mtime, is_dir = previous.entry(i)
+                    builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
+            else:
+                # 优先在最老窗口内淘汰「主索引已有记录」或「磁盘已不存在」的条目，
+                # 避免满载 FIFO 把仅存在于增量层的存活文件直接挤丢；若窗口内全是
+                # 未入主索引的存活文件而被迫淘汰，则标记 overflowed 让后台低优压缩进主索引。
+                probe_len = min(len(eligible), max(need_evict * 8, 1024), 8192)
+                probe_paths = [previous.entry(eligible[pos])[0] for pos in range(probe_len)]
+                covered_in_main: set[str] = set()
+                if header is not None and header[0] <= baseline_max_records and probe_paths:
+                    probe_dirs = {
+                        d for d in (os.path.dirname(p) for p in probe_paths) if d
+                    }
+                    if probe_dirs:
+                        main = namestore.open_store(namestore.MAIN)
+                        if main is not None:
+                            with main:
+                                covered_in_main = set(main.entries_for_directories(probe_dirs))
+                drop_positions: set[int] = set()
+                for pos, p in enumerate(probe_paths):
+                    if len(drop_positions) >= need_evict:
+                        break
+                    key = os.path.normcase(p)
+                    if key in covered_in_main or not os.path.lexists(ext_path(p)):
+                        drop_positions.add(pos)
+                evicted_uncovered = 0
+                if len(drop_positions) < need_evict:
+                    for pos in range(len(eligible)):
+                        if len(drop_positions) >= need_evict:
+                            break
+                        if pos in drop_positions:
+                            continue
+                        p = probe_paths[pos] if pos < probe_len else previous.entry(eligible[pos])[0]
+                        drop_positions.add(pos)
+                        if os.path.normcase(p) not in covered_in_main and os.path.lexists(
+                            ext_path(p)
+                        ):
+                            evicted_uncovered += 1
+                totals["evicted_uncovered"] = evicted_uncovered
+                if evicted_uncovered > 0:
+                    totals["overflowed"] = True
+                log.info(
+                    "overlay evicted %d entries (%d uncovered; overflowed=%s)",
+                    need_evict, evicted_uncovered, totals["overflowed"],
+                )
+                for pos, i in enumerate(eligible):
+                    if pos in drop_positions:
+                        continue
+                    path, _name, size, mtime, is_dir = previous.entry(i)
+                    builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
         for path, size, mtime, is_dir in latest.values():
             if is_dir:
                 builder.add_dir(path, mtime)

@@ -148,8 +148,10 @@ EXCLUDE_RUNTIME_PATHS = (
 REPO_DOCUMENT_EXTS = frozenset({
     ".pptx", ".ppt", ".pps", ".ppsx", ".pot", ".potx", ".pptm", ".ppsm", ".potm",
     ".docx", ".doc", ".docm", ".dot", ".dotx", ".xlsx", ".xls", ".xlsm", ".xlsb",
-    ".csv", ".tsv", ".ods", ".odp", ".odt", ".pdf", ".md", ".markdown", ".mdc",
-    ".txt", ".rtf", ".html", ".htm", ".mhtml", ".epub", ".xmind", ".mmap", ".drawio",
+    ".csv", ".tsv", ".ods", ".odp", ".odt", ".wps", ".et", ".dps", ".ofd",
+    ".pdf", ".md", ".markdown", ".mdc", ".txt", ".rtf", ".html", ".htm", ".mhtml",
+    ".epub", ".xmind", ".mmap", ".drawio", ".vsdx", ".vsd", ".mpp", ".one",
+    ".msg", ".eml", ".dwg", ".dxf", ".psd", ".ai", ".ipynb",
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".bmp", ".tif", ".tiff", ".webp", ".ico",
     ".heic", ".avif", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav",
     ".m4a", ".aac", ".flac", ".ogg", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz",

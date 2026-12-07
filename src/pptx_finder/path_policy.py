@@ -30,6 +30,11 @@ _WECHAT_NON_ACCOUNTS = {
     "applet", "wmpf", "radium",
 }
 _WECHAT_TRANSFER_PARENTS = {"msg", "filestorage"}
+_WECHAT_ATTACH_PARENTS = {("msg", "attach"), ("filestorage", "msgattach")}
+_WECHAT_ATTACH_SKIP_DIRS = {
+    "img", "image", "images", "thumb", "thum", "video", "v", "voice",
+    "customemotion", "temp", "cache", "general",
+}
 
 _known_project_roots: OrderedDict[str, tuple[bool, float]] = OrderedDict()
 _git_roots: OrderedDict[str, tuple[str, float]] = OrderedDict()
@@ -60,6 +65,15 @@ def _wechat_subpath(directory: str) -> list[str] | None:
     return None
 
 
+def _is_year_month_dir(segment: str) -> bool:
+    return (
+        len(segment) == 7
+        and segment[4] == "-"
+        and segment[:4].isdigit()
+        and segment[5:].isdigit()
+    )
+
+
 def _wechat_directory_allowed(parts: list[str]) -> bool:
     if not parts:
         return True
@@ -69,7 +83,50 @@ def _wechat_directory_allowed(parts: list[str]) -> bool:
         return True
     if parts[1] not in _WECHAT_TRANSFER_PARENTS:
         return False
-    return len(parts) == 2 or parts[2] == "file"
+    if len(parts) == 2 or parts[2] == "file":
+        return True
+    if (parts[1], parts[2]) not in _WECHAT_ATTACH_PARENTS:
+        return False
+    tail = parts[3:]
+    if any(seg in _WECHAT_ATTACH_SKIP_DIRS for seg in tail):
+        return False
+    # 微信 4.0 合并转发聊天记录中的附件落地在 msg/attach/<hash>/<YYYY-MM>/Rec/<id>/F/<n>/...
+    # （旧版或无月份层可能落在 .../Rec/<id>/F/... 或 FileStorage/MsgAttach/<hash>/File/...）。
+    # 立即剪掉 Img/Thumb/Video 等海量缩略图目录，只允许向 Rec/.../F 或 File 下探。
+    if len(tail) <= 1:
+        return True
+    if tail[1] == "file":
+        return True
+    if tail[1] == "rec":
+        return len(tail) <= 3 or tail[3] in ("f", "file")
+    if _is_year_month_dir(tail[1]):
+        if len(tail) == 2:
+            return True
+        if tail[2] == "file":
+            return True
+        if tail[2] == "rec":
+            return len(tail) <= 4 or tail[4] in ("f", "file")
+    return False
+
+
+def _wechat_files_allowed(parts: list[str]) -> bool:
+    if len(parts) < 3 or not _wechat_directory_allowed(parts):
+        return False
+    if parts[2] == "file":
+        return True
+    if (parts[1], parts[2]) not in _WECHAT_ATTACH_PARENTS:
+        return False
+    tail = parts[3:]
+    if len(tail) >= 2 and tail[1] == "file":
+        return True
+    if len(tail) >= 4 and tail[1] == "rec" and tail[3] in ("f", "file"):
+        return True
+    if len(tail) >= 3 and _is_year_month_dir(tail[1]):
+        if tail[2] == "file":
+            return True
+        if len(tail) >= 5 and tail[2] == "rec" and tail[4] in ("f", "file"):
+            return True
+    return False
 
 
 class IndexPathPolicy:
@@ -100,7 +157,7 @@ class IndexPathPolicy:
         self._wechat_roots = tuple(
             root for root in self._explicit_roots
             if (parts := _wechat_subpath(root)) is not None
-            and not _wechat_directory_allowed(parts)
+            and not _wechat_files_allowed(parts)
         )
         self._vault_root = ""
         self._vault_revision = -1
@@ -196,9 +253,11 @@ class IndexPathPolicy:
     def file_extensions(self, directory: str, *, check_project: bool = True) -> frozenset[str] | None:
         """Allowed child-file extensions in an admitted normalized directory."""
         wechat = _wechat_subpath(directory)
-        if (wechat is not None and (len(wechat) < 3 or not _wechat_directory_allowed(wechat))
-                and not any(_under_normalized(directory, r) for r in self._wechat_roots)):
-            return frozenset()
+        if wechat is not None and not any(_under_normalized(directory, r) for r in self._wechat_roots):
+            if not _wechat_files_allowed(wechat):
+                return frozenset()
+            if (wechat[1], wechat[2]) in _WECHAT_ATTACH_PARENTS:
+                return config.REPO_DOCUMENT_EXTS
         if check_project:
             git_root = _containing_git_root(directory)
             if git_root and not any(_under_normalized(r, git_root) and _under_normalized(directory, r)

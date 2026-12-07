@@ -311,12 +311,23 @@ def _backend_is_initialized(manager) -> bool:
         return False
 
 
+def _volume_root_mounted(path: str) -> bool:
+    drive, _ = os.path.splitdrive(path)
+    if not drive:
+        return True
+    try:
+        return os.path.isdir(drive + os.sep)
+    except OSError:
+        return False
+
+
 def _scan_known_index_changes(
     conn_path: str,
     *,
     limit: int = 200,
     supported_exts: tuple[str, ...] | set[str] | None = None,
     extra_dirs: tuple[str, ...] | set[str] | None = None,
+    check_missing: bool = False,
 ) -> dict:
     """Cheap startup reconciliation that never walks the disks.
 
@@ -328,6 +339,7 @@ def _scan_known_index_changes(
     now = time.time()
     candidates: list[str] = []
     pending_paths: list[str] = []
+    mounted_cache: dict[str, bool] = {}
     try:
         allowed_exts = {
             ext.lower()
@@ -354,10 +366,16 @@ def _scan_known_index_changes(
             try:
                 stat = os.stat(ext_path(path))
             except FileNotFoundError:
-                # A missing path is ambiguous at startup: the file may be on a
-                # detached/remapped drive. Live watcher deletes are definitive;
-                # startup reconciliation deliberately preserves the searchable
-                # row until the user runs a full rescan.
+                # 冷启动时整盘/U 盘未挂载不能当成删除；但运行期 LiveIndexer 队列满载
+                # 丢弃过事件后，所在盘符在线而文件消失就是真实删除，交给 index_single 清理。
+                if check_missing:
+                    drive_key = os.path.normcase(os.path.splitdrive(path)[0])
+                    mounted = mounted_cache.get(drive_key)
+                    if mounted is None:
+                        mounted = _volume_root_mounted(path)
+                        mounted_cache[drive_key] = mounted
+                    if mounted:
+                        candidates.append(path)
                 continue
             except OSError:
                 # Offline/cloud drives can make stat fail transiently. Treating
@@ -387,11 +405,17 @@ def _scan_known_index_changes(
         # Discover offline-created siblings without recursing across disks.
         # This covers normal "saved a new deck next to existing work" while
         # keeping the daily check proportional to known folders.
+        cap = max(1, int(limit))
+        new_scan_budget = max(cap * 2, 4096)
+        scan_truncated = False
         folders_checked = 0
         new_paths = 0
         for directory in sorted(known_dirs, key=str.casefold):
             if not directory:
                 continue
+            if new_paths >= new_scan_budget:
+                scan_truncated = True
+                break
             try:
                 entries = os.scandir(ext_path(directory))
             except OSError:
@@ -413,9 +437,11 @@ def _scan_known_index_changes(
                     candidates.append(path)
                     known_paths.add(os.path.normcase(path))
                     new_paths += 1
+                    if new_paths >= new_scan_budget:
+                        scan_truncated = True
+                        break
 
         ordered = sorted(set(candidates), key=str.casefold)
-        cap = max(1, int(limit))
         cursor = db.meta_value(conn, db.META_KNOWN_RECONCILE_CURSOR, "")
         start = 0
         if cursor and ordered:
@@ -429,7 +455,7 @@ def _scan_known_index_changes(
                 )
         rotated = ordered[start:] + ordered[:start]
         selected = rotated[:cap]
-        remaining = max(0, len(ordered) - len(selected))
+        remaining = max(0, len(ordered) - len(selected)) + (1 if scan_truncated else 0)
         # Advance the freshness marker only after a clean pass. When changes
         # are merely queued, keep it stale so a quick shutdown cannot lose
         # those paths for the next 24 hours.
@@ -2762,6 +2788,14 @@ class MainWindow(QMainWindow):
             # 离开期间攒下的后台变更或被作废的清空防抖：回到搜索页这一刻补一次
             self._search_stale = False
             self._run_passive_search()
+        if (
+            key == "dashboard"
+            and getattr(self, "_dashboard_stale", False)
+            and not getattr(self, "_tray_standby", False)
+            and not getattr(self, "_closing", False)
+        ):
+            self._dashboard_stale = False
+            self._show_recent(dashboard_force_refresh=True, recent_force_refresh=True)
         if key == "health":
             win = self._health_page_win
             if win is not None:
@@ -3328,16 +3362,19 @@ class MainWindow(QMainWindow):
             return
         if getattr(self, "_status_stale", False):
             self._status_stale = False
-            self._refresh_status()
+            celebrate = bool(getattr(self, "_pending_index_celebrate", False))
+            self._pending_index_celebrate = False
+            self._refresh_status(celebrate=celebrate)
         query = self.search_box.text().strip()
         page = self._current_page_key()
         if getattr(self, "_search_stale", False) and page == "search" and not self._overlay_active():
             self._search_stale = False
-            self._dashboard_stale = False
             if query:
                 self._run_passive_search()
             else:
-                self._show_recent(recent_force_refresh=True)
+                dash_force = bool(getattr(self, "_dashboard_stale", False))
+                self._dashboard_stale = False
+                self._show_recent(dashboard_force_refresh=dash_force, recent_force_refresh=True)
             return
         if getattr(self, "_dashboard_stale", False) and not query and page in ("", "dashboard"):
             self._dashboard_stale = False
@@ -7812,27 +7849,34 @@ class MainWindow(QMainWindow):
             self._startup_index_check_error = "known_reconcile_no_db_path"
             return
         extra_dirs: tuple[str, ...] = ()
-        extra_map = getattr(self, "_live_overflow_extra_dirs", None)
-        if extra_map and (
+        check_missing = False
+        can_drain_overflow = (
             self._live is None
             or self._live.pending_count() <= max(1, self._live._max_pending // 2)
-        ):
-            extra_dirs = tuple(extra_map.values())
-            extra_map.clear()
+        )
+        extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+        if can_drain_overflow:
+            if extra_map:
+                extra_dirs = tuple(extra_map.values())
+                extra_map.clear()
+            if getattr(self, "_live_overflow_check_missing", False):
+                check_missing = True
+                self._live_overflow_check_missing = False
         batch_limit = (
             max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
-            if extra_dirs else 200
+            if (extra_dirs or check_missing) else 200
         )
         self._known_reconcile_inflight = True
         task = BackgroundTask(
             (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts(),
-                extra_dirs=extra_dirs, batch_limit=batch_limit:
+                extra_dirs=extra_dirs, batch_limit=batch_limit, check_missing=check_missing:
                 _scan_known_index_changes(
                     conn_path, supported_exts=exts,
                     extra_dirs=extra_dirs, limit=batch_limit,
+                    check_missing=check_missing,
                 )
-            ) if extra_dirs else (
+            ) if (extra_dirs or check_missing) else (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts():
                 _scan_known_index_changes(conn_path, supported_exts=exts)
             ),
@@ -7840,8 +7884,10 @@ class MainWindow(QMainWindow):
         )
         self._bg_tasks.append(task)
         task.done.connect(
-            lambda payload, token=token, extra_dirs=extra_dirs:
-            self._on_known_index_reconciled(token, payload, extra_dirs=extra_dirs)
+            lambda payload, token=token, extra_dirs=extra_dirs, check_missing=check_missing:
+            self._on_known_index_reconciled(
+                token, payload, extra_dirs=extra_dirs, check_missing=check_missing
+            )
         )
         task.finished.connect(lambda task=task: self._finish_known_index_reconcile(task))
         task.start()
@@ -7855,10 +7901,11 @@ class MainWindow(QMainWindow):
             self._schedule_known_index_reconcile(self._known_reconcile_pending_token)
 
     def _on_live_overflow(self) -> None:
-        """LiveIndexer 积压封顶 / 泄压：溢出的父目录合并进单飞已知文件对账分波收拢。"""
+        """LiveIndexer 积压封顶 / 泄压：溢出的父目录与删除对账合并进单飞对账分波收拢。"""
         if self._closing:
             return
         if self._live is not None:
+            self._live_overflow_check_missing = True
             dirs, capped = self._live.take_overflow_dirs()
             extra_map = getattr(self, "_live_overflow_extra_dirs", None)
             if extra_map is None:
@@ -7908,7 +7955,12 @@ class MainWindow(QMainWindow):
             self._starting_automatic_coverage = False
 
     def _on_known_index_reconciled(
-        self, token: int, payload: object, *, extra_dirs: tuple[str, ...] = ()
+        self,
+        token: int,
+        payload: object,
+        *,
+        extra_dirs: tuple[str, ...] = (),
+        check_missing: bool = False,
     ) -> None:
         if self._closing or token != self._startup_index_token:
             return
@@ -7924,9 +7976,14 @@ class MainWindow(QMainWindow):
         self._startup_known_remaining = int(payload.get("remaining", 0) or 0)
         for path in paths:
             self._submit_live_index(path)
-        if self._startup_known_remaining > 0 and extra_dirs and self._live is not None:
-            # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
-            self._live.seed_overflow_dirs(extra_dirs)
+        if self._startup_known_remaining > 0 and (extra_dirs or check_missing):
+            if check_missing:
+                self._live_overflow_check_missing = True
+            if extra_dirs and self._live is not None:
+                # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
+                self._live.seed_overflow_dirs(extra_dirs)
+            elif self._live is None or self._live.pending_count() == 0:
+                QTimer.singleShot(20, self._on_live_overflow)
         self._queue_pending_index_resume(pending_paths)
 
     def _queue_pending_index_resume(self, paths: list[str]) -> None:
@@ -8383,6 +8440,16 @@ class MainWindow(QMainWindow):
                 self._FULL_SCAN_BACKOFF_BASE_SEC * (2 ** (self._full_scan_failures - 1)),
             )
             self._full_scan_backoff_until = time.time() + backoff
+            if error and getattr(self, "_current_scan_automatic", False):
+                # 自动补漏全扫失败：保留补漏标记（或非全文件模式下按退避定时重排），期满重试
+                self._inventory_dirs_overflowed = True
+                if not self._index_all_files_enabled and not self._coverage_scan_timer.isActive():
+                    self._coverage_scan_roots = (
+                        list(self._index_roots) if self._index_roots else None
+                    )
+                    self._coverage_scan_reason = "automatic_retry_backoff"
+                    self._coverage_scan_timer.setInterval(int(backoff * 1000))
+                    self._coverage_scan_timer.start()
         if error or cancelled:
             self.index_bar.hide()
             self.index_phase_label.hide()
@@ -8434,6 +8501,14 @@ class MainWindow(QMainWindow):
         celebrate = not getattr(self, "_index_celebrated", False)
         if celebrate:
             self._index_celebrated = True
+        if getattr(self, "_tray_standby", False):
+            # 托盘待机：不在隐藏态查库刷状态栏或重建最近/概览卡片，唤起时补刷
+            self._status_stale = True
+            self._dashboard_stale = True
+            if celebrate:
+                self._pending_index_celebrate = True
+            self._mark_view_stale_for_standby()
+            return
         self._refresh_status(summary, celebrate=celebrate)
         if self.search_box.text().strip():
             self._after_live_index()

@@ -243,26 +243,73 @@ def init_db(conn: sqlite3.Connection) -> None:
     _ensure_filename_index(conn)
     _ensure_parse_retry_columns(conn)
     if meta_value(conn, _META_FTS_ROWID_MAP) != "1":
-        _backfill_fts_map(conn, "pages_fts")
-        _backfill_fts_map(conn, "file_names_fts")
+        _rebuild_fts_map(conn, "pages_fts")
+        _rebuild_fts_map(conn, "file_names_fts")
         set_meta(conn, _META_FTS_ROWID_MAP, "1")
+    else:
+        for fts_table in ("pages_fts", "file_names_fts"):
+            if not _fts_map_in_sync(conn, fts_table):
+                _rebuild_fts_map(conn, fts_table)
     conn.commit()
 
 
 def _backfill_fts_map(conn: sqlite3.Connection, table: str) -> None:
     conn.execute(
-        f"INSERT OR IGNORE INTO {table}_map(fts_rowid,file_id) "
+        f"INSERT OR REPLACE INTO {table}_map(fts_rowid,file_id) "
         f"SELECT rowid,file_id FROM {table} WHERE file_id IS NOT NULL"
     )
 
 
+def _rebuild_fts_map(conn: sqlite3.Connection, table: str) -> None:
+    conn.execute(f'DELETE FROM "{table}_map"')
+    _backfill_fts_map(conn, table)
+
+
+def _fts_map_in_sync(conn: sqlite3.Connection, table: str) -> bool:
+    """Detect rowid/file_id drift after rolling back to a pre-map version and re-upgrading."""
+    try:
+        fts_meta = conn.execute(
+            f'SELECT COUNT(*), COALESCE(MAX(id), 0) FROM "{table}_content" WHERE c1 IS NOT NULL'
+        ).fetchone()
+        map_meta = conn.execute(
+            f'SELECT COUNT(*), COALESCE(MAX(fts_rowid), 0) FROM "{table}_map"'
+        ).fetchone()
+        if tuple(fts_meta) != tuple(map_meta):
+            return False
+        if fts_meta[0] == 0:
+            return True
+        mismatch = conn.execute(
+            f'SELECT 1 FROM "{table}_content" c '
+            f'LEFT JOIN "{table}_map" m ON m.fts_rowid = c.id '
+            f'WHERE c.c1 IS NOT NULL AND (m.fts_rowid IS NULL OR m.file_id != c.c1) '
+            f'LIMIT 1'
+        ).fetchone()
+        if mismatch is not None:
+            return False
+        extra = conn.execute(
+            f'SELECT 1 FROM "{table}_map" m '
+            f'LEFT JOIN "{table}_content" c ON c.id = m.fts_rowid '
+            f'WHERE c.id IS NULL OR c.c1 != m.file_id '
+            f'LIMIT 1'
+        ).fetchone()
+        return extra is None
+    except sqlite3.OperationalError:
+        expected = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM {table} WHERE file_id IS NOT NULL"
+        ).fetchone()
+        actual = conn.execute(
+            f'SELECT COUNT(*), COALESCE(MAX(fts_rowid), 0) FROM "{table}_map"'
+        ).fetchone()
+        return tuple(expected) == tuple(actual)
+
+
 def _delete_fts_rows(conn: sqlite3.Connection, table: str, file_id: int) -> None:
-    args = (file_id,)
     conn.execute(
         f"DELETE FROM {table} WHERE rowid IN ("
-        f"SELECT fts_rowid FROM {table}_map WHERE file_id=?)", args,
+        f"SELECT fts_rowid FROM {table}_map WHERE file_id=?) AND file_id=?",
+        (file_id, file_id),
     )
-    conn.execute(f'DELETE FROM "{table}_map" WHERE file_id=?', args)
+    conn.execute(f'DELETE FROM "{table}_map" WHERE file_id=?', (file_id,))
 
 
 def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
@@ -500,7 +547,7 @@ def insert_filename_fts_rows(conn: sqlite3.Connection, rows) -> None:
             (content, file_id),
         )
         conn.execute(
-            "INSERT INTO file_names_fts_map(fts_rowid,file_id) VALUES(?,?)",
+            "INSERT OR REPLACE INTO file_names_fts_map(fts_rowid,file_id) VALUES(?,?)",
             (cursor.lastrowid, file_id),
         )
 
@@ -518,8 +565,9 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
     )
     conn.execute(
         "DELETE FROM file_names_fts WHERE rowid IN ("
-        "SELECT fts_rowid FROM file_names_fts_map WHERE file_id IN (" + matching + "))",
-        keep,
+        "SELECT fts_rowid FROM file_names_fts_map WHERE file_id IN (" + matching + ")) "
+        "AND file_id IN (" + matching + ")",
+        keep + keep,
     )
     conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
 
@@ -542,7 +590,7 @@ def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int,
             (tok, file_id, page_no),
         )
         conn.execute(
-            "INSERT INTO pages_fts_map(fts_rowid,file_id) VALUES(?,?)",
+            "INSERT OR REPLACE INTO pages_fts_map(fts_rowid,file_id) VALUES(?,?)",
             (cursor.lastrowid, file_id),
         )
         conn.execute(

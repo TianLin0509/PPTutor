@@ -542,3 +542,105 @@ def test_tracemalloc_only_when_env_enabled(monkeypatch):
 def test_overlay_baseline_cap_matches_backend_default():
     # 显式传参不得覆盖后端按目录编号快速过滤后的新默认上限
     assert MainWindow._OVERLAY_BASELINE_MAX_RECORDS == 15_000_000
+
+
+def test_live_indexer_overflow_deletes_missing_indexed_file_and_seeds_empty_queue(
+        qtbot, tmp_path, monkeypatch):
+    from pptx_finder import indexer
+
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".txt",))
+    burst_dir = tmp_path / "overflow_del"
+    burst_dir.mkdir()
+    doomed = burst_dir / "doomedunique.txt"
+    doomed.write_text("doomeduniqueward", encoding="utf-8")
+    assert indexer.index_single(conn, str(doomed), supported_exts=(".txt",), index_all_files=True)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'doomedunique'"
+    ).fetchone()[0] == 1
+
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".txt",),
+        index_all_files_provider=lambda: True,
+        max_pending=4,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+    # Fill queue to capacity (4), then delete doomedunique.txt and submit delete while full!
+    for i in range(4):
+        p = burst_dir / f"keep-{i}.txt"
+        p.write_text(f"keepword{i}", encoding="utf-8")
+        live.submit(str(p))
+    doomed.unlink()
+    live.submit(str(doomed))  # dropped at cap=4!
+    assert live.overflow_stats()["dropped"] == 1
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 4
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'doomedunique'"
+                ).fetchone()[0] == 0
+            ),
+            timeout=15000,
+        )
+        # Queue is now empty (pending == 0): seeding an overflow dir must wake reconcile immediately.
+        late = burst_dir / "lateseededdoc.txt"
+        late.write_text("lateseededword", encoding="utf-8")
+        qtbot.waitUntil(lambda: live.pending_count() == 0, timeout=5000)
+        live.seed_overflow_dirs((str(burst_dir),))
+        qtbot.waitUntil(
+            lambda: conn.execute(
+                "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'lateseededdoc'"
+            ).fetchone()[0] == 1,
+            timeout=15000,
+        )
+    finally:
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()
+
+
+def test_standby_defers_index_done_and_preserves_dashboard_stale_across_other_pages(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    status_calls = []
+    recent_calls = []
+    try:
+        win.show()
+        qtbot.waitExposed(win)
+        win._switch_page("health")
+        win.hide()
+        assert win._tray_standby
+        monkeypatch.setattr(win, "_refresh_status", lambda *a, **k: status_calls.append((a, k)))
+        monkeypatch.setattr(win, "_show_recent", lambda **k: recent_calls.append(k))
+
+        # Automatic coverage scan failing must re-arm _inventory_dirs_overflowed for post-backoff retry.
+        win._current_scan_automatic = True
+        win._inventory_dirs_overflowed = False
+        win._on_index_done({"error": "transient io"})
+        assert win._inventory_dirs_overflowed is True
+
+        # Standby index completion must not query DB while hidden.
+        win._current_scan_automatic = False
+        win._on_index_done({"files": 5})
+        assert status_calls == []
+        assert recent_calls == []
+        assert win._status_stale and win._dashboard_stale
+
+        # Waking onto "health" page refreshes status once, preserves _dashboard_stale until switching to dashboard.
+        win.show()
+        qtbot.waitExposed(win)
+        assert len(status_calls) == 1
+        assert win._dashboard_stale is True
+        win._switch_page("dashboard")
+        assert win._dashboard_stale is False
+        assert recent_calls and recent_calls[-1].get("dashboard_force_refresh") is True
+    finally:
+        win._coverage_scan_timer.stop()
+        conn.close()

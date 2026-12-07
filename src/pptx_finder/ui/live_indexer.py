@@ -111,8 +111,9 @@ class LiveIndexer(QThread):
             return dirs, capped
 
     def seed_overflow_dirs(self, dirs: tuple[str, ...] | list[str]) -> None:
-        if not dirs:
+        if not dirs or self._stop.is_set():
             return
+        fire_now = False
         with self._lock:
             for parent in dirs:
                 if not parent:
@@ -123,6 +124,13 @@ class LiveIndexer(QThread):
                         self._overflow_dirs[key] = parent
                     else:
                         self._overflow_dirs_capped = True
+            if not self._queued and (self._overflow_dirs or self._overflow_dirs_capped):
+                fire_now = True
+        if fire_now and self._on_overflow_drained is not None:
+            try:
+                self._on_overflow_drained()
+            except Exception:  # noqa: BLE001
+                log.warning("live index seed-overflow wakeup failed", exc_info=True)
 
     def overflow_stats(self) -> dict:
         with self._lock:

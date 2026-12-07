@@ -244,3 +244,118 @@ def test_storage_incremental_cache_and_near_limit_exact(tmp_path, monkeypatch):
         obj.stop()
         obj._read_conn.close()
         obj._conn.close()
+
+
+def test_fts_downgrade_write_and_reupgrade_repairs_drift_without_wrongful_delete(tmp_path):
+    with db.connect(tmp_path / "index.db") as conn:
+        db.init_db(conn)
+        doc_a, doc_b = str(tmp_path / "a.pptx"), str(tmp_path / "b.pptx")
+        fid_a = db.upsert_file(
+            conn, path=doc_a, name="AlphaDeck", ext=".pptx",
+            size=10, mtime=1, content_hash="", page_count=2,
+            status="ok", error="", indexed_at=1,
+        )
+        db.replace_pages(conn, fid_a, [(1, "alphaone", "alphaone"), (2, "alphatwo", "alphatwo")])
+        conn.commit()
+        # Simulate rollback to pre-map version: delete A's FTS rows without touching *_map,
+        # then insert B (which reuses rowids 1, 2!) and re-insert A at rowid 3.
+        conn.execute("DELETE FROM pages_fts WHERE file_id=?", (fid_a,))
+        conn.execute("INSERT INTO files(path,name,name_norm,ext,size,mtime,status,indexed_at) "
+                     "VALUES(?,?,?,?,?,?,?,?)", (doc_b, "BetaDeck", "betadeck", ".pptx", 10, 2, "ok", 2))
+        fid_b = conn.execute("SELECT id FROM files WHERE path=?", (doc_b,)).fetchone()[0]
+        conn.execute("INSERT INTO pages_fts(rowid,content,file_id,page_no) VALUES(1,'bravoone',?,1)", (fid_b,))
+        conn.execute("INSERT INTO pages_fts(rowid,content,file_id,page_no) VALUES(2,'bravotwo',?,2)", (fid_b,))
+        conn.execute("INSERT INTO pages_fts(rowid,content,file_id,page_no) VALUES(3,'alphathree',?,1)", (fid_a,))
+        conn.commit()
+
+        # Re-upgrade init_db must detect and repair FTS map drift automatically.
+        db.init_db(conn)
+        _assert_fts_maps(conn)
+        db.replace_pages(conn, fid_a, [(1, "alphafour", "alphafour")])
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'bravoone OR bravotwo'"
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'alphathree'"
+        ).fetchone()[0] == 0
+        _assert_fts_maps(conn)
+
+
+def test_wechat_merged_forwarded_rec_attachments_and_repo_extra_doc_exts(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    wx = tmp_path / "xwechat_files" / "wxid_demo" / "msg" / "attach" / "9f8a" / "2026-10"
+    keep = [
+        wx / "Rec" / "1001" / "F" / "1" / "转发方案.pptx",
+        wx / "Rec" / "1001" / "F" / "2" / "纪要.pdf",
+        repo / "arch.vsdx",
+        repo / "report.wps",
+        repo / "invoice.ofd",
+        repo / "analysis.ipynb",
+        repo / "layout.dwg",
+    ]
+    drop = [
+        wx / "Img" / "thumb.dat",
+        wx / "2026-10-direct.dat",
+        wx / "Rec" / "1001" / "Img" / "inner.dat",
+        wx / "Rec" / "1001" / "F" / "1" / "cipher.dat",
+        repo / "main.ts",
+    ]
+    for p in keep + drop:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    found = set(scanner.iter_ppt_files([str(tmp_path)], inventory_all=True, exclude_roots=[]))
+    assert found == set(keep)
+
+
+def test_full_overlay_prioritizes_main_covered_or_dead_before_uncovered_and_flags_compaction(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "app"))
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    covered = docs / "covered.txt"
+    covered.write_text("c", encoding="utf-8")
+    uncovered0 = docs / "uncovered-0.txt"
+    uncovered0.write_text("u0", encoding="utf-8")
+    uncovered1 = docs / "uncovered-1.txt"
+    uncovered1.write_text("u1", encoding="utf-8")
+    dead = docs / "dead.txt"  # does not exist on disk
+
+    main_builder = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        main_builder.add(str(covered), 1, 1)
+        main_builder.write(kind=namestore.MAIN)
+    finally:
+        main_builder.close()
+
+    ov_builder = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        # uncovered0 is oldest, but covered and dead must be evicted before it!
+        for p in (uncovered0, covered, dead, uncovered1):
+            ov_builder.add(str(p), 1, 2)
+        ov_builder.write(kind=namestore.OVERLAY)
+    finally:
+        ov_builder.close()
+
+    h0, h1 = docs / "hot-0.txt", docs / "hot-1.txt"
+    h0.write_text("h0", encoding="utf-8")
+    h1.write_text("h1", encoding="utf-8")
+    batch1 = [(os.path.normcase(str(p)), str(p), seq) for seq, p in enumerate((h0, h1))]
+    res1 = inventory_overlay.reconcile_overlay((), batch1, max_entries=4)
+    assert res1["evicted"] == 2
+    assert res1["evicted_uncovered"] == 0
+    assert res1["overflowed"] is False
+    with namestore.open_store(namestore.OVERLAY) as store:
+        kept1 = {Path(store.entry(i)[0]) for i in range(store.count)}
+    assert kept1 == {uncovered0, uncovered1, h0, h1}
+
+    # Now all 4 entries in OVERLAY are live and NOT in MAIN; adding 1 more must fold hot AND flag overflowed.
+    h2 = docs / "hot-2.txt"
+    h2.write_text("h2", encoding="utf-8")
+    batch2 = [(os.path.normcase(str(h2)), str(h2), 10)]
+    res2 = inventory_overlay.reconcile_overlay((), batch2, max_entries=4)
+    assert len(res2["hot_folded"]) == 1
+    assert res2["evicted"] == 1
+    assert res2["evicted_uncovered"] == 1
+    assert res2["overflowed"] is True
