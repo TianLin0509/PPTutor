@@ -913,3 +913,27 @@ def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, 
     assert str(live_first) in kept4
     assert str(hot_new) in kept4
     assert dead_tail not in kept4
+
+    # 20000 槽（>8192 预算）-> max_entries=2：两条实存孤本无论在队首、首尾各一、队尾或距末尾 64 槽（tail-64），
+    # 均被「首 4096 + 尾 4096」双向窗口保护 2/2 保留
+    live_second = tmp_path / "live_second_pair.pptx"
+    live_second.write_bytes(b"ppt")
+    n_big = 20000
+    for slots in ((0, 1), (0, n_big - 1), (n_big - 2, n_big - 1), (n_big - 65, n_big - 64)):
+        ob5 = namestore.NameStoreBuilder(in_memory=True)
+        try:
+            for idx in range(n_big):
+                if idx == slots[0]:
+                    ob5.add(str(live_first), 100, 10)
+                elif idx == slots[1]:
+                    ob5.add(str(live_second), 100, 10)
+                else:
+                    ob5.add(str(tmp_path / f"missing_{idx}.pptx"), 100, 10)
+            ob5.write(kind=namestore.OVERLAY)
+        finally:
+            ob5.close()
+        res5 = inventory_overlay.reconcile_overlay((str(dirty_dir),), (), max_entries=2)
+        assert res5["overflowed"] is True
+        with namestore.open_store(namestore.OVERLAY) as store5:
+            kept5 = {store5.entry(i)[0] for i in range(store5.count)}
+        assert kept5 == {str(live_first), str(live_second)}

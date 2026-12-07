@@ -275,48 +275,69 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                             drop_positions.add(pos)
                 protected_positions: set[int] = set()
                 if len(drop_positions) < need_drop:
+                    # 8192 次有界 lstat 拆分为「队首最老窗口 4096 + 队尾最新窗口反向剩余预算（>=4096）」，
+                    # 既能就近清理最老死项、对 <=8192 规模实现 100% 全覆盖，又能双向保护队首与队尾新近区（如 tail-64）存活孤本；
+                    # 同时限制单轮最多访问 32768 个槽位，防止全 UNC/全离线极端层遍历 20 万路径。
+                    n_elig = len(eligible)
+                    mid_elig = (n_elig + 1) // 2
                     lstat_budget = 8192
+                    head_lstat_cap = 4096
                     lstat_calls = 0
                     mounted_drives: dict[str, bool] = {}
-                    for pos in range(len(eligible)):
-                        if len(drop_positions) >= need_drop or lstat_calls >= lstat_budget:
-                            break
-                        if pos in drop_positions:
-                            continue
-                        p = cached_paths.get(pos)
-                        if p is None:
-                            p = previous.entry(eligible[pos])[0]
-                            cached_paths[pos] = p
-                        if p.startswith("\\\\"):
-                            protected_positions.add(pos)
-                            continue
-                        drive, _ = os.path.splitdrive(p)
-                        if drive:
-                            dkey = os.path.normcase(drive)
-                            mounted = mounted_drives.get(dkey)
-                            if mounted is None:
-                                try:
-                                    mounted = os.path.isdir(drive + os.sep)
-                                except OSError:
-                                    mounted = False
-                                mounted_drives[dkey] = mounted
-                            if not mounted:
-                                # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
+
+                    def _probe_span(positions, call_cap: int, visit_cap: int) -> None:
+                        nonlocal lstat_calls
+                        visits = 0
+                        for pos in positions:
+                            if (
+                                len(drop_positions) >= need_drop
+                                or lstat_calls >= call_cap
+                                or visits >= visit_cap
+                            ):
+                                break
+                            if pos in drop_positions or pos in protected_positions:
+                                continue
+                            visits += 1
+                            p = cached_paths.get(pos)
+                            if p is None:
+                                p = previous.entry(eligible[pos])[0]
+                                cached_paths[pos] = p
+                            if p.startswith("\\\\"):
                                 protected_positions.add(pos)
                                 continue
-                        lstat_calls += 1
-                        try:
-                            os.lstat(ext_path(p))
-                        except (FileNotFoundError, ValueError):
-                            drop_positions.add(pos)
-                        except OSError as exc:
-                            # WinError 123 无效文件名可直接淘汰；PermissionError / 共享锁等保留不误删
-                            if getattr(exc, "winerror", None) == 123:
+                            drive, _ = os.path.splitdrive(p)
+                            if drive:
+                                dkey = os.path.normcase(drive)
+                                mounted = mounted_drives.get(dkey)
+                                if mounted is None:
+                                    try:
+                                        mounted = os.path.isdir(drive + os.sep)
+                                    except OSError:
+                                        mounted = False
+                                    mounted_drives[dkey] = mounted
+                                if not mounted:
+                                    # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
+                                    protected_positions.add(pos)
+                                    continue
+                            lstat_calls += 1
+                            try:
+                                os.lstat(ext_path(p))
+                            except (FileNotFoundError, ValueError):
                                 drop_positions.add(pos)
+                            except OSError as exc:
+                                # WinError 123 无效文件名可直接淘汰；PermissionError / 共享锁等保留不误删
+                                if getattr(exc, "winerror", None) == 123:
+                                    drop_positions.add(pos)
+                                else:
+                                    protected_positions.add(pos)
                             else:
                                 protected_positions.add(pos)
-                        else:
-                            protected_positions.add(pos)
+
+                    _probe_span(range(0, mid_elig), head_lstat_cap, 16384)
+                    if len(drop_positions) < need_drop and lstat_calls < lstat_budget:
+                        _probe_span(
+                            range(n_elig - 1, mid_elig - 1, -1), lstat_budget, 16384
+                        )
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)
                     net_new_keys = [
