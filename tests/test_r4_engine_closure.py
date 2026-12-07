@@ -643,3 +643,63 @@ def test_overlay_dirty_dir_trim_preserves_same_dir_live_orphan_and_db_runtime_ma
         assert conn.execute("SELECT COUNT(*) FROM file_names_fts").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_fts_guard_triggers_v3_never_conflict_with_upsert_or_rollback_and_filename_only_map_loss(
+    tmp_path,
+):
+    db_file = str(tmp_path / "v3_upsert_rollback.db")
+    conn = db.connect(db_file)
+    try:
+        # 模拟老库已存在有缺陷的 v2 触发器
+        db.init_db(conn)
+        conn.execute("DROP TRIGGER IF EXISTS trg_files_au_fts_guard_v3")
+        conn.execute(
+            "CREATE TRIGGER trg_files_au_fts_guard_v2 AFTER UPDATE OF name, path ON files "
+            "BEGIN INSERT OR REPLACE INTO meta(key, value) "
+            "VALUES('file_names_fts_map_unverified', '1'); END;"
+        )
+        conn.commit()
+        # 再次 init_db 必须自动卸掉 v2 并装好 v3
+        db.init_db(conn)
+        trgs = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        assert "trg_files_au_fts_guard_v2" not in trgs
+        assert "trg_files_au_fts_guard_v3" in trgs
+
+        # 模拟回退到旧版（不调 mark_fts_maps_verified）：插入首个文件置位 meta='1'，
+        # 随后反复执行外层 INSERT ... ON CONFLICT(path) DO UPDATE 绝不抛 IntegrityError
+        p1 = str(tmp_path / "rb-a.pptx")
+        for round_no in range(3):
+            conn.execute(
+                """
+                INSERT INTO files(path,name,name_norm,ext,size,mtime,content_hash,page_count,status,error,indexed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(path) DO UPDATE SET name=excluded.name, mtime=excluded.mtime
+                """,
+                (p1, f"rb-{round_no}.pptx", f"rb-{round_no}.pptx", ".pptx", 10, round_no + 1, "", 1, "ok", "", 1),
+            )
+        conn.commit()
+        assert db.meta_value(conn, "file_names_fts_map_unverified") == "1"
+
+        # filename_only 行在未执行非内容剥离时若映射被人为清空，删除文件同样兜底清零 FTS 孤行
+        fn_path = tmp_path / "onlyfnameunique.ppt"
+        fn_path.write_bytes(b"ppt")
+        fid = db.upsert_file(
+            conn, path=str(fn_path), name="onlyfnameunique.ppt", ext=".ppt",
+            size=3, mtime=1, content_hash="", page_count=0,
+            status="filename_only", error="", indexed_at=1,
+        )
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid,))
+        conn.commit()
+        db.delete_file(conn, str(fn_path))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'onlyfnameunique'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()

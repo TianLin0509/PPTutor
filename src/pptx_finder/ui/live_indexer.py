@@ -23,6 +23,24 @@ log = logging.getLogger(__name__)
 _STOP = object()  # 毒丸：唤醒阻塞中的 queue.get 并退出
 
 
+def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
+    """将超出父目录槽位的溢出路径按盘符折叠为公共祖先根（最多 32 项，O(1) 内存）。"""
+    if not parent:
+        return
+    norm_parent = os.path.abspath(parent)
+    drive, _ = os.path.splitdrive(norm_parent)
+    dkey = os.path.normcase(drive) if drive else "__rel__"
+    existing = roots_map.get(dkey)
+    if existing is None:
+        if len(roots_map) < 32:
+            roots_map[dkey] = norm_parent
+        return
+    try:
+        roots_map[dkey] = os.path.commonpath([existing, norm_parent])
+    except ValueError:
+        pass
+
+
 class LiveIndexer(QThread):
     indexed = Signal(str)  # 某文件已并入索引（path），主线程据此刷新状态/结果
     _CONNECT_RETRY_SEC = 1.0
@@ -60,6 +78,7 @@ class LiveIndexer(QThread):
         self._on_overflow_drained = on_overflow_drained
         self._max_overflow_dirs = max(1, int(max_overflow_dirs))
         self._overflow_dirs: dict[str, str] = {}
+        self._overflow_capped_roots: dict[str, str] = {}
         self._overflow_dirs_capped = False
         self._overflow_latched = False
         self._overflow_dropped = 0
@@ -75,7 +94,7 @@ class LiveIndexer(QThread):
         with self._lock:
             if path in self._queued:
                 return
-            if len(self._queued) >= self._max_pending:
+            if len(self._queued) + (1 if self._in_flight is not None else 0) >= self._max_pending:
                 self._overflow_dropped += 1
                 parent = os.path.dirname(path)
                 if parent:
@@ -85,6 +104,7 @@ class LiveIndexer(QThread):
                             self._overflow_dirs[key] = parent
                         else:
                             self._overflow_dirs_capped = True
+                            fold_capped_overflow_root(self._overflow_capped_roots, parent)
                 if not self._overflow_latched:
                     self._overflow_latched = True
                     fire = True
@@ -114,6 +134,12 @@ class LiveIndexer(QThread):
             self._overflow_dirs_capped = False
             return dirs, capped
 
+    def take_overflow_capped_roots(self) -> tuple[str, ...]:
+        with self._lock:
+            roots = tuple(self._overflow_capped_roots.values())
+            self._overflow_capped_roots.clear()
+            return roots
+
     def seed_overflow_dirs(self, dirs: tuple[str, ...] | list[str]) -> None:
         if not dirs or self._stop.is_set():
             return
@@ -128,8 +154,9 @@ class LiveIndexer(QThread):
                         self._overflow_dirs[key] = parent
                     else:
                         self._overflow_dirs_capped = True
+                        fold_capped_overflow_root(self._overflow_capped_roots, parent)
             if not self._queued and self._in_flight is None and (
-                self._overflow_dirs or self._overflow_dirs_capped
+                self._overflow_dirs or self._overflow_dirs_capped or self._overflow_capped_roots
             ):
                 fire_now = True
         if fire_now and self._on_overflow_drained is not None:
@@ -248,6 +275,7 @@ class LiveIndexer(QThread):
                                         self._overflow_dirs[key] = parent
                                     else:
                                         self._overflow_dirs_capped = True
+                                        fold_capped_overflow_root(self._overflow_capped_roots, parent)
                             self._drain_armed = True
                     else:
                         self._busy_retries.pop(item, None)
@@ -266,7 +294,10 @@ class LiveIndexer(QThread):
                         self._drain_armed = False
                         fire_drained = True
                     elif not self._queued and (
-                        self._overflow_dirs or self._overflow_dirs_capped or self._drain_armed
+                        self._overflow_dirs
+                        or self._overflow_dirs_capped
+                        or self._overflow_capped_roots
+                        or self._drain_armed
                     ):
                         self._drain_armed = False
                         fire_drained = True

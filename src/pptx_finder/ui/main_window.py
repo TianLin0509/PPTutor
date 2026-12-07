@@ -327,6 +327,7 @@ def _scan_known_index_changes(
     limit: int = 200,
     supported_exts: tuple[str, ...] | set[str] | None = None,
     extra_dirs: tuple[str, ...] | set[str] | None = None,
+    capped_roots: tuple[str, ...] | set[str] | None = None,
     check_missing: bool = False,
     index_roots: tuple[str, ...] | list[str] | None = None,
     explicit_output_roots: tuple[str, ...] | set[str] | None = None,
@@ -372,6 +373,54 @@ def _scan_known_index_changes(
     known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
     if extra_dirs:
         known_dirs.update(str(d) for d in extra_dirs if d)
+    excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
+    capped_walk_truncated = False
+    if capped_roots:
+        # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
+        # 即使关闭「索引所有文件」（仅内容文档模式）也能在排空对账中直接找回被封顶目录里的新文档。
+        bfs_q = deque(sorted((str(r) for r in capped_roots if r), key=str.casefold))
+        visited_capped: set[str] = set()
+        capped_dir_budget = 4096
+        while bfs_q:
+            cdir = bfs_q.popleft()
+            ck = os.path.normcase(cdir)
+            if ck in visited_capped:
+                continue
+            visited_capped.add(ck)
+            if policy is not None:
+                if policy.skip(cdir, is_dir=True):
+                    continue
+            else:
+                cleaf = os.path.basename(cdir.rstrip("\\/")).casefold()
+                if cleaf in excluded_dir_names:
+                    continue
+            if is_project_output_path(cdir, explicit_output_roots=explicit_out):
+                continue
+            known_dirs.add(cdir)
+            try:
+                sub_entries = os.scandir(ext_path(cdir))
+            except OSError:
+                continue
+            with sub_entries:
+                for sub in sub_entries:
+                    try:
+                        is_sub_dir = sub.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not is_sub_dir:
+                        continue
+                    sub_path = os.path.join(cdir, sub.name)
+                    if policy is not None:
+                        if policy.skip(sub_path, is_dir=True):
+                            continue
+                    elif sub.name.casefold() in excluded_dir_names:
+                        continue
+                    if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
+                        continue
+                    if len(visited_capped) + len(bfs_q) < capped_dir_budget:
+                        bfs_q.append(sub_path)
+                    else:
+                        capped_walk_truncated = True
     for row in rows:
         path = str(row["path"])
         changed = False
@@ -518,6 +567,7 @@ def _scan_known_index_changes(
         "remaining": remaining,
         "folders_checked": folders_checked,
         "new_paths": new_paths,
+        "capped_walk_truncated": capped_walk_truncated,
     }
 
 
@@ -1454,6 +1504,7 @@ class MainWindow(QMainWindow):
         # 用户刚存文件的那个目录可能一直轮不到（2026-11-21 真机：5 分钟仍搜不到）
         self._dirty_inventory_dirs: dict[str, None] = {}
         self._inventory_dirs_overflowed = False
+        self._live_overflow_capped_roots: dict[str, str] = {}
         # 文件名热层：流水账逐条报上来的路径，1 秒内单独落一份小索引（hot_names.py）
         self._hot_names = hot_names.HotNames()
         self._hot_write_inflight = False
@@ -7913,19 +7964,24 @@ class MainWindow(QMainWindow):
             self._startup_index_check_error = "known_reconcile_no_db_path"
             return
         extra_dirs: tuple[str, ...] = ()
+        capped_roots: tuple[str, ...] = ()
         check_missing = False
         can_drain_overflow = (
             self._live is None
             or self._live.pending_count() <= max(1, self._live._max_pending // 2)
         )
         extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+        cap_map = getattr(self, "_live_overflow_capped_roots", None)
         has_overflow_todo = bool(
-            extra_map or getattr(self, "_live_overflow_check_missing", False)
+            extra_map or cap_map or getattr(self, "_live_overflow_check_missing", False)
         )
         if can_drain_overflow:
             if extra_map:
                 extra_dirs = tuple(extra_map.values())
                 extra_map.clear()
+            if cap_map:
+                capped_roots = tuple(cap_map.values())
+                cap_map.clear()
             if getattr(self, "_live_overflow_check_missing", False):
                 check_missing = True
                 self._live_overflow_check_missing = False
@@ -7934,7 +7990,7 @@ class MainWindow(QMainWindow):
             self._live.arm_drain_callback()
         batch_limit = (
             max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
-            if (extra_dirs or check_missing) else 200
+            if (extra_dirs or capped_roots or check_missing) else 200
         )
         policy_roots = (
             tuple(self._index_roots)
@@ -7943,19 +7999,20 @@ class MainWindow(QMainWindow):
         )
         explicit_out = tuple(getattr(self, "_explicit_output_roots", ()) or ())
         use_full_sig = (
-            bool(extra_dirs or check_missing)
+            bool(extra_dirs or capped_roots or check_missing)
             or _scan_known_index_changes is _ORIG_SCAN_KNOWN_INDEX_CHANGES
         )
         self._known_reconcile_inflight = True
         task = BackgroundTask(
             (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts(),
-                extra_dirs=extra_dirs, batch_limit=batch_limit, check_missing=check_missing,
+                extra_dirs=extra_dirs, capped_roots=capped_roots,
+                batch_limit=batch_limit, check_missing=check_missing,
                 policy_roots=policy_roots, explicit_out=explicit_out:
                 _scan_known_index_changes(
                     conn_path, supported_exts=exts,
-                    extra_dirs=extra_dirs, limit=batch_limit,
-                    check_missing=check_missing,
+                    extra_dirs=extra_dirs, capped_roots=capped_roots,
+                    limit=batch_limit, check_missing=check_missing,
                     index_roots=policy_roots,
                     explicit_output_roots=explicit_out,
                 )
@@ -7967,9 +8024,11 @@ class MainWindow(QMainWindow):
         )
         self._bg_tasks.append(task)
         task.done.connect(
-            lambda payload, token=token, extra_dirs=extra_dirs, check_missing=check_missing:
+            lambda payload, token=token, extra_dirs=extra_dirs,
+            capped_roots=capped_roots, check_missing=check_missing:
             self._on_known_index_reconciled(
-                token, payload, extra_dirs=extra_dirs, check_missing=check_missing
+                token, payload, extra_dirs=extra_dirs,
+                capped_roots=capped_roots, check_missing=check_missing,
             )
         )
         task.finished.connect(lambda task=task: self._finish_known_index_reconcile(task))
@@ -7988,19 +8047,30 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         if self._live is not None:
+            from .live_indexer import fold_capped_overflow_root
+
             self._live_overflow_check_missing = True
             dirs, capped = self._live.take_overflow_dirs()
+            capped_roots = self._live.take_overflow_capped_roots()
             extra_map = getattr(self, "_live_overflow_extra_dirs", None)
             if extra_map is None:
                 extra_map = {}
                 self._live_overflow_extra_dirs = extra_map
+            cap_map = getattr(self, "_live_overflow_capped_roots", None)
+            if cap_map is None:
+                cap_map = {}
+                self._live_overflow_capped_roots = cap_map
+            for root in capped_roots:
+                fold_capped_overflow_root(cap_map, root)
+            dir_cap = max(1, int(getattr(self._live, "_max_overflow_dirs", 512)))
             for parent in dirs:
                 key = os.path.normcase(parent)
                 if key not in extra_map:
-                    if len(extra_map) < 512:
+                    if len(extra_map) < dir_cap:
                         extra_map[key] = parent
                     else:
                         capped = True
+                        fold_capped_overflow_root(cap_map, parent)
             if capped:
                 self._inventory_dirs_overflowed = True
             if self._live.pending_count() > max(1, self._live._max_pending // 2):
@@ -8041,22 +8111,40 @@ class MainWindow(QMainWindow):
             self._starting_automatic_coverage = False
 
     def _restore_live_overflow_todo(
-        self, extra_dirs: tuple[str, ...], check_missing: bool
+        self,
+        extra_dirs: tuple[str, ...],
+        check_missing: bool,
+        capped_roots: tuple[str, ...] = (),
     ) -> None:
+        from .live_indexer import fold_capped_overflow_root
+
         if check_missing:
             self._live_overflow_check_missing = True
+        cap_map = getattr(self, "_live_overflow_capped_roots", None)
+        if cap_map is None:
+            cap_map = {}
+            self._live_overflow_capped_roots = cap_map
+        for root in capped_roots:
+            fold_capped_overflow_root(cap_map, root)
         if extra_dirs:
             extra_map = getattr(self, "_live_overflow_extra_dirs", None)
             if extra_map is None:
                 extra_map = {}
                 self._live_overflow_extra_dirs = extra_map
+            dir_cap = max(
+                1,
+                int(getattr(self._live, "_max_overflow_dirs", 512))
+                if self._live is not None
+                else 512,
+            )
             for parent in extra_dirs:
                 key = os.path.normcase(parent)
                 if key not in extra_map:
-                    if len(extra_map) < 512:
+                    if len(extra_map) < dir_cap:
                         extra_map[key] = parent
                     else:
                         self._inventory_dirs_overflowed = True
+                        fold_capped_overflow_root(cap_map, parent)
 
     def _on_known_index_reconciled(
         self,
@@ -8064,15 +8152,16 @@ class MainWindow(QMainWindow):
         payload: object,
         *,
         extra_dirs: tuple[str, ...] = (),
+        capped_roots: tuple[str, ...] = (),
         check_missing: bool = False,
     ) -> None:
         if self._closing or token != self._startup_index_token:
             return
         if not isinstance(payload, dict):
             self._startup_index_check_error = "known_reconcile_failed"
-            if extra_dirs or check_missing:
+            if extra_dirs or capped_roots or check_missing:
                 # SQLITE_BUSY 等瞬时故障导致对账异常时：恢复溢出目录与删除核查标记并指数退避重试
-                self._restore_live_overflow_todo(extra_dirs, check_missing)
+                self._restore_live_overflow_todo(extra_dirs, check_missing, capped_roots)
                 failures = min(6, int(getattr(self, "_known_reconcile_failures", 0)) + 1)
                 self._known_reconcile_failures = failures
                 delay_ms = min(5000, 100 * (2 ** (failures - 1)))
@@ -8088,9 +8177,18 @@ class MainWindow(QMainWindow):
         self._startup_known_remaining = int(payload.get("remaining", 0) or 0)
         for path in paths:
             self._submit_live_index(path)
-        if self._startup_known_remaining > 0 and (extra_dirs or check_missing):
+        if self._startup_known_remaining > 0 and (extra_dirs or capped_roots or check_missing):
             if check_missing:
                 self._live_overflow_check_missing = True
+            if capped_roots:
+                from .live_indexer import fold_capped_overflow_root
+
+                cap_map = getattr(self, "_live_overflow_capped_roots", None)
+                if cap_map is None:
+                    cap_map = {}
+                    self._live_overflow_capped_roots = cap_map
+                for root in capped_roots:
+                    fold_capped_overflow_root(cap_map, root)
             if self._live is not None:
                 if extra_dirs:
                     # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
@@ -8098,6 +8196,15 @@ class MainWindow(QMainWindow):
                 self._live.arm_drain_callback()
             else:
                 QTimer.singleShot(20, self._on_live_overflow)
+        elif bool(payload.get("capped_walk_truncated")) and not (
+            self._indexer is not None and self._indexer.isRunning()
+        ) and not (self._coverage_scan_timer.isActive() and self._coverage_scan_reason):
+            # 超大规模目录爆发超出 4096 目录有界展开上限：不依赖「索引所有文件」开关，直接安排单工作线程补扫
+            scan_roots = [r for r in capped_roots if r] or (
+                list(self._index_roots) if self._index_roots else None
+            )
+            if time.time() >= self._full_scan_backoff_until:
+                self._schedule_full_coverage_scan(scan_roots, "live_dirs_capped")
         self._queue_pending_index_resume(pending_paths)
 
     def _queue_pending_index_resume(self, paths: list[str]) -> None:

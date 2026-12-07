@@ -120,30 +120,57 @@ DROP TRIGGER IF EXISTS trg_files_ad_fts_guard;
 DROP TRIGGER IF EXISTS trg_pages_raw_ai_fts_guard;
 DROP TRIGGER IF EXISTS trg_pages_raw_au_fts_guard;
 DROP TRIGGER IF EXISTS trg_pages_raw_ad_fts_guard;
-CREATE TRIGGER IF NOT EXISTS trg_files_ai_fts_guard_v2 AFTER INSERT ON files
+DROP TRIGGER IF EXISTS trg_files_ai_fts_guard_v2;
+DROP TRIGGER IF EXISTS trg_files_au_fts_guard_v2;
+DROP TRIGGER IF EXISTS trg_files_ad_fts_guard_v2;
+DROP TRIGGER IF EXISTS trg_pages_raw_ai_fts_guard_v2;
+DROP TRIGGER IF EXISTS trg_pages_raw_au_fts_guard_v2;
+DROP TRIGGER IF EXISTS trg_pages_raw_ad_fts_guard_v2;
+CREATE TRIGGER IF NOT EXISTS trg_files_ai_fts_guard_v3 AFTER INSERT ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='file_names_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'file_names_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='file_names_fts_map_unverified');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_files_au_fts_guard_v2 AFTER UPDATE OF name, path ON files
+CREATE TRIGGER IF NOT EXISTS trg_files_au_fts_guard_v3 AFTER UPDATE OF name, path ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='file_names_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'file_names_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='file_names_fts_map_unverified');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_files_ad_fts_guard_v2 AFTER DELETE ON files
+CREATE TRIGGER IF NOT EXISTS trg_files_ad_fts_guard_v3 AFTER DELETE ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
-  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='file_names_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'file_names_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='file_names_fts_map_unverified');
+  UPDATE meta SET value='1' WHERE key='pages_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'pages_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='pages_fts_map_unverified');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ai_fts_guard_v2 AFTER INSERT ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ai_fts_guard_v3 AFTER INSERT ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='pages_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'pages_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='pages_fts_map_unverified');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_au_fts_guard_v2 AFTER UPDATE ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_au_fts_guard_v3 AFTER UPDATE ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='pages_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'pages_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='pages_fts_map_unverified');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ad_fts_guard_v2 AFTER DELETE ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ad_fts_guard_v3 AFTER DELETE ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
+  UPDATE meta SET value='1' WHERE key='pages_fts_map_unverified';
+  INSERT INTO meta(key, value)
+  SELECT 'pages_fts_map_unverified', '1'
+  WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='pages_fts_map_unverified');
 END;
 """
 
@@ -478,6 +505,7 @@ def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
         ),
     )
     _backfill_fts_map(conn, "file_names_fts")
+    delete_meta(conn, "filename_only_fts_stripped")
     mark_fts_maps_verified(conn, "file_names_fts")
 
 
@@ -647,11 +675,12 @@ def upsert_file(
         "SELECT status FROM files WHERE path=?", (path,)
     ).fetchone()
     had_row = old_row is not None
-    expected_fn = (
-        0
-        if (old_row is not None and old_row["status"] == "filename_only")
-        else (1 if had_row else 0)
+    stripped_fn = (
+        old_row is not None
+        and old_row["status"] == "filename_only"
+        and meta_value(conn, "filename_only_fts_stripped") == "1"
     )
+    expected_fn = 0 if stripped_fn else (1 if had_row else 0)
     cur = conn.execute(
         """
         INSERT INTO files(
@@ -736,6 +765,7 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
         keep + keep,
     )
     conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
+    set_meta(conn, "filename_only_fts_stripped", "1")
     mark_fts_maps_verified(conn, "file_names_fts")
 
 
@@ -781,7 +811,11 @@ def delete_file(conn: sqlite3.Connection, path: str) -> None:
     raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fid,))
     old_raw_count = max(0, int(raw_cur.rowcount or 0))
     _delete_fts_rows(conn, "pages_fts", fid, expected_count=old_raw_count)
-    expected_fn = 0 if row["status"] == "filename_only" else 1
+    stripped_fn = (
+        row["status"] == "filename_only"
+        and meta_value(conn, "filename_only_fts_stripped") == "1"
+    )
+    expected_fn = 0 if stripped_fn else 1
     _delete_fts_rows(conn, "file_names_fts", fid, expected_count=expected_fn)
     conn.execute("DELETE FROM minhash WHERE file_id=?", (fid,))
     conn.execute("DELETE FROM files WHERE id=?", (fid,))

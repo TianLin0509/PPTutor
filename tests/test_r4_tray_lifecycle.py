@@ -884,3 +884,67 @@ def test_live_half_water_busy_requeue_preserves_drain_wakeup(qtbot, tmp_path, mo
         live.stop()
         live.wait(3000)
         conn.close()
+
+
+def test_live_overflow_exceeding_dir_cap_recovers_docs_when_index_all_files_disabled(
+    qtbot, tmp_path, monkeypatch
+):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    win._index_all_files_enabled = False
+    win._inventory_reconcile_timer.stop()
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".ppt",))
+
+    q_dir = tmp_path / "q_seed"
+    cap_root = tmp_path / "capped_burst"
+    q_dir.mkdir()
+    cap_root.mkdir()
+
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".ppt",),
+        index_all_files_provider=lambda: False,
+        max_pending=4,
+        max_overflow_dirs=2,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+    for i in range(4):
+        f = q_dir / f"seed-{i}.ppt"
+        f.write_bytes(b"ppt")
+        live.submit(str(f))
+
+    # 超出 max_overflow_dirs=2：提交 5 个不同新目录，第 1 个（槽内）与第 5 个（封顶外）各有真实 .ppt
+    first_ppt = cap_root / "d0" / "uncappedfirstppt.ppt"
+    last_ppt = cap_root / "d4" / "cappedfifthppt.ppt"
+    for idx in range(5):
+        sub = cap_root / f"d{idx}"
+        sub.mkdir()
+        if idx == 0:
+            first_ppt.write_bytes(b"ppt")
+            live.submit(str(first_ppt))
+        elif idx == 4:
+            last_ppt.write_bytes(b"ppt")
+            live.submit(str(last_ppt))
+        else:
+            live.submit(str(sub / f"phantom-{idx}.ppt"))
+
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'uncappedfirstppt'"
+                ).fetchone()[0] == 1
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'cappedfifthppt'"
+                ).fetchone()[0] == 1
+            ),
+            timeout=15000,
+        )
+    finally:
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()
