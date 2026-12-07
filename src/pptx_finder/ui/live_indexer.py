@@ -27,6 +27,9 @@ def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
     """将超出父目录槽位的溢出路径按盘符前两级目录前缀折叠为公共祖先根（上限 64 项，O(1) 内存）。"""
     if not parent:
         return
+    if parent == "*":
+        roots_map["__saturated__"] = "*"
+        return
     norm_parent = os.path.abspath(parent)
     drive, tail = os.path.splitdrive(norm_parent)
     parts = [p for p in tail.replace("/", "\\").split("\\") if p]
@@ -59,6 +62,8 @@ def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
                 continue
     by_drive: dict[str, list[str]] = {}
     for k in roots_map:
+        if k == "__saturated__":
+            continue
         kd = os.path.normcase(os.path.splitdrive(roots_map[k])[0]) or "__rel__"
         by_drive.setdefault(kd, []).append(k)
     victim_keys = max(by_drive.values(), key=len, default=[])
@@ -80,6 +85,9 @@ def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
         else:
             roots_map[merged_key] = merged_v
         roots_map[bkey] = norm_parent
+    else:
+        # 极端情况：64 个完全不同 UNC 共享根各占 1 桶，标记饱和交由补扫收拢
+        roots_map["__saturated__"] = "*"
 
 
 class LiveIndexer(QThread):
@@ -352,4 +360,5 @@ class LiveIndexer(QThread):
         finally:
             with self._lock:
                 self._in_flight = None
+            indexer.set_propagate_sqlite_busy(False)
             conn.close()

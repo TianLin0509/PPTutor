@@ -408,9 +408,11 @@ def _scan_known_index_changes(
     excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
     capped_walk_truncated = False
     if capped_roots:
+        if "*" in capped_roots:
+            capped_walk_truncated = True
         # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
         # 严格限制在用户配置的 index_roots 边界内（既能穿过共同祖先进入选定根，也绝不越界扫兄弟目录）。
-        bfs_q = deque(sorted((str(r) for r in capped_roots if r), key=str.casefold))
+        bfs_q = deque(sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold))
         visited_capped: set[str] = set()
         capped_dir_budget = 4096
         while bfs_q:
@@ -462,6 +464,8 @@ def _scan_known_index_changes(
                         capped_walk_truncated = True
     for row in rows:
         path = str(row["path"])
+        if not _inside_configured_roots(path):
+            continue
         changed = False
         try:
             stat = os.stat(ext_path(path))
@@ -8111,7 +8115,10 @@ class MainWindow(QMainWindow):
                 cap_map = {}
                 self._live_overflow_capped_roots = cap_map
             for root in capped_roots:
-                fold_capped_overflow_root(cap_map, root)
+                if root == "*":
+                    cap_map["__saturated__"] = "*"
+                else:
+                    fold_capped_overflow_root(cap_map, root)
             dir_cap = max(1, int(getattr(self._live, "_max_overflow_dirs", 512)))
             for parent in dirs:
                 key = os.path.normcase(parent)
@@ -8144,16 +8151,11 @@ class MainWindow(QMainWindow):
     def _run_scheduled_coverage_scan(self) -> None:
         if self._closing or not self._coverage_scan_reason:
             return
-        if self._coverage_scan_reason in (
-            "live_dirs_capped",
-            "inventory_live_overflow",
-            "automatic_retry_backoff",
-        ):
-            backoff_rem = self._full_scan_backoff_until - time.time()
-            if backoff_rem > 0:
-                self._coverage_scan_timer.setInterval(max(100, int(backoff_rem * 1000) + 50))
-                self._coverage_scan_timer.start()
-                return
+        backoff_rem = self._full_scan_backoff_until - time.time()
+        if backoff_rem > 0:
+            self._coverage_scan_timer.setInterval(max(100, int(backoff_rem * 1000) + 50))
+            self._coverage_scan_timer.start()
+            return
         index_busy = self._indexer is not None and self._indexer.isRunning()
         user_busy = (
             self._search_pending_req is not None

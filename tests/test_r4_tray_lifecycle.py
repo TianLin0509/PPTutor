@@ -465,9 +465,19 @@ def test_automatic_coverage_scan_does_not_clear_backoff(qtbot, tmp_path, monkeyp
         win._coverage_scan_reason = "journal_gap"
         win._coverage_scan_roots = None
         win._run_scheduled_coverage_scan()
+        # 退避期内包括 journal_gap 在内的自动补扫统一顺延，不提前抢跑
+        assert win._current_scan_automatic is False
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "journal_gap"
+
+        # 退避窗口到期后自动补扫正常启动，且不提前清零失败计数 _full_scan_failures
+        win._coverage_scan_timer.stop()
+        win._full_scan_backoff_until = time.time() - 1.0
+        win._run_scheduled_coverage_scan()
         assert win._current_scan_automatic is True
         assert win._full_scan_failures == 2
     finally:
+        win._coverage_scan_timer.stop()
         conn.close()
 
 
@@ -984,7 +994,9 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
             indexed_at=1.0,
         )
         conn.commit()
-        # 1) 即使折叠祖先为共同父目录 tmp_path 且存在范围外旧行，也只扫描用户选定的 SelectedA / SelectedB
+        # 修改范围外旧行的 mtime，对账必须完全跳过该范围外旧行（既不 scandir 也不重提交该旧行）
+        os.utime(known_outside, (time.time() + 50.0, time.time() + 50.0))
+        # 1) 即使折叠祖先为共同父目录 tmp_path 且存在范围外已修改旧行，也只返回 SelectedA / SelectedB 内文档
         scan_res = main_window_mod._scan_known_index_changes(
             str(tmp_path / "ui.db"),
             supported_exts=(".ppt",),
