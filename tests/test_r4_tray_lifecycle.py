@@ -996,7 +996,18 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         conn.commit()
         # 修改范围外旧行的 mtime，对账必须完全跳过该范围外旧行（既不 scandir 也不重提交该旧行）
         os.utime(known_outside, (time.time() + 50.0, time.time() + 50.0))
-        # 1) 即使折叠祖先为共同父目录 tmp_path 且存在范围外已修改旧行，也只返回 SelectedA / SelectedB 内文档
+        # 在 SelectedA 内建一条指向 OutsideSibling 的真实 Windows NTFS junction，验证封顶展开与对账绝不穿过 junction 越界
+        import subprocess
+
+        junc_inside_a = root_a / "junc_to_outside"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_inside_a), str(outside)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        # 1) 即使折叠祖先为共同父目录 tmp_path、存在范围外已修改旧行且 SelectedA 内有指向根外的 junction，也只返回 SelectedA / SelectedB 内文档
         scan_res = main_window_mod._scan_known_index_changes(
             str(tmp_path / "ui.db"),
             supported_exts=(".ppt",),
@@ -1105,5 +1116,9 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         assert win._coverage_scan_reason == "live_dirs_capped"
         assert win._coverage_scan_timer.interval() == win._FULL_COVERAGE_DELAY_MS
     finally:
+        try:
+            os.rmdir(root_a / "junc_to_outside")
+        except OSError:
+            pass
         win._coverage_scan_timer.stop()
         conn.close()

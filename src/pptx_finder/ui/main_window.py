@@ -370,6 +370,7 @@ def _scan_known_index_changes(
         rconn.close()
 
     norm_roots: list[tuple[str, str]] = []
+    real_roots: list[tuple[str, str]] = []
     if index_roots:
         for r in index_roots:
             if not r:
@@ -378,12 +379,37 @@ def _scan_known_index_changes(
             if not nr:
                 continue
             norm_roots.append((nr, nr + os.sep))
+            try:
+                rr = os.path.normcase(os.path.realpath(str(r))).rstrip("\\/")
+            except OSError:
+                rr = nr
+            if rr:
+                real_roots.append((rr, rr + os.sep))
+
+    def _is_reparse_dir(d: str) -> bool:
+        ep = ext_path(d)
+        try:
+            return bool(
+                os.path.islink(ep)
+                or (hasattr(os.path, "isjunction") and os.path.isjunction(ep))
+            )
+        except OSError:
+            return False
 
     def _inside_configured_roots(p: str) -> bool:
         if not norm_roots:
             return True
         np = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
-        return any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots)
+        if not any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots):
+            return False
+        if real_roots:
+            try:
+                rp = os.path.normcase(os.path.realpath(p)).rstrip("\\/")
+            except OSError:
+                return True
+            if not any(rp == rr or rp.startswith(rr_sep) for rr, rr_sep in real_roots):
+                return False
+        return True
 
     def _can_descend_for_roots(d: str) -> bool:
         if not norm_roots:
@@ -399,11 +425,13 @@ def _scan_known_index_changes(
     known_dirs = {
         d
         for d in (os.path.dirname(str(row["path"])) for row in rows)
-        if d and _inside_configured_roots(d)
+        if d and not _is_reparse_dir(d) and _inside_configured_roots(d)
     }
     if extra_dirs:
         known_dirs.update(
-            str(d) for d in extra_dirs if d and _inside_configured_roots(str(d))
+            str(d)
+            for d in extra_dirs
+            if d and not _is_reparse_dir(str(d)) and _inside_configured_roots(str(d))
         )
     excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
     capped_walk_truncated = False
@@ -411,7 +439,7 @@ def _scan_known_index_changes(
         if "*" in capped_roots:
             capped_walk_truncated = True
         # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
-        # 严格限制在用户配置的 index_roots 边界内（既能穿过共同祖先进入选定根，也绝不越界扫兄弟目录）。
+        # 严格限制在用户配置的 index_roots 边界内并阻断 NTFS junction / 符号链接越界（与 scanner.py 对齐）。
         bfs_q = deque(sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold))
         visited_capped: set[str] = set()
         capped_dir_budget = 4096
@@ -421,7 +449,7 @@ def _scan_known_index_changes(
             if ck in visited_capped:
                 continue
             visited_capped.add(ck)
-            if not _can_descend_for_roots(cdir):
+            if _is_reparse_dir(cdir) or not _can_descend_for_roots(cdir):
                 continue
             within_root = _inside_configured_roots(cdir)
             if within_root:
@@ -442,13 +470,17 @@ def _scan_known_index_changes(
             with sub_entries:
                 for sub in sub_entries:
                     try:
-                        is_sub_dir = sub.is_dir(follow_symlinks=False)
+                        is_reparse = bool(
+                            sub.is_symlink()
+                            or (hasattr(sub, "is_junction") and sub.is_junction())
+                        )
+                        is_sub_dir = (not is_reparse) and sub.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
                     if not is_sub_dir:
                         continue
                     sub_path = os.path.join(cdir, sub.name)
-                    if not _can_descend_for_roots(sub_path):
+                    if _is_reparse_dir(sub_path) or not _can_descend_for_roots(sub_path):
                         continue
                     if _inside_configured_roots(sub_path):
                         if policy is not None:
@@ -531,6 +563,8 @@ def _scan_known_index_changes(
         if new_paths >= new_scan_budget:
             scan_truncated = True
             break
+        if _is_reparse_dir(directory) or not _inside_configured_roots(directory):
+            continue
         if policy is not None:
             if policy.skip(directory, is_dir=True):
                 continue
@@ -552,11 +586,15 @@ def _scan_known_index_changes(
                     is_file = entry.is_file(follow_symlinks=False)
                 except OSError:
                     continue
+                if entry.is_symlink():
+                    continue
                 if not is_file or is_temporary_file(entry.name):
                     continue
                 if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
                     continue
                 path = os.path.join(directory, entry.name)
+                if not _inside_configured_roots(path):
+                    continue
                 if os.path.normcase(path) in known_paths:
                     continue
                 if policy is not None and policy.skip(path, is_dir=False):

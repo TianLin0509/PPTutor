@@ -937,3 +937,34 @@ def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, 
         with namestore.open_store(namestore.OVERLAY) as store5:
             kept5 = {store5.entry(i)[0] for i in range(store5.count)}
         assert kept5 == {str(live_first), str(live_second)}
+
+    # 40000 槽首尾全为离线卷 X:，中间放 1 条在线死项与 1 条在线活项，常规容量新增 1 条热项：
+    # 离线卷不消耗探测预算也不被驱逐，精确找到中间在线死项（lstat=2）且离线孤本 0 丢失
+    n_off = 40000
+    hot_extra = tmp_path / "hot_extra_40k.pptx"
+    hot_extra.write_bytes(b"ppt")
+    dead_mid = str(tmp_path / "dead_mid_40k.pptx")
+    ob6 = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        for idx in range(n_off):
+            if idx == 19999:
+                ob6.add(dead_mid, 100, 10)
+            elif idx == 20000:
+                ob6.add(str(live_first), 100, 10)
+            else:
+                ob6.add(f"{offline_drive}\\Off40k\\doc_{idx}.pptx", 100, 10)
+        ob6.write(kind=namestore.OVERLAY)
+    finally:
+        ob6.close()
+    res6 = inventory_overlay.reconcile_overlay(
+        (), ((os.path.normcase(str(hot_extra)), str(hot_extra), 2),), max_entries=n_off
+    )
+    assert res6["evicted"] == 1
+    assert res6["evicted_uncovered"] == 0
+    assert res6["overflowed"] is False
+    with namestore.open_store(namestore.OVERLAY) as store6:
+        kept6 = {store6.entry(i)[0] for i in range(store6.count)}
+    assert len(kept6) == n_off
+    assert dead_mid not in kept6
+    assert str(live_first) in kept6
+    assert str(hot_extra) in kept6

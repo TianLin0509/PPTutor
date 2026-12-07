@@ -274,51 +274,47 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                         if len(drop_positions) < need_drop:
                                             drop_positions.add(pos)
                 protected_positions: set[int] = set()
+                mounted_drives: dict[str, bool] = {}
+
+                def _is_offline_or_unc_path(p: str) -> bool:
+                    if p.startswith("\\\\"):
+                        return True
+                    drive, _ = os.path.splitdrive(p)
+                    if not drive:
+                        return False
+                    dkey = os.path.normcase(drive)
+                    mounted = mounted_drives.get(dkey)
+                    if mounted is None:
+                        try:
+                            mounted = os.path.isdir(drive + os.sep)
+                        except OSError:
+                            mounted = False
+                        mounted_drives[dkey] = mounted
+                    return not mounted
+
                 if len(drop_positions) < need_drop:
-                    # 8192 次有界 lstat 拆分为「队首最老窗口 4096 + 队尾最新窗口反向剩余预算（>=4096）」，
-                    # 既能就近清理最老死项、对 <=8192 规模实现 100% 全覆盖，又能双向保护队首与队尾新近区（如 tail-64）存活孤本；
-                    # 同时限制单轮最多访问 32768 个槽位，防止全 UNC/全离线极端层遍历 20 万路径。
+                    # 8192 次有界实际 lstat 拆分为「队首最老窗口 4096 + 队尾最新窗口反向剩余预算（>=4096）+ 首段余量回补」：
+                    # 离线卷/UNC 不消耗 lstat 预算且不写入 cached_paths（零额外内存增长），确保首尾含大量离线卷记录时仍能
+                    # 穿透至中段在线死项，同时对队首、首尾、队尾及 tail-64 等首尾窗口存活孤本实现双向保护。
                     n_elig = len(eligible)
                     mid_elig = (n_elig + 1) // 2
                     lstat_budget = 8192
                     head_lstat_cap = 4096
                     lstat_calls = 0
-                    mounted_drives: dict[str, bool] = {}
 
-                    def _probe_span(positions, call_cap: int, visit_cap: int) -> None:
+                    def _probe_span(positions, call_cap: int) -> None:
                         nonlocal lstat_calls
-                        visits = 0
                         for pos in positions:
-                            if (
-                                len(drop_positions) >= need_drop
-                                or lstat_calls >= call_cap
-                                or visits >= visit_cap
-                            ):
+                            if len(drop_positions) >= need_drop or lstat_calls >= call_cap:
                                 break
                             if pos in drop_positions or pos in protected_positions:
                                 continue
-                            visits += 1
                             p = cached_paths.get(pos)
                             if p is None:
                                 p = previous.entry(eligible[pos])[0]
-                                cached_paths[pos] = p
-                            if p.startswith("\\\\"):
+                            if _is_offline_or_unc_path(p):
                                 protected_positions.add(pos)
                                 continue
-                            drive, _ = os.path.splitdrive(p)
-                            if drive:
-                                dkey = os.path.normcase(drive)
-                                mounted = mounted_drives.get(dkey)
-                                if mounted is None:
-                                    try:
-                                        mounted = os.path.isdir(drive + os.sep)
-                                    except OSError:
-                                        mounted = False
-                                    mounted_drives[dkey] = mounted
-                                if not mounted:
-                                    # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
-                                    protected_positions.add(pos)
-                                    continue
                             lstat_calls += 1
                             try:
                                 os.lstat(ext_path(p))
@@ -333,11 +329,11 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             else:
                                 protected_positions.add(pos)
 
-                    _probe_span(range(0, mid_elig), head_lstat_cap, 16384)
+                    _probe_span(range(0, mid_elig), head_lstat_cap)
                     if len(drop_positions) < need_drop and lstat_calls < lstat_budget:
-                        _probe_span(
-                            range(n_elig - 1, mid_elig - 1, -1), lstat_budget, 16384
-                        )
+                        _probe_span(range(n_elig - 1, mid_elig - 1, -1), lstat_budget)
+                    if len(drop_positions) < need_drop and lstat_calls < lstat_budget:
+                        _probe_span(range(0, mid_elig), lstat_budget)
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)
                     net_new_keys = [
@@ -352,9 +348,9 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         need_drop -= trimmed
                 evicted_uncovered = 0
                 if len(drop_positions) < need_drop:
-                    # 优先淘汰尚未经 lstat 证实存在的未探测槽位（保守计入 evicted_uncovered 触发后台校准），
-                    # 绝不先淘汰已被 lstat 证实存活或受离线/权限保护的条目；仅当未探测槽位耗尽后才回退至 protected_positions。
-                    for prefer_unprotected in (True, False):
+                    # 三级回退顺序：1) 未探测的在线槽位 -> 2) 已证实存活的在线槽位（可由后台补扫恢复）
+                    # -> 3) 离线卷/UNC 槽位（卷离线期间无法靠扫描恢复，只要存在在线槽位就绝不先驱逐离线条目）。
+                    for tier in (0, 1, 2):
                         if len(drop_positions) >= need_drop:
                             break
                         for pos in range(len(eligible)):
@@ -362,8 +358,14 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                 break
                             if pos in drop_positions:
                                 continue
-                            if prefer_unprotected and pos in protected_positions:
-                                continue
+                            if tier < 2:
+                                p = cached_paths.get(pos)
+                                if p is None:
+                                    p = previous.entry(eligible[pos])[0]
+                                if _is_offline_or_unc_path(p):
+                                    continue
+                                if tier == 0 and pos in protected_positions:
+                                    continue
                             drop_positions.add(pos)
                             if pos not in covered_positions:
                                 evicted_uncovered += 1
