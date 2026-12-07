@@ -644,3 +644,79 @@ def test_standby_defers_index_done_and_preserves_dashboard_stale_across_other_pa
     finally:
         win._coverage_scan_timer.stop()
         conn.close()
+
+
+def test_live_overflow_reconcile_recovers_from_transient_sqlite_busy_and_skips_excluded_build_dir(
+        qtbot, tmp_path, monkeypatch):
+    import sqlite3
+    from pptx_finder import indexer
+
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".txt",))
+
+    # aaa_proj/build has 4,200 excluded build outputs sorting BEFORE zzz_docs/real.txt
+    proj = tmp_path / "aaa_proj"
+    build = proj / "build"
+    build.mkdir(parents=True)
+    (proj / "package.json").write_text("{}", encoding="utf-8")
+    for i in range(4200):
+        (build / f"gen-{i:04d}.txt").write_text("noise", encoding="utf-8")
+
+    docs = tmp_path / "zzz_docs"
+    docs.mkdir()
+    doomed = docs / "doomedbusy.txt"
+    doomed.write_text("doomedbusy", encoding="utf-8")
+    assert indexer.index_single(conn, str(doomed), supported_exts=(".txt",), index_all_files=True)
+
+    real_new = docs / "realvaliddeck.txt"
+    real_new.write_text("realvaliddeck", encoding="utf-8")
+
+    real_scan = main_window_mod._scan_known_index_changes
+    attempts = {"n": 0}
+
+    def flaky_scan(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(main_window_mod, "_scan_known_index_changes", flaky_scan)
+
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".txt",),
+        index_all_files_provider=lambda: True,
+        max_pending=2,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+    for i in range(2):
+        p = docs / f"fill-{i}.txt"
+        p.write_text("fill", encoding="utf-8")
+        live.submit(str(p))
+    # While full at cap=2, drop events from excluded build dir, deleted file, and valid new file!
+    live.submit(str(build / "gen-0001.txt"))
+    doomed.unlink()
+    live.submit(str(doomed))
+    live.submit(str(real_new))
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                attempts["n"] >= 3
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'doomedbusy'"
+                ).fetchone()[0] == 0
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'realvaliddeck'"
+                ).fetchone()[0] == 1
+            ),
+            timeout=15000,
+        )
+    finally:
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()

@@ -61,6 +61,7 @@ class LiveIndexer(QThread):
         self._overflow_dirs_capped = False
         self._overflow_latched = False
         self._overflow_dropped = 0
+        self._drain_armed = False
 
     def submit(self, path: str) -> None:
         """主线程调用：仅入队，立即返回（不阻塞 UI）。"""
@@ -132,6 +133,22 @@ class LiveIndexer(QThread):
             except Exception:  # noqa: BLE001
                 log.warning("live index seed-overflow wakeup failed", exc_info=True)
 
+    def arm_drain_callback(self) -> None:
+        if self._stop.is_set():
+            return
+        fire_now = False
+        with self._lock:
+            if not self._queued:
+                self._drain_armed = False
+                fire_now = True
+            else:
+                self._drain_armed = True
+        if fire_now and self._on_overflow_drained is not None:
+            try:
+                self._on_overflow_drained()
+            except Exception:  # noqa: BLE001
+                log.warning("live index arm-drain wakeup failed", exc_info=True)
+
     def overflow_stats(self) -> dict:
         with self._lock:
             return {
@@ -177,8 +194,15 @@ class LiveIndexer(QThread):
                     self._queued.discard(item)
                     if self._overflow_latched and len(self._queued) <= self._max_pending // 2:
                         self._overflow_latched = False
+                        self._drain_armed = False
                         fire_drained = True
-                    elif not self._queued and (self._overflow_dirs or self._overflow_dirs_capped):
+                    elif self._drain_armed and len(self._queued) <= self._max_pending // 2:
+                        self._drain_armed = False
+                        fire_drained = True
+                    elif not self._queued and (
+                        self._overflow_dirs or self._overflow_dirs_capped or self._drain_armed
+                    ):
+                        self._drain_armed = False
                         fire_drained = True
                 try:
                     kwargs = {}

@@ -359,3 +359,108 @@ def test_full_overlay_prioritizes_main_covered_or_dead_before_uncovered_and_flag
     assert res2["evicted"] == 1
     assert res2["evicted_uncovered"] == 1
     assert res2["overflowed"] is True
+
+
+def test_overlay_chunked_main_lookup_past_1024_and_truncated_dirty_dir_preserves_old(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "app"))
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    uncovered = []
+    for i in range(1100):
+        p = docs / f"u-{i:04d}.txt"
+        p.write_text("u", encoding="utf-8")
+        uncovered.append(p)
+    covered = []
+    for i in range(40):
+        p = docs / f"c-{i:04d}.txt"
+        p.write_text("c", encoding="utf-8")
+        covered.append(p)
+
+    mb = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        for p in covered:
+            mb.add(str(p), 1, 1)
+        mb.write(kind=namestore.MAIN)
+    finally:
+        mb.close()
+
+    ob = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        for p in uncovered + covered:
+            ob.add(str(p), 1, 2)
+        ob.write(kind=namestore.OVERLAY)
+    finally:
+        ob.close()
+
+    hot_files = []
+    for i in range(20):
+        p = docs / f"h-{i:02d}.txt"
+        p.write_text("h", encoding="utf-8")
+        hot_files.append((os.path.normcase(str(p)), str(p), i + 1))
+    res = inventory_overlay.reconcile_overlay((), hot_files, max_entries=1140)
+    assert res["evicted"] == 20
+    assert res["evicted_uncovered"] == 0
+    assert res["overflowed"] is False
+    with namestore.open_store(namestore.OVERLAY) as store:
+        kept = {Path(store.entry(i)[0]) for i in range(store.count)}
+    assert set(uncovered).issubset(kept)
+
+    # Half B: dirty dirA truncates at max_entries before dirB is checked -> dirB's previous row stays eligible.
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    for i in range(5):
+        (dir_a / f"a-{i}.txt").write_text("a", encoding="utf-8")
+    b_keep = dir_b / "b-keep.txt"
+    b_keep.write_text("b", encoding="utf-8")
+    ob2 = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob2.add(str(b_keep), 1, 2)
+        ob2.write(kind=namestore.OVERLAY)
+    finally:
+        ob2.close()
+    res_trunc = inventory_overlay.reconcile_overlay((str(dir_a), str(dir_b)), (), max_entries=3)
+    assert res_trunc["overflowed"] is True
+
+
+def test_fts_guard_triggers_detect_old_version_interior_write_and_fast_init_db(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_FULL_MAX", 10)
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_HEAD_ROWS", 2)
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_TAIL_ROWS", 2)
+    with db.connect(tmp_path / "index.db") as conn:
+        db.init_db(conn)
+        fids = []
+        for i in range(20):
+            fid = db.upsert_file(
+                conn, path=str(tmp_path / f"f{i}.pptx"), name=f"Deck{i}", ext=".pptx",
+                size=10, mtime=1, content_hash="", page_count=1,
+                status="ok", error="", indexed_at=1,
+            )
+            db.replace_pages(conn, fid, [(1, f"tok{i}", f"tok{i}")])
+            fids.append(fid)
+        conn.commit()
+        assert db.meta_value(conn, "fts_map_unverified") in (None, "")
+
+        # Simulate old version writing interior row (rowid=10, outside head=2 and tail=2!)
+        # while touching pages_raw without updating pages_fts_map.
+        conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fids[9],))
+        conn.execute("INSERT OR REPLACE INTO pages_raw(file_id,page_no,raw_text) VALUES(?,1,'oldver')", (fids[10],))
+        conn.execute("DELETE FROM pages_fts WHERE rowid=10")
+        conn.execute(
+            "INSERT INTO pages_fts(rowid,content,file_id,page_no) VALUES(10,'hijackedinterior',?,1)",
+            (fids[10],),
+        )
+        conn.commit()
+        assert db.meta_value(conn, "fts_map_unverified") == "1"
+
+        db.init_db(conn)
+        assert db.meta_value(conn, "fts_map_unverified") in (None, "")
+        _assert_fts_maps(conn)
+        db.replace_pages(conn, fids[9], [(1, "newtok9", "newtok9")])
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'hijackedinterior'"
+        ).fetchone()[0] == 1

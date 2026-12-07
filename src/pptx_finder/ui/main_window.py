@@ -328,6 +328,8 @@ def _scan_known_index_changes(
     supported_exts: tuple[str, ...] | set[str] | None = None,
     extra_dirs: tuple[str, ...] | set[str] | None = None,
     check_missing: bool = False,
+    index_roots: tuple[str, ...] | list[str] | None = None,
+    explicit_output_roots: tuple[str, ...] | set[str] | None = None,
 ) -> dict:
     """Cheap startup reconciliation that never walks the disks.
 
@@ -335,11 +337,16 @@ def _scan_known_index_changes(
     handed to ``LiveIndexer`` later, so this worker performs no parsing and
     cannot monopolise a CPU core like the former 24-hour full-drive scan.
     """
-    conn = db.connect(conn_path)
+    from .. import config as config_mod
+    from ..path_policy import IndexPathPolicy, is_project_output_path, is_temporary_file
+
+    rconn = db.connect_readonly(conn_path, busy_timeout_ms=3000)
     now = time.time()
     candidates: list[str] = []
     pending_paths: list[str] = []
     mounted_cache: dict[str, bool] = {}
+    explicit_out = tuple(explicit_output_roots or ())
+    policy = IndexPathPolicy(index_roots) if index_roots else None
     try:
         allowed_exts = {
             ext.lower()
@@ -349,134 +356,169 @@ def _scan_known_index_changes(
         # 全表拉进 Python 再过滤会拖垮启动 reconcile（内容口径不变，仍只看 allowed_exts）。
         qmarks = ",".join("?" * len(allowed_exts))
         rows = [
-            row for row in conn.execute(
+            row for row in rconn.execute(
                 "SELECT path, ext, size, mtime, status, parse_failures, retry_after FROM files "
                 f"WHERE lower(ext) IN ({qmarks})",
                 tuple(sorted(allowed_exts)),
             ).fetchall()
             if str(row["ext"] or "").lower() in allowed_exts
         ]
-        known_paths = {os.path.normcase(str(row["path"])) for row in rows}
-        known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
-        if extra_dirs:
-            known_dirs.update(str(d) for d in extra_dirs if d)
-        for row in rows:
-            path = str(row["path"])
-            changed = False
-            try:
-                stat = os.stat(ext_path(path))
-            except FileNotFoundError:
-                # 冷启动时整盘/U 盘未挂载不能当成删除；但运行期 LiveIndexer 队列满载
-                # 丢弃过事件后，所在盘符在线而文件消失就是真实删除，交给 index_single 清理。
-                if check_missing:
-                    drive_key = os.path.normcase(os.path.splitdrive(path)[0])
-                    mounted = mounted_cache.get(drive_key)
-                    if mounted is None:
-                        mounted = _volume_root_mounted(path)
-                        mounted_cache[drive_key] = mounted
-                    if mounted:
-                        candidates.append(path)
-                continue
-            except OSError:
-                # Offline/cloud drives can make stat fail transiently. Treating
-                # that as deletion would create a false-negative search result.
-                continue
-            else:
-                if row["status"] == "pending":
-                    pending_paths.append(path)
-                    continue
-                changed = (
-                    int(stat.st_size) != int(row["size"])
-                    or abs(float(stat.st_mtime) - float(row["mtime"])) > 1e-6
-                )
-                if not changed and row["status"] == "cloud_placeholder":
-                    # Hydration can flip only file attributes while preserving
-                    # logical size and mtime.
-                    changed = not indexer_mod._is_cloud_placeholder(path, stat)
-                elif not changed and row["status"] == "error":
-                    changed = (
-                        int(row["parse_failures"] or 0)
-                        < indexer_mod.MAX_UNCHANGED_PARSE_FAILURES
-                        and now >= float(row["retry_after"] or 0)
-                    )
-            if changed:
-                candidates.append(path)
-
-        # Discover offline-created siblings without recursing across disks.
-        # This covers normal "saved a new deck next to existing work" while
-        # keeping the daily check proportional to known folders.
-        cap = max(1, int(limit))
-        new_scan_budget = max(cap * 2, 4096)
-        scan_truncated = False
-        folders_checked = 0
-        new_paths = 0
-        for directory in sorted(known_dirs, key=str.casefold):
-            if not directory:
-                continue
-            if new_paths >= new_scan_budget:
-                scan_truncated = True
-                break
-            try:
-                entries = os.scandir(ext_path(directory))
-            except OSError:
-                continue
-            folders_checked += 1
-            with entries:
-                for entry in entries:
-                    try:
-                        is_file = entry.is_file(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not is_file or entry.name.startswith("~$"):
-                        continue
-                    if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
-                        continue
-                    path = os.path.join(directory, entry.name)
-                    if os.path.normcase(path) in known_paths:
-                        continue
-                    candidates.append(path)
-                    known_paths.add(os.path.normcase(path))
-                    new_paths += 1
-                    if new_paths >= new_scan_budget:
-                        scan_truncated = True
-                        break
-
-        ordered = sorted(set(candidates), key=str.casefold)
-        cursor = db.meta_value(conn, db.META_KNOWN_RECONCILE_CURSOR, "")
-        start = 0
-        if cursor and ordered:
-            if cursor in ordered:
-                start = (ordered.index(cursor) + 1) % len(ordered)
-            else:
-                cursor_key = cursor.casefold()
-                start = next(
-                    (i for i, path in enumerate(ordered) if path.casefold() > cursor_key),
-                    0,
-                )
-        rotated = ordered[start:] + ordered[:start]
-        selected = rotated[:cap]
-        remaining = max(0, len(ordered) - len(selected)) + (1 if scan_truncated else 0)
-        # Advance the freshness marker only after a clean pass. When changes
-        # are merely queued, keep it stale so a quick shutdown cannot lose
-        # those paths for the next 24 hours.
-        if not ordered and not pending_paths:
-            db.set_meta(conn, db.META_LAST_KNOWN_RECONCILE_AT, str(now))
-            db.delete_meta(conn, db.META_KNOWN_RECONCILE_CURSOR)
-        elif selected:
-            # Rotate capped batches across launches so a permanently failing
-            # early path cannot starve later changes.
-            db.set_meta(conn, db.META_KNOWN_RECONCILE_CURSOR, selected[-1])
-        conn.commit()
-        return {
-            "checked": len(rows),
-            "paths": selected,
-            "pending_paths": sorted(set(pending_paths), key=str.casefold),
-            "remaining": remaining,
-            "folders_checked": folders_checked,
-            "new_paths": new_paths,
-        }
+        cursor = db.meta_value(rconn, db.META_KNOWN_RECONCILE_CURSOR, "")
+        dir_cursor = db.meta_value(rconn, db.META_KNOWN_RECONCILE_DIR_CURSOR, "")
     finally:
-        conn.close()
+        rconn.close()
+
+    known_paths = {os.path.normcase(str(row["path"])) for row in rows}
+    known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
+    if extra_dirs:
+        known_dirs.update(str(d) for d in extra_dirs if d)
+    for row in rows:
+        path = str(row["path"])
+        changed = False
+        try:
+            stat = os.stat(ext_path(path))
+        except FileNotFoundError:
+            # 冷启动时整盘/U 盘未挂载不能当成删除；但运行期 LiveIndexer 队列满载
+            # 丢弃过事件后，所在盘符在线而文件消失就是真实删除，交给 index_single 清理。
+            if check_missing:
+                drive_key = os.path.normcase(os.path.splitdrive(path)[0])
+                mounted = mounted_cache.get(drive_key)
+                if mounted is None:
+                    mounted = _volume_root_mounted(path)
+                    mounted_cache[drive_key] = mounted
+                if mounted:
+                    candidates.append(path)
+            continue
+        except OSError:
+            # Offline/cloud drives can make stat fail transiently. Treating
+            # that as deletion would create a false-negative search result.
+            continue
+        else:
+            if row["status"] == "pending":
+                pending_paths.append(path)
+                continue
+            changed = (
+                int(stat.st_size) != int(row["size"])
+                or abs(float(stat.st_mtime) - float(row["mtime"])) > 1e-6
+            )
+            if not changed and row["status"] == "cloud_placeholder":
+                # Hydration can flip only file attributes while preserving
+                # logical size and mtime.
+                changed = not indexer_mod._is_cloud_placeholder(path, stat)
+            elif not changed and row["status"] == "error":
+                changed = (
+                    int(row["parse_failures"] or 0)
+                    < indexer_mod.MAX_UNCHANGED_PARSE_FAILURES
+                    and now >= float(row["retry_after"] or 0)
+                )
+        if changed:
+            candidates.append(path)
+
+    # Discover offline-created siblings without recursing across disks.
+    # Pre-filter excluded/project-output directories and rotate directory cursor on
+    # budget truncation so an early noisy folder can never starve later valid folders.
+    cap = max(1, int(limit))
+    new_scan_budget = max(cap * 2, 4096)
+    scan_truncated = False
+    last_scanned_dir = ""
+    folders_checked = 0
+    new_paths = 0
+    sorted_dirs = sorted((d for d in known_dirs if d), key=str.casefold)
+    if dir_cursor and sorted_dirs:
+        if dir_cursor in sorted_dirs:
+            d_start = (sorted_dirs.index(dir_cursor) + 1) % len(sorted_dirs)
+        else:
+            dc_key = dir_cursor.casefold()
+            d_start = next(
+                (i for i, d in enumerate(sorted_dirs) if d.casefold() > dc_key),
+                0,
+            )
+        sorted_dirs = sorted_dirs[d_start:] + sorted_dirs[:d_start]
+    excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
+    for directory in sorted_dirs:
+        if new_paths >= new_scan_budget:
+            scan_truncated = True
+            break
+        if policy is not None:
+            if policy.skip(directory, is_dir=True):
+                continue
+        else:
+            leaf = os.path.basename(directory.rstrip("\\/")).casefold()
+            if leaf in excluded_dir_names:
+                continue
+        if is_project_output_path(directory, explicit_output_roots=explicit_out):
+            continue
+        try:
+            entries = os.scandir(ext_path(directory))
+        except OSError:
+            continue
+        folders_checked += 1
+        last_scanned_dir = directory
+        with entries:
+            for entry in entries:
+                try:
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_file or is_temporary_file(entry.name):
+                    continue
+                if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
+                    continue
+                path = os.path.join(directory, entry.name)
+                if os.path.normcase(path) in known_paths:
+                    continue
+                if policy is not None and policy.skip(path, is_dir=False):
+                    continue
+                if is_project_output_path(path, explicit_output_roots=explicit_out):
+                    continue
+                candidates.append(path)
+                known_paths.add(os.path.normcase(path))
+                new_paths += 1
+                if new_paths >= new_scan_budget:
+                    scan_truncated = True
+                    break
+
+    ordered = sorted(set(candidates), key=str.casefold)
+    start = 0
+    if cursor and ordered:
+        if cursor in ordered:
+            start = (ordered.index(cursor) + 1) % len(ordered)
+        else:
+            cursor_key = cursor.casefold()
+            start = next(
+                (i for i, path in enumerate(ordered) if path.casefold() > cursor_key),
+                0,
+            )
+    rotated = ordered[start:] + ordered[:start]
+    selected = rotated[:cap]
+    remaining = max(0, len(ordered) - len(selected)) + (1 if scan_truncated else 0)
+    try:
+        wconn = db.connect(conn_path)
+        try:
+            if not ordered and not pending_paths and not scan_truncated:
+                db.set_meta(wconn, db.META_LAST_KNOWN_RECONCILE_AT, str(now))
+                db.delete_meta(wconn, db.META_KNOWN_RECONCILE_CURSOR)
+                db.delete_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR)
+            else:
+                if selected:
+                    db.set_meta(wconn, db.META_KNOWN_RECONCILE_CURSOR, selected[-1])
+                if scan_truncated and last_scanned_dir:
+                    db.set_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR, last_scanned_dir)
+                elif not scan_truncated:
+                    db.delete_meta(wconn, db.META_KNOWN_RECONCILE_DIR_CURSOR)
+            wconn.commit()
+        finally:
+            wconn.close()
+    except sqlite3.OperationalError:
+        _log.debug("known reconcile cursor update skipped due to busy database", exc_info=True)
+    return {
+        "checked": len(rows),
+        "paths": selected,
+        "pending_paths": sorted(set(pending_paths), key=str.casefold),
+        "remaining": remaining,
+        "folders_checked": folders_checked,
+        "new_paths": new_paths,
+    }
 
 
 def _count_inventory_leftovers(conn) -> int:
@@ -1429,9 +1471,10 @@ class MainWindow(QMainWindow):
         self._standby_slim_timer.setSingleShot(True)
         self._standby_slim_timer.setInterval(self._STANDBY_SLIM_DELAY_MS)
         self._standby_slim_timer.timeout.connect(self._slim_hidden_memory)
+        self._use_policy_roots = bool(do_index or roots is not None)
         if self._index_all_files_enabled:
             try:
-                if do_index or roots is not None:
+                if self._use_policy_roots:
                     try:
                         # 生产启动或显式指定 roots 时顺手剔掉已被索引规则排除的路径（旧数据自净）
                         self._hot_names.restore_from_disk(index_roots=self._index_roots)
@@ -1443,6 +1486,8 @@ class MainWindow(QMainWindow):
                     self._hot_write_timer.start()   # 剔过条目：重写一次热层文件
             except Exception:  # noqa: BLE001 热层坏了就当空的，不影响启动
                 _log.warning("hot name layer restore failed", exc_info=True)
+        if do_index and self._db_path:
+            QTimer.singleShot(12_000, self._schedule_background_fts_verify)
         self._last_full_scan_wall = 0.0  # 上次完整扫描成功结束的时间（time.time）
         # 已知文件对账单飞：最多 1 轮在途 + 1 轮尾随，断档风暴不再一次建十几个线程
         self._known_reconcile_inflight = False
@@ -7835,6 +7880,22 @@ class MainWindow(QMainWindow):
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
         task.start()
 
+    def _schedule_background_fts_verify(self) -> None:
+        if self._closing:
+            return
+        conn_path = _sqlite_file_path(self._conn)
+        if not conn_path:
+            return
+        task = BackgroundTask(
+            lambda conn_path=conn_path: db.verify_fts_maps_full(conn_path),
+            "background-fts-map-verify",
+        )
+        self._bg_tasks.append(task)
+        task.finished.connect(
+            lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None
+        )
+        task.start()
+
     def _schedule_known_index_reconcile(self, token: int) -> None:
         """Reconcile only paths already in the DB; never walk whole drives.
 
@@ -7866,15 +7927,24 @@ class MainWindow(QMainWindow):
             max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
             if (extra_dirs or check_missing) else 200
         )
+        policy_roots = (
+            tuple(self._index_roots)
+            if getattr(self, "_use_policy_roots", False) and self._index_roots
+            else None
+        )
+        explicit_out = tuple(getattr(self, "_explicit_output_roots", ()) or ())
         self._known_reconcile_inflight = True
         task = BackgroundTask(
             (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts(),
-                extra_dirs=extra_dirs, batch_limit=batch_limit, check_missing=check_missing:
+                extra_dirs=extra_dirs, batch_limit=batch_limit, check_missing=check_missing,
+                policy_roots=policy_roots, explicit_out=explicit_out:
                 _scan_known_index_changes(
                     conn_path, supported_exts=exts,
                     extra_dirs=extra_dirs, limit=batch_limit,
                     check_missing=check_missing,
+                    index_roots=policy_roots,
+                    explicit_output_roots=explicit_out,
                 )
             ) if (extra_dirs or check_missing) else (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts():
@@ -7954,6 +8024,24 @@ class MainWindow(QMainWindow):
         finally:
             self._starting_automatic_coverage = False
 
+    def _restore_live_overflow_todo(
+        self, extra_dirs: tuple[str, ...], check_missing: bool
+    ) -> None:
+        if check_missing:
+            self._live_overflow_check_missing = True
+        if extra_dirs:
+            extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+            if extra_map is None:
+                extra_map = {}
+                self._live_overflow_extra_dirs = extra_map
+            for parent in extra_dirs:
+                key = os.path.normcase(parent)
+                if key not in extra_map:
+                    if len(extra_map) < 512:
+                        extra_map[key] = parent
+                    else:
+                        self._inventory_dirs_overflowed = True
+
     def _on_known_index_reconciled(
         self,
         token: int,
@@ -7966,7 +8054,15 @@ class MainWindow(QMainWindow):
             return
         if not isinstance(payload, dict):
             self._startup_index_check_error = "known_reconcile_failed"
+            if extra_dirs or check_missing:
+                # SQLITE_BUSY 等瞬时故障导致对账异常时：恢复溢出目录与删除核查标记并指数退避重试
+                self._restore_live_overflow_todo(extra_dirs, check_missing)
+                failures = min(6, int(getattr(self, "_known_reconcile_failures", 0)) + 1)
+                self._known_reconcile_failures = failures
+                delay_ms = min(5000, 100 * (2 ** (failures - 1)))
+                QTimer.singleShot(delay_ms, self._on_live_overflow)
             return
+        self._known_reconcile_failures = 0
         paths = [p for p in payload.get("paths", []) if isinstance(p, str) and p]
         pending_paths = [
             p for p in payload.get("pending_paths", []) if isinstance(p, str) and p
@@ -7979,10 +8075,12 @@ class MainWindow(QMainWindow):
         if self._startup_known_remaining > 0 and (extra_dirs or check_missing):
             if check_missing:
                 self._live_overflow_check_missing = True
-            if extra_dirs and self._live is not None:
-                # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
-                self._live.seed_overflow_dirs(extra_dirs)
-            elif self._live is None or self._live.pending_count() == 0:
+            if self._live is not None:
+                if extra_dirs:
+                    # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
+                    self._live.seed_overflow_dirs(extra_dirs)
+                self._live.arm_drain_callback()
+            else:
                 QTimer.singleShot(20, self._on_live_overflow)
         self._queue_pending_index_resume(pending_paths)
 

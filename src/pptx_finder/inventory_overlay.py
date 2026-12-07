@@ -155,7 +155,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             return {**totals, "entries": 0, "unchanged": True}
         builder = namestore.NameStoreBuilder()
         latest = {}
-        dirty = {os.path.normcase(os.path.abspath(d)) for d in dirs}
+        completed_dirty: set[str] = set()
         hot_keys = {key for key, _path, _seq in hot}
 
         for key, path, seq in hot:
@@ -173,6 +173,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             totals["hot_folded"].append((key, seq))
 
         for directory in dirs:
+            truncated_dir = False
             try:
                 for key, record in _directory_delta(
                     directory, baseline=baseline, snapshot_at=snapshot_at,
@@ -182,9 +183,14 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         continue
                     if len(latest) >= max_entries:
                         totals["overflowed"] = True
+                        truncated_dir = True
                         break
                     latest[key] = record
                 totals["dirs"] += 1
+                if not truncated_dir:
+                    completed_dirty.add(os.path.normcase(os.path.abspath(directory)))
+                else:
+                    break
             except OSError:
                 continue
         if previous is not None:
@@ -196,7 +202,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
                 key = os.path.normcase(path)
                 if (key in latest or key in hot_keys or key in seen
-                        or os.path.normcase(os.path.dirname(path)) in dirty):
+                        or os.path.normcase(os.path.dirname(path)) in completed_dirty):
                     continue
                 seen.add(key)
                 eligible.append(i)
@@ -208,28 +214,53 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                     path, _name, size, mtime, is_dir = previous.entry(i)
                     builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
             else:
-                # 优先在最老窗口内淘汰「主索引已有记录」或「磁盘已不存在」的条目，
-                # 避免满载 FIFO 把仅存在于增量层的存活文件直接挤丢；若窗口内全是
-                # 未入主索引的存活文件而被迫淘汰，则标记 overflowed 让后台低优压缩进主索引。
-                probe_len = min(len(eligible), max(need_evict * 8, 1024), 8192)
-                probe_paths = [previous.entry(eligible[pos])[0] for pos in range(probe_len)]
-                covered_in_main: set[str] = set()
-                if header is not None and header[0] <= baseline_max_records and probe_paths:
-                    probe_dirs = {
-                        d for d in (os.path.dirname(p) for p in probe_paths) if d
-                    }
-                    if probe_dirs:
-                        main = namestore.open_store(namestore.MAIN)
-                        if main is not None:
-                            with main:
-                                covered_in_main = set(main.entries_for_directories(probe_dirs))
+                # 1) 先在全量 eligible 上按 4096 块分批用紧凑目录映射筛出「主索引已覆盖」条目（纯内存、零磁盘 stat）；
+                # 2) 若仍不足 need_evict，在有界本地窗口内淘汰磁盘已不存在条目（跳过 UNC 远程路径防阻塞）；
+                # 3) 确需淘汰仅存在于增量层的存活孤本时，记录 evicted_uncovered 并置 overflowed=True 触发低优主索引合并。
                 drop_positions: set[int] = set()
-                for pos, p in enumerate(probe_paths):
-                    if len(drop_positions) >= need_evict:
-                        break
-                    key = os.path.normcase(p)
-                    if key in covered_in_main or not os.path.lexists(ext_path(p)):
-                        drop_positions.add(pos)
+                covered_positions: set[int] = set()
+                cached_paths: dict[int, str] = {}
+                if header is not None and header[0] <= baseline_max_records and len(eligible) > 0:
+                    main = namestore.open_store(namestore.MAIN)
+                    if main is not None:
+                        with main:
+                            chunk_step = 4096
+                            for start in range(0, len(eligible), chunk_step):
+                                if len(drop_positions) >= need_evict:
+                                    break
+                                stop = min(len(eligible), start + chunk_step)
+                                chunk_paths = []
+                                chunk_dirs = set()
+                                for pos in range(start, stop):
+                                    p = previous.entry(eligible[pos])[0]
+                                    cached_paths[pos] = p
+                                    chunk_paths.append((pos, p))
+                                    parent = os.path.dirname(p)
+                                    if parent:
+                                        chunk_dirs.add(parent)
+                                if not chunk_dirs:
+                                    continue
+                                covered = set(main.entries_for_directories(chunk_dirs))
+                                if not covered:
+                                    continue
+                                for pos, p in chunk_paths:
+                                    if os.path.normcase(p) in covered:
+                                        covered_positions.add(pos)
+                                        if len(drop_positions) < need_evict:
+                                            drop_positions.add(pos)
+                if len(drop_positions) < need_evict:
+                    stat_limit = min(len(eligible), max(need_evict * 8, 2048), 8192)
+                    for pos in range(stat_limit):
+                        if len(drop_positions) >= need_evict:
+                            break
+                        if pos in drop_positions:
+                            continue
+                        p = cached_paths.get(pos)
+                        if p is None:
+                            p = previous.entry(eligible[pos])[0]
+                            cached_paths[pos] = p
+                        if not p.startswith("\\\\") and not os.path.lexists(ext_path(p)):
+                            drop_positions.add(pos)
                 evicted_uncovered = 0
                 if len(drop_positions) < need_evict:
                     for pos in range(len(eligible)):
@@ -237,12 +268,15 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             break
                         if pos in drop_positions:
                             continue
-                        p = probe_paths[pos] if pos < probe_len else previous.entry(eligible[pos])[0]
+                        p = cached_paths.get(pos)
+                        if p is None:
+                            p = previous.entry(eligible[pos])[0]
                         drop_positions.add(pos)
-                        if os.path.normcase(p) not in covered_in_main and os.path.lexists(
-                            ext_path(p)
+                        if pos not in covered_positions and (
+                            p.startswith("\\\\") or os.path.lexists(ext_path(p))
                         ):
                             evicted_uncovered += 1
+                del cached_paths
                 totals["evicted_uncovered"] = evicted_uncovered
                 if evicted_uncovered > 0:
                     totals["overflowed"] = True

@@ -373,6 +373,7 @@ def purge_non_content_filename_only(
         f"AND lower(ext) NOT IN ({qmarks})",
         keep,
     )
+    db.mark_fts_maps_verified(conn)
     conn.commit()
     return int(cur.rowcount or 0)
 
