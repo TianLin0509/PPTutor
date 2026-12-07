@@ -256,6 +256,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                 stat_limit = 0
                 if len(drop_positions) < need_drop:
                     stat_limit = min(len(eligible), max(need_drop * 8, 2048), 8192)
+                    mounted_drives: dict[str, bool] = {}
                     for pos in range(stat_limit):
                         if len(drop_positions) >= need_drop:
                             break
@@ -265,7 +266,22 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         if p is None:
                             p = previous.entry(eligible[pos])[0]
                             cached_paths[pos] = p
-                        if not p.startswith("\\\\") and not os.path.lexists(ext_path(p)):
+                        if p.startswith("\\\\"):
+                            continue
+                        drive, _ = os.path.splitdrive(p)
+                        if drive:
+                            dkey = os.path.normcase(drive)
+                            mounted = mounted_drives.get(dkey)
+                            if mounted is None:
+                                try:
+                                    mounted = os.path.isdir(drive + os.sep)
+                                except OSError:
+                                    mounted = False
+                                mounted_drives[dkey] = mounted
+                            if not mounted:
+                                # 临时拔出/离线的本地卷绝不当成已删除文件静默淘汰
+                                continue
+                        if not os.path.lexists(ext_path(p)):
                             drop_positions.add(pos)
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)

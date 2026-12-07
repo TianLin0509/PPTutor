@@ -376,7 +376,7 @@ def purge_non_content_filename_only(
         keep,
     )
     db.delete_meta(conn, "filename_only_fts_kept_exts")
-    db.mark_fts_maps_verified(conn, "file_names_fts")
+    db.mark_fts_maps_verified(conn)
     conn.commit()
     return int(cur.rowcount or 0)
 

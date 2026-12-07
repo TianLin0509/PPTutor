@@ -748,3 +748,36 @@ def test_fts_guard_triggers_v3_never_conflict_with_upsert_or_rollback_and_filena
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "app"))
+    d_live = tmp_path / "live_d.pptx"
+    d_live.write_bytes(b"ppt")
+    dirty_dir = tmp_path / "dirty_new"
+    dirty_dir.mkdir()
+    (dirty_dir / "new_d.pptx").write_bytes(b"ppt")
+
+    # 找一个当前未挂载的盘符模拟临时拔出的移动盘
+    offline_drive = next(
+        f"{ch}:"
+        for ch in "ZYXWVUTSRQPONMLKJIHGF"
+        if not os.path.isdir(f"{ch}:\\")
+    )
+    offline_orphan = f"{offline_drive}\\OfflineVault\\unplugged_deck.pptx"
+
+    ob = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob.add(offline_orphan, 100, 10)
+        ob.add(str(d_live), 100, 10)
+        ob.write(kind=namestore.OVERLAY)
+    finally:
+        ob.close()
+
+    res = inventory_overlay.reconcile_overlay((str(dirty_dir),), (), max_entries=2)
+    assert res["overflowed"] is True
+    assert res["evicted_uncovered"] == 0
+    with namestore.open_store(namestore.OVERLAY) as store:
+        kept = {store.entry(i)[0] for i in range(store.count)}
+    assert offline_orphan in kept
+    assert str(d_live) in kept

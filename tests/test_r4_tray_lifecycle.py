@@ -1049,6 +1049,21 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         fold_capped_overflow_root(buckets, r"E:\FreshDrive\Docs\Project")
         assert len(buckets) == 64
         assert any(v.upper().startswith("E:\\") for v in buckets.values())
+
+        # 4) 仅文档模式在退避期发生 on_journal_gap：自动挂起 _coverage_scan_timer，退避到期后正常启动
+        win._index_all_files_enabled = False
+        win._inventory_reconcile_timer.stop()
+        win._coverage_scan_timer.stop()
+        win._coverage_scan_reason = ""
+        win._last_full_scan_wall = 0.0
+        win._full_scan_backoff_until = time.time() + 45.0
+        win._startup_index_check_decision = "ready"
+        win.on_journal_gap("D:\\", "usn_gap")
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "journal_gap"
+        win._full_scan_backoff_until = time.time() - 1.0
+        win._run_scheduled_coverage_scan()
+        assert len(started_scans) == 1
     finally:
         win._coverage_scan_timer.stop()
         conn.close()

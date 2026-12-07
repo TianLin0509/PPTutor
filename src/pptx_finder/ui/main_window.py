@@ -3941,17 +3941,42 @@ class MainWindow(QMainWindow):
             return
         _log.info("change journal gap on %s: %s", root, reason)
         self._schedule_known_index_reconcile(self._startup_index_token)
-        if time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC:
+        now_wall = time.time()
+        cool_rem = self._OVERFLOW_RESCAN_MIN_SEC - (now_wall - self._last_full_scan_wall)
+        backoff_rem = self._full_scan_backoff_until - now_wall
+        if cool_rem <= 0:
             if self._coverage_scan_timer.isActive() and self._coverage_scan_reason:
                 return   # 自动全扫已在倒计时：重复断档不把它往后推
-            if time.time() < self._full_scan_backoff_until:
-                # 上一轮自动全扫失败，退避期内不再自动排；期满由对账定时器补
+            if backoff_rem > 0:
+                # 上一轮自动全扫失败：全文件模式下留标记由周期对账定时器补；
+                # 仅文档模式下周期对账定时器未运行，直接按退避到期时刻挂起 _coverage_scan_timer。
                 self._inventory_dirs_overflowed = True
+                if not self._index_all_files_enabled:
+                    self._coverage_scan_roots = (
+                        list(self._index_roots) if self._index_roots else None
+                    )
+                    self._coverage_scan_reason = "journal_gap"
+                    self._coverage_scan_timer.setInterval(
+                        max(self._FULL_COVERAGE_DELAY_MS, int(backoff_rem * 1000) + 50)
+                    )
+                    self._coverage_scan_timer.start()
                 return
             self._schedule_full_coverage_scan(self._index_roots, "journal_gap")
         else:
-            # 冷却期内不立即全扫，但留标记：冷却期满后由对账定时器补跑一次全量校准
+            # 冷却期内不立即全扫，留标记；仅文档模式同样按冷却/退避到期时刻挂起 _coverage_scan_timer
             self._inventory_dirs_overflowed = True
+            if not self._index_all_files_enabled and not (
+                self._coverage_scan_timer.isActive() and self._coverage_scan_reason
+            ):
+                wait_rem = max(cool_rem, backoff_rem)
+                self._coverage_scan_roots = (
+                    list(self._index_roots) if self._index_roots else None
+                )
+                self._coverage_scan_reason = "journal_gap"
+                self._coverage_scan_timer.setInterval(
+                    max(self._FULL_COVERAGE_DELAY_MS, int(wait_rem * 1000) + 50)
+                )
+                self._coverage_scan_timer.start()
 
     def note_inventory_dir_dirty(self, directory: str) -> None:
         """watcher 上报的「有非内容文件变动的目录」入队（主线程槽，必须 O(1)）。"""
@@ -4048,7 +4073,6 @@ class MainWindow(QMainWindow):
         """定时把一批脏目录交给后台线程对账（新增登记 + 消失删除）。"""
         if (
             self._inventory_dirs_overflowed
-            and self._index_all_files_enabled
             and not self._inventory_reconcile_inflight
             and not (self._indexer is not None and self._indexer.isRunning())
             and time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC
@@ -8169,6 +8193,7 @@ class MainWindow(QMainWindow):
         roots = self._coverage_scan_roots
         self._coverage_scan_roots = None
         self._coverage_scan_reason = ""
+        self._inventory_dirs_overflowed = False
         # One parser worker caps automatic coverage at one CPU core. Manual and
         # first-run scans retain their normal parallelism.
         self._starting_automatic_coverage = True
