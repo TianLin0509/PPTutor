@@ -371,14 +371,17 @@ def _scan_known_index_changes(
 
     norm_roots: list[tuple[str, str]] = []
     paired_roots: list[tuple[str, str, str, str]] = []
+    explicit_root_seeds: list[tuple[str, str]] = []
     if index_roots:
         for r in index_roots:
             if not r:
                 continue
-            nr = os.path.normcase(os.path.abspath(str(r))).rstrip("\\/")
+            abs_r = os.path.abspath(str(r))
+            nr = os.path.normcase(abs_r).rstrip("\\/")
             if not nr:
                 continue
             norm_roots.append((nr, nr + os.sep))
+            explicit_root_seeds.append((nr, abs_r))
             try:
                 rr = os.path.normcase(os.path.realpath(str(r))).rstrip("\\/")
             except OSError:
@@ -386,18 +389,6 @@ def _scan_known_index_changes(
             if rr:
                 paired_roots.append((nr, nr + os.sep, rr, rr + os.sep))
     exact_root_set = {nr for nr, _ in norm_roots}
-    exact_root_ancestors: set[str] = set()
-    for nr, _ in norm_roots:
-        cur_anc = os.path.dirname(nr)
-        while cur_anc:
-            anc_k = os.path.normcase(cur_anc).rstrip("\\/")
-            if not anc_k or anc_k == nr or anc_k in exact_root_ancestors:
-                break
-            exact_root_ancestors.add(anc_k)
-            nxt_anc = os.path.dirname(cur_anc)
-            if not nxt_anc or os.path.normcase(nxt_anc).rstrip("\\/") == anc_k:
-                break
-            cur_anc = nxt_anc
     reparse_cache: dict[str, bool] = {}
     dir_scope_cache: dict[str, bool] = {}
 
@@ -424,22 +415,6 @@ def _scan_known_index_changes(
             res = False
         reparse_cache[key] = res
         return res
-
-    def _has_any_reparse_ancestor(abs_d: str) -> bool:
-        cur = abs_d.rstrip("\\/")
-        while cur:
-            ck = os.path.normcase(cur).rstrip("\\/")
-            if ck in exact_root_set or (
-                not _lexical_inside_roots_norm(ck) and ck in exact_root_ancestors
-            ):
-                return False
-            if _is_blocked_reparse_dir(cur, ck):
-                return True
-            parent = os.path.dirname(cur)
-            if not parent or os.path.normcase(parent).rstrip("\\/") == ck:
-                break
-            cur = parent
-        return False
 
     def _dir_in_scope(d: str) -> bool:
         if not d:
@@ -522,35 +497,69 @@ def _scan_known_index_changes(
         if "*" in capped_roots:
             capped_walk_truncated = True
         # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
-        # 严格限制在用户配置的 index_roots 边界内并阻断内部 NTFS junction / 符号链接及其全部后代越界（显式选定为根的除外）。
-        bfs_q = deque(sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold))
+        # 严格限制在用户配置的 index_roots 边界内并阻断内部 NTFS junction / 符号链接及其全部后代越界；
+        # 若被剪枝的目录或上层公共前缀覆盖了更深层的显式配置根（如配置 [A, A\J\kids\selected] 而输入 A\J\kids），
+        # 直接将该显式后代配置根作为 BFS 种子入队，对未选的中间 Junction 后代保持零枚举（0 次 scandir）。
+        bfs_q: deque[str] = deque()
         visited_capped: set[str] = set()
+        queued_capped: set[str] = set()
         capped_dir_budget = 4096
+
+        def _enqueue_capped_dir(target_dir: str, target_norm: str | None = None) -> None:
+            nonlocal capped_walk_truncated
+            tk = (
+                target_norm
+                if target_norm is not None
+                else os.path.normcase(os.path.abspath(target_dir)).rstrip("\\/")
+            )
+            if not tk or tk in visited_capped or tk in queued_capped:
+                return
+            if len(visited_capped) + len(queued_capped) < capped_dir_budget:
+                queued_capped.add(tk)
+                bfs_q.append(target_dir)
+            else:
+                capped_walk_truncated = True
+
+        def _seed_descendant_explicit_roots(prefix_norm: str) -> None:
+            if not explicit_root_seeds:
+                return
+            p_sep = prefix_norm + os.sep
+            for nr, raw_r in explicit_root_seeds:
+                if nr.startswith(p_sep):
+                    _enqueue_capped_dir(raw_r, nr)
+
+        for init_r in sorted((str(r) for r in capped_roots if r and r != "*"), key=str.casefold):
+            _enqueue_capped_dir(init_r)
         while bfs_q:
             cdir = bfs_q.popleft()
             abs_cdir = os.path.abspath(cdir)
             ck = os.path.normcase(abs_cdir).rstrip("\\/")
+            queued_capped.discard(ck)
             if ck in visited_capped:
                 continue
             visited_capped.add(ck)
             if not _can_descend_for_roots(abs_cdir):
                 continue
-            if _lexical_inside_roots_norm(ck):
-                if not _dir_in_scope(abs_cdir):
+            if not _lexical_inside_roots_norm(ck):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            if not _dir_in_scope(abs_cdir):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            if policy is not None:
+                if policy.skip(cdir, is_dir=True):
+                    _seed_descendant_explicit_roots(ck)
                     continue
-                if policy is not None:
-                    if policy.skip(cdir, is_dir=True):
-                        continue
-                else:
-                    cleaf = os.path.basename(abs_cdir).casefold()
-                    if cleaf in excluded_dir_names:
-                        continue
-                if is_project_output_path(cdir, explicit_output_roots=explicit_out):
-                    continue
-                known_dirs.add(cdir)
             else:
-                if _has_any_reparse_ancestor(abs_cdir):
+                cleaf = os.path.basename(abs_cdir).casefold()
+                if cleaf in excluded_dir_names:
+                    _seed_descendant_explicit_roots(ck)
                     continue
+            if is_project_output_path(cdir, explicit_output_roots=explicit_out):
+                _seed_descendant_explicit_roots(ck)
+                continue
+            known_dirs.add(cdir)
+            _seed_descendant_explicit_roots(ck)
             try:
                 sub_entries = os.scandir(ext_path(cdir))
             except OSError:
@@ -561,12 +570,9 @@ def _scan_known_index_changes(
                     if not _can_descend_for_roots(sub_path):
                         continue
                     sub_norm = os.path.normcase(os.path.abspath(sub_path)).rstrip("\\/")
-                    allow_reparse_transit = (sub_norm in exact_root_set) or (
-                        not _lexical_inside_roots_norm(sub_norm)
-                        and sub_norm in exact_root_ancestors
-                    )
+                    is_explicit_root = sub_norm in exact_root_set
                     try:
-                        if allow_reparse_transit:
+                        if is_explicit_root:
                             is_sub_dir = sub.is_dir(follow_symlinks=True)
                         else:
                             is_reparse = bool(
@@ -576,25 +582,23 @@ def _scan_known_index_changes(
                             is_sub_dir = (not is_reparse) and sub.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
-                    if not is_sub_dir or (
-                        not allow_reparse_transit
-                        and _is_blocked_reparse_dir(sub_path, sub_norm)
-                    ):
+                    if not is_sub_dir or _is_blocked_reparse_dir(sub_path, sub_norm):
+                        _seed_descendant_explicit_roots(sub_norm)
                         continue
-                    if _lexical_inside_roots_norm(sub_norm):
-                        if not _dir_in_scope(sub_path):
+                    if not _dir_in_scope(sub_path):
+                        _seed_descendant_explicit_roots(sub_norm)
+                        continue
+                    if policy is not None:
+                        if policy.skip(sub_path, is_dir=True):
+                            _seed_descendant_explicit_roots(sub_norm)
                             continue
-                        if policy is not None:
-                            if policy.skip(sub_path, is_dir=True):
-                                continue
-                        elif sub.name.casefold() in excluded_dir_names:
-                            continue
-                        if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
-                            continue
-                    if len(visited_capped) + len(bfs_q) < capped_dir_budget:
-                        bfs_q.append(sub_path)
-                    else:
-                        capped_walk_truncated = True
+                    elif sub.name.casefold() in excluded_dir_names:
+                        _seed_descendant_explicit_roots(sub_norm)
+                        continue
+                    if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
+                        _seed_descendant_explicit_roots(sub_norm)
+                        continue
+                    _enqueue_capped_dir(sub_path, sub_norm)
     for row in rows:
         path = str(row["path"])
         if not _file_in_scope(path):

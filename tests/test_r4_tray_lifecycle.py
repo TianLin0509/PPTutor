@@ -1085,6 +1085,24 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
             )
             assert desc_res["paths"] == []
             assert desc_res["folders_checked"] == 0
+
+            # 1d) 同时配置 [SelectedA, SelectedA\escape_junc\sub3\selected] 时，即使溢出折叠为上层未选 Junction 后代
+            # capped_roots=[SelectedA\escape_junc\sub3]，被覆盖的显式后代根直接作为 BFS 种子发现文档，而未选中间层 0 枚举
+            selected_under_junc = outside / "sub3" / "selected"
+            selected_under_junc.mkdir()
+            (selected_under_junc / "explicit_nested_selected.ppt").write_bytes(b"ppt")
+            explicit_desc_path = junc_inside_a / "sub3" / "selected"
+            seeded_res = main_window_mod._scan_known_index_changes(
+                str(tmp_path / "ui.db"),
+                supported_exts=(".ppt",),
+                capped_roots=(str(junc_inside_a / "sub3"),),
+                index_roots=(str(root_a), str(explicit_desc_path)),
+                limit=200,
+            )
+            seeded_names = {os.path.basename(p) for p in seeded_res["paths"]}
+            assert seeded_names == {"explicit_nested_selected.ppt"}
+            assert "outsidesecretdoc.ppt" not in seeded_names
+            assert seeded_res["folders_checked"] == 1
         finally:
             try:
                 os.rmdir(junc_a_to_b)
