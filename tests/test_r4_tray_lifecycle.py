@@ -1050,6 +1050,47 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
             except OSError:
                 pass
 
+        # 1c) 直接传入子级 Junction 的后代子目录 A\J\sub3（含 J 指向范围外或指向另一配置根 SelectedB）：scandir 与入队均为 0
+        junc_a_to_b = root_a / "junc_to_b"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_a_to_b), str(root_b)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            via_junc_old = junc_a_to_b / "sub2" / "selectedbdoc.ppt"
+            db.upsert_file(
+                conn,
+                path=str(via_junc_old),
+                name=via_junc_old.name,
+                ext=".ppt",
+                size=1,
+                mtime=1.0,
+                content_hash="",
+                page_count=0,
+                status="filename_only",
+                error="",
+                indexed_at=1.0,
+            )
+            conn.commit()
+            desc_res = main_window_mod._scan_known_index_changes(
+                str(tmp_path / "ui.db"),
+                supported_exts=(".ppt",),
+                extra_dirs=(str(junc_inside_a / "sub3"), str(junc_a_to_b / "sub2")),
+                capped_roots=(str(junc_inside_a / "sub3"), str(junc_a_to_b / "sub2")),
+                index_roots=(str(root_a), str(root_b)),
+                limit=200,
+            )
+            assert desc_res["paths"] == []
+            assert desc_res["folders_checked"] == 0
+        finally:
+            try:
+                os.rmdir(junc_a_to_b)
+            except OSError:
+                pass
+
         # 2) 超 4096 目录截断且处于退避期时：挂入 _coverage_scan_timer，且绝不把 self._index_roots 缩小成局部目录
         orig_roots = [str(root_a), str(root_b)]
         win._index_roots = list(orig_roots)
