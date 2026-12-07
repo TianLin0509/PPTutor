@@ -431,13 +431,31 @@ def verify_fts_maps_full(db_path: str | Path) -> bool:
     return repaired
 
 
-def _delete_fts_rows(conn: sqlite3.Connection, table: str, file_id: int) -> None:
-    conn.execute(
-        f"DELETE FROM {table} WHERE rowid IN ("
-        f"SELECT fts_rowid FROM {table}_map WHERE file_id=?) AND file_id=?",
-        (file_id, file_id),
+def _delete_fts_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    file_id: int,
+    *,
+    expected_count: int | None = None,
+) -> None:
+    map_count = int(
+        conn.execute(
+            f'SELECT COUNT(*) FROM "{table}_map" WHERE file_id=?',
+            (file_id,),
+        ).fetchone()[0]
     )
-    conn.execute(f'DELETE FROM "{table}_map" WHERE file_id=?', (file_id,))
+    deleted = 0
+    if map_count > 0:
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE rowid IN ("
+            f'SELECT fts_rowid FROM "{table}_map" WHERE file_id=?) AND file_id=?',
+            (file_id, file_id),
+        )
+        deleted = max(0, int(cur.rowcount or 0))
+        conn.execute(f'DELETE FROM "{table}_map" WHERE file_id=?', (file_id,))
+    min_expected = max(map_count, int(expected_count or 0))
+    if deleted < min_expected:
+        conn.execute(f"DELETE FROM {table} WHERE file_id=?", (file_id,))
 
 
 def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
@@ -625,8 +643,15 @@ def upsert_file(
     name_norm = normalize(name)
     # 这一行之前有没有？files.path 是唯一索引，这次查询是 O(log n)。
     # 只为了决定下面那句 FTS DELETE 要不要发——见 _update_filename_index 的注释。
-    had_row = conn.execute(
-        "SELECT 1 FROM files WHERE path=?", (path,)).fetchone() is not None
+    old_row = conn.execute(
+        "SELECT status FROM files WHERE path=?", (path,)
+    ).fetchone()
+    had_row = old_row is not None
+    expected_fn = (
+        0
+        if (old_row is not None and old_row["status"] == "filename_only")
+        else (1 if had_row else 0)
+    )
     cur = conn.execute(
         """
         INSERT INTO files(
@@ -655,17 +680,27 @@ def upsert_file(
              created_at=max(0.0, float(created_at or 0.0))),
     )
     file_id = cur.fetchone()[0]
-    _update_filename_index(conn, file_id, name, had_row=had_row)
+    _update_filename_index(conn, file_id, name, had_row=had_row, expected_count=expected_fn)
     return file_id
 
 
 def _update_filename_index(
-    conn: sqlite3.Connection, file_id: int, name: str, *, had_row: bool = True
+    conn: sqlite3.Connection,
+    file_id: int,
+    name: str,
+    *,
+    had_row: bool = True,
+    expected_count: int | None = None,
 ) -> None:
     """Replace a filename FTS row in the same transaction as the file."""
     name = sqlite_safe_text(name)
     if had_row:
-        _delete_fts_rows(conn, "file_names_fts", file_id)
+        _delete_fts_rows(
+            conn,
+            "file_names_fts",
+            file_id,
+            expected_count=1 if expected_count is None else expected_count,
+        )
     insert_filename_fts_rows(conn, ((tokenize(name), file_id),))
 
 
@@ -684,7 +719,7 @@ def insert_filename_fts_rows(conn: sqlite3.Connection, rows) -> None:
 
 def delete_filename_fts_rows(conn: sqlite3.Connection, file_ids) -> None:
     for file_id in file_ids:
-        _delete_fts_rows(conn, "file_names_fts", file_id)
+        _delete_fts_rows(conn, "file_names_fts", file_id, expected_count=1)
     mark_fts_maps_verified(conn, "file_names_fts")
 
 
@@ -706,14 +741,13 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
 
 def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int, str, str]]) -> None:
     """Replace [(page_no, raw_text, tokenized_content)] and their rowid map."""
-    had_pages = conn.execute(
-        "SELECT 1 FROM pages_fts_map WHERE file_id=? LIMIT 1", (file_id,)).fetchone() is not None
-    if had_pages:
-        _delete_fts_rows(conn, "pages_fts", file_id)
-    if had_pages or conn.execute(
-            "SELECT 1 FROM pages_raw WHERE file_id=? LIMIT 1", (file_id,),
-    ).fetchone() is not None:
-        conn.execute("DELETE FROM pages_raw WHERE file_id=?", (file_id,))
+    raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (file_id,))
+    old_raw_count = max(0, int(raw_cur.rowcount or 0))
+    has_map = conn.execute(
+        "SELECT 1 FROM pages_fts_map WHERE file_id=? LIMIT 1", (file_id,)
+    ).fetchone() is not None
+    if old_raw_count > 0 or has_map:
+        _delete_fts_rows(conn, "pages_fts", file_id, expected_count=old_raw_count)
     for page_no, raw, tok in pages:
         raw = sqlite_safe_text(raw)
         tok = sqlite_safe_text(tok)
@@ -744,9 +778,11 @@ def delete_file(conn: sqlite3.Connection, path: str) -> None:
     if not row:
         return
     fid = row["id"]
-    _delete_fts_rows(conn, "pages_fts", fid)
-    conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fid,))
-    _delete_fts_rows(conn, "file_names_fts", fid)
+    raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fid,))
+    old_raw_count = max(0, int(raw_cur.rowcount or 0))
+    _delete_fts_rows(conn, "pages_fts", fid, expected_count=old_raw_count)
+    expected_fn = 0 if row["status"] == "filename_only" else 1
+    _delete_fts_rows(conn, "file_names_fts", fid, expected_count=expected_fn)
     conn.execute("DELETE FROM minhash WHERE file_id=?", (fid,))
     conn.execute("DELETE FROM files WHERE id=?", (fid,))
     mark_fts_maps_verified(conn)

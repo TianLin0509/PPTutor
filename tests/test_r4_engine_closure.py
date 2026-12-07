@@ -568,3 +568,78 @@ def test_overlay_dirty_dir_truncation_trims_bulk_dir_before_evicting_live_orphan
         kept = {Path(store.entry(i)[0]) for i in range(store.count)}
     assert len(kept) == 2
     assert b_orphan in kept
+
+
+def test_overlay_dirty_dir_trim_preserves_same_dir_live_orphan_and_db_runtime_map_loss(
+    tmp_path, monkeypatch
+):
+    # 1) 同目录旧存活孤本 + 异目录旧存活孤本在 max_entries=2 下不被同目录新文件挤丢
+    for idx, names in enumerate((("a-new1.txt", "m-old.txt", "z-new2.txt"), ("a-new1.txt", "z-old.txt"))):
+        case_root = tmp_path / f"case_{idx}"
+        monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(case_root / "app"))
+        dirty_dir = case_root / "dirty"
+        untouched_dir = case_root / "untouched"
+        dirty_dir.mkdir(parents=True)
+        untouched_dir.mkdir(parents=True)
+        old_name = [n for n in names if "old" in n][0]
+        for n in names:
+            (dirty_dir / n).write_text(n, encoding="utf-8")
+        same_old = dirty_dir / old_name
+        other_kept = untouched_dir / "kept.txt"
+        other_kept.write_text("kept", encoding="utf-8")
+
+        ob = namestore.NameStoreBuilder(in_memory=True)
+        try:
+            ob.add(str(same_old), same_old.stat().st_size, int(same_old.stat().st_mtime))
+            ob.add(str(other_kept), other_kept.stat().st_size, int(other_kept.stat().st_mtime))
+            ob.write(kind=namestore.OVERLAY)
+        finally:
+            ob.close()
+
+        res = inventory_overlay.reconcile_overlay((str(dirty_dir),), (), max_entries=2)
+        assert res["overflowed"] is True
+        assert res["evicted_uncovered"] == 0
+        with namestore.open_store(namestore.OVERLAY) as store:
+            kept = {Path(store.entry(i)[0]) for i in range(store.count)}
+        assert kept == {same_old, other_kept}
+
+    # 2) 运行期人为删空映射表行后，replace_pages / upsert_file / delete_file 仍零旧词孤行残留
+    db_file = str(tmp_path / "runtime_map_loss.db")
+    conn = db.connect(db_file)
+    try:
+        db.init_db(conn)
+        fid = db.upsert_file(
+            conn, path=str(tmp_path / "orphanoldname.pptx"), name="orphanoldname.pptx", ext=".pptx",
+            size=10, mtime=1, content_hash="", page_count=1,
+            status="ok", error="", indexed_at=1,
+        )
+        db.replace_pages(conn, fid, [(1, "orphanoldpageword", "orphanoldpageword")])
+        conn.commit()
+        # 人为清空两张映射表，制造运行期无映射孤行
+        conn.execute("DELETE FROM pages_fts_map WHERE file_id=?", (fid,))
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid,))
+        conn.commit()
+
+        db.upsert_file(
+            conn, path=str(tmp_path / "orphanoldname.pptx"), name="freshnewname.pptx", ext=".pptx",
+            size=12, mtime=2, content_hash="", page_count=1,
+            status="ok", error="", indexed_at=2,
+        )
+        db.replace_pages(conn, fid, [(1, "freshnewpageword", "freshnewpageword")])
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'orphanoldpageword'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'orphanoldname'"
+        ).fetchone()[0] == 0
+
+        conn.execute("DELETE FROM pages_fts_map WHERE file_id=?", (fid,))
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid,))
+        conn.commit()
+        db.delete_file(conn, str(tmp_path / "orphanoldname.pptx"))
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM pages_fts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM file_names_fts").fetchone()[0] == 0
+    finally:
+        conn.close()

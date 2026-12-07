@@ -50,6 +50,7 @@ class LiveIndexer(QThread):
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._queued: set[str] = set()
+        self._in_flight: str | None = None
         self._lock = threading.Lock()
         # 积压上限：批量解压几十万文件、慢解析或库锁时，待解析路径不能在内存里无限堆。
         # 超出的不再入队，同一波积压只回调一次 on_overflow，并记下有界的父目录集合；
@@ -103,7 +104,7 @@ class LiveIndexer(QThread):
 
     def pending_count(self) -> int:
         with self._lock:
-            return len(self._queued)
+            return len(self._queued) + (1 if self._in_flight is not None else 0)
 
     def take_overflow_dirs(self) -> tuple[tuple[str, ...], bool]:
         with self._lock:
@@ -127,7 +128,9 @@ class LiveIndexer(QThread):
                         self._overflow_dirs[key] = parent
                     else:
                         self._overflow_dirs_capped = True
-            if not self._queued and (self._overflow_dirs or self._overflow_dirs_capped):
+            if not self._queued and self._in_flight is None and (
+                self._overflow_dirs or self._overflow_dirs_capped
+            ):
                 fire_now = True
         if fire_now and self._on_overflow_drained is not None:
             try:
@@ -140,7 +143,7 @@ class LiveIndexer(QThread):
             return
         fire_now = False
         with self._lock:
-            if not self._queued:
+            if not self._queued and self._in_flight is None:
                 self._drain_armed = False
                 fire_now = True
             else:
@@ -154,9 +157,10 @@ class LiveIndexer(QThread):
     def overflow_stats(self) -> dict:
         with self._lock:
             return {
-                "pending": len(self._queued),
+                "pending": len(self._queued) + (1 if self._in_flight is not None else 0),
                 "max_pending": self._max_pending,
                 "latched": self._overflow_latched,
+                "armed": self._drain_armed,
                 "dropped": self._overflow_dropped,
                 "overflow_dirs": len(self._overflow_dirs),
                 "overflow_dirs_capped": self._overflow_dirs_capped,
@@ -173,6 +177,7 @@ class LiveIndexer(QThread):
         while not self._stop.is_set():
             try:
                 conn = db.connect(self._db_path)  # 自有连接，绝不与主线程共用
+                conn.execute("PRAGMA busy_timeout = 1500")
                 break
             except Exception:  # noqa: BLE001 transient lock/path failure is recoverable
                 connect_attempts += 1
@@ -187,25 +192,14 @@ class LiveIndexer(QThread):
         if conn is None:
             return
         try:
+            half_water = max(1, self._max_pending // 2)
             while not self._stop.is_set():
                 item = self._q.get()
                 if item is _STOP or self._stop.is_set():
                     break
-                fire_drained = False
                 with self._lock:
                     self._queued.discard(item)
-                    if self._overflow_latched and len(self._queued) <= self._max_pending // 2:
-                        self._overflow_latched = False
-                        self._drain_armed = False
-                        fire_drained = True
-                    elif self._drain_armed and len(self._queued) <= self._max_pending // 2:
-                        self._drain_armed = False
-                        fire_drained = True
-                    elif not self._queued and (
-                        self._overflow_dirs or self._overflow_dirs_capped or self._drain_armed
-                    ):
-                        self._drain_armed = False
-                        fire_drained = True
+                    self._in_flight = item
                 try:
                     kwargs = {}
                     if self._allowed_exts_provider is not None:
@@ -231,9 +225,12 @@ class LiveIndexer(QThread):
                         if attempt <= 4:
                             self._busy_retries[item] = attempt
                             if self._stop.wait(min(0.8, 0.1 * (2 ** (attempt - 1)))):
+                                with self._lock:
+                                    self._in_flight = None
                                 break
                             requeued = False
                             with self._lock:
+                                self._in_flight = None
                                 if item not in self._queued and len(self._queued) < self._max_pending + 16:
                                     self._queued.add(item)
                                     requeued = True
@@ -251,20 +248,34 @@ class LiveIndexer(QThread):
                                         self._overflow_dirs[key] = parent
                                     else:
                                         self._overflow_dirs_capped = True
-                            if not self._queued:
-                                fire_drained = True
-                            else:
-                                self._drain_armed = True
+                            self._drain_armed = True
                     else:
                         self._busy_retries.pop(item, None)
                         log.warning("live index failed %s", item, exc_info=True)
                 except Exception:  # noqa: BLE001 单文件失败不杀线程
                     self._busy_retries.pop(item, None)
                     log.warning("live index failed %s", item, exc_info=True)
+                fire_drained = False
+                with self._lock:
+                    self._in_flight = None
+                    if self._overflow_latched and len(self._queued) <= half_water:
+                        self._overflow_latched = False
+                        self._drain_armed = False
+                        fire_drained = True
+                    elif self._drain_armed and len(self._queued) <= half_water:
+                        self._drain_armed = False
+                        fire_drained = True
+                    elif not self._queued and (
+                        self._overflow_dirs or self._overflow_dirs_capped or self._drain_armed
+                    ):
+                        self._drain_armed = False
+                        fire_drained = True
                 if fire_drained and self._on_overflow_drained is not None:
                     try:
                         self._on_overflow_drained()
                     except Exception:  # noqa: BLE001
                         log.warning("live index overflow-drained callback failed", exc_info=True)
         finally:
+            with self._lock:
+                self._in_flight = None
             conn.close()

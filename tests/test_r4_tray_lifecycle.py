@@ -808,3 +808,79 @@ def test_live_overflow_survives_consumer_sqlite_busy_and_above_half_refill_race(
         live.stop()
         live.wait(3000)
         conn.close()
+
+
+def test_live_half_water_busy_requeue_preserves_drain_wakeup(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from pptx_finder import indexer
+
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".txt",))
+    docs = tmp_path / "half_water_docs"
+    xdir = tmp_path / "half_water_overflow"
+    docs.mkdir()
+    xdir.mkdir()
+    doomed = xdir / "halfwaterdoomed.txt"
+    doomed.write_text("halfwaterdoomed", encoding="utf-8")
+    assert indexer.index_single(conn, str(doomed), supported_exts=(".txt",), index_all_files=True)
+    doomed.unlink()
+
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".txt",),
+        index_all_files_provider=lambda: True,
+        max_pending=6,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+
+    real_index_single = indexer.index_single
+    popped = {"n": 0, "busy_fired": False}
+
+    def half_water_busy_index_single(c, path, *a, **kw):
+        popped["n"] += 1
+        # 第 3 个出队项正好把 6 项队列拉到半水位 3：在此处注入 1 次 SQLITE_BUSY 回队
+        if popped["n"] == 3 and not popped["busy_fired"]:
+            popped["busy_fired"] = True
+            raise sqlite3.OperationalError("database is locked")
+        return real_index_single(c, path, *a, **kw)
+
+    monkeypatch.setattr(indexer, "index_single", half_water_busy_index_single)
+
+    for i in range(6):
+        p = docs / f"hw-{i}.txt"
+        p.write_text("hw", encoding="utf-8")
+        live.submit(str(p))
+    dropped_new = xdir / "halfwaterdroppednew.txt"
+    dropped_new.write_text("halfwaterdroppednew", encoding="utf-8")
+    live.submit(str(dropped_new))  # dropped at cap=6 -> triggers initial _on_live_overflow while pending=6>3
+    # Let initial _on_live_overflow + non-drain reconcile finish while queue is still 6 > 3,
+    # leaving latched=False, armed=True, and extra_dirs={xdir} waiting strictly on _drain_armed!
+    QApplication.processEvents()
+    qtbot.waitUntil(lambda: not getattr(win, "_known_reconcile_inflight", False), timeout=5000)
+    live._overflow_latched = False
+    assert live.overflow_stats()["armed"] is True
+    assert bool(win._live_overflow_extra_dirs) is True
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                popped["busy_fired"] is True
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'halfwaterdroppednew'"
+                ).fetchone()[0] == 1
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'halfwaterdoomed'"
+                ).fetchone()[0] == 0
+                and not win._live_overflow_extra_dirs
+                and not win._live_overflow_check_missing
+            ),
+            timeout=15000,
+        )
+    finally:
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()

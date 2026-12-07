@@ -199,8 +199,11 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             # drop exactly the oldest history when new rows take its slots.
             eligible = array("I")
             seen = set()
+            dir_reverified_keys: set[str] = set()
             for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
                 key = os.path.normcase(path)
+                if key in dir_latest and key not in hot_latest and key not in hot_keys:
+                    dir_reverified_keys.add(key)
                 if (key in hot_latest or key in dir_latest or key in hot_keys or key in seen
                         or os.path.normcase(os.path.dirname(path)) in completed_dirty):
                     continue
@@ -265,12 +268,17 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         if not p.startswith("\\\\") and not os.path.lexists(ext_path(p)):
                             drop_positions.add(pos)
                 if len(drop_positions) < need_drop and dir_latest:
-                    trim_dirs = min(len(dir_latest), need_drop - len(drop_positions))
-                    if trim_dirs > 0:
-                        for _ in range(trim_dirs):
-                            dir_latest.popitem()
+                    gap = need_drop - len(drop_positions)
+                    net_new_keys = [
+                        k for k in reversed(dir_latest) if k not in dir_reverified_keys
+                    ]
+                    trimmed = 0
+                    for k in net_new_keys[:gap]:
+                        del dir_latest[k]
+                        trimmed += 1
+                    if trimmed > 0:
                         totals["overflowed"] = True
-                        need_drop -= trim_dirs
+                        need_drop -= trimmed
                 evicted_uncovered = 0
                 if len(drop_positions) < need_drop:
                     for pos in range(len(eligible)):
