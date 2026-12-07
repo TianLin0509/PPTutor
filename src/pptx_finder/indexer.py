@@ -352,6 +352,7 @@ def _write_filename_only_batch(conn: sqlite3.Connection, rows: list[tuple]) -> i
     )
     db.delete_filename_fts_rows(conn, delete_ids)
     db.insert_filename_fts_rows(conn, fts_rows)
+    db.delete_meta(conn, "filename_only_fts_kept_exts")
     return len(fts_rows)
 
 
@@ -373,6 +374,7 @@ def purge_non_content_filename_only(
         f"AND lower(ext) NOT IN ({qmarks})",
         keep,
     )
+    db.delete_meta(conn, "filename_only_fts_kept_exts")
     db.mark_fts_maps_verified(conn, "file_names_fts")
     conn.commit()
     return int(cur.rowcount or 0)

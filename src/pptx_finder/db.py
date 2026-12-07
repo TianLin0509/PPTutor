@@ -506,6 +506,7 @@ def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
     )
     _backfill_fts_map(conn, "file_names_fts")
     delete_meta(conn, "filename_only_fts_stripped")
+    delete_meta(conn, "filename_only_fts_kept_exts")
     mark_fts_maps_verified(conn, "file_names_fts")
 
 
@@ -649,6 +650,30 @@ def all_indexed_stats(conn: sqlite3.Connection) -> dict[str, IndexStat]:
     return out
 
 
+def _is_filename_only_fts_stripped(
+    conn: sqlite3.Connection, status: str | None, ext: str | None
+) -> bool:
+    if status != "filename_only":
+        return False
+    kept_raw = meta_value(conn, "filename_only_fts_kept_exts", "")
+    if kept_raw:
+        kept_set = {x for x in kept_raw.split(",") if x}
+        return str(ext or "").lower() not in kept_set
+    return meta_value(conn, "filename_only_fts_stripped", "") == "1"
+
+
+def _record_filename_only_fts_present(conn: sqlite3.Connection, ext: str | None) -> None:
+    ext_l = str(ext or "").lower()
+    if not ext_l:
+        return
+    kept_raw = meta_value(conn, "filename_only_fts_kept_exts", "")
+    if kept_raw:
+        kept_set = {x for x in kept_raw.split(",") if x}
+        if ext_l not in kept_set:
+            kept_set.add(ext_l)
+            set_meta(conn, "filename_only_fts_kept_exts", ",".join(sorted(kept_set)))
+
+
 def upsert_file(
     conn: sqlite3.Connection,
     *,
@@ -672,13 +697,12 @@ def upsert_file(
     # 这一行之前有没有？files.path 是唯一索引，这次查询是 O(log n)。
     # 只为了决定下面那句 FTS DELETE 要不要发——见 _update_filename_index 的注释。
     old_row = conn.execute(
-        "SELECT status FROM files WHERE path=?", (path,)
+        "SELECT status, ext FROM files WHERE path=?", (path,)
     ).fetchone()
     had_row = old_row is not None
     stripped_fn = (
         old_row is not None
-        and old_row["status"] == "filename_only"
-        and meta_value(conn, "filename_only_fts_stripped") == "1"
+        and _is_filename_only_fts_stripped(conn, old_row["status"], old_row["ext"])
     )
     expected_fn = 0 if stripped_fn else (1 if had_row else 0)
     cur = conn.execute(
@@ -710,6 +734,8 @@ def upsert_file(
     )
     file_id = cur.fetchone()[0]
     _update_filename_index(conn, file_id, name, had_row=had_row, expected_count=expected_fn)
+    if status == "filename_only":
+        _record_filename_only_fts_present(conn, ext)
     return file_id
 
 
@@ -765,7 +791,12 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
         keep + keep,
     )
     conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
-    set_meta(conn, "filename_only_fts_stripped", "1")
+    delete_meta(conn, "filename_only_fts_stripped")
+    set_meta(
+        conn,
+        "filename_only_fts_kept_exts",
+        ",".join(sorted({str(e).lower() for e in keep if e})),
+    )
     mark_fts_maps_verified(conn, "file_names_fts")
 
 
@@ -811,10 +842,7 @@ def delete_file(conn: sqlite3.Connection, path: str) -> None:
     raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fid,))
     old_raw_count = max(0, int(raw_cur.rowcount or 0))
     _delete_fts_rows(conn, "pages_fts", fid, expected_count=old_raw_count)
-    stripped_fn = (
-        row["status"] == "filename_only"
-        and meta_value(conn, "filename_only_fts_stripped") == "1"
-    )
+    stripped_fn = _is_filename_only_fts_stripped(conn, row["status"], row["ext"])
     expected_fn = 0 if stripped_fn else 1
     _delete_fts_rows(conn, "file_names_fts", fid, expected_count=expected_fn)
     conn.execute("DELETE FROM minhash WHERE file_id=?", (fid,))

@@ -948,3 +948,58 @@ def test_live_overflow_exceeding_dir_cap_recovers_docs_when_index_all_files_disa
         live.stop()
         live.wait(3000)
         conn.close()
+
+
+def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_truncated_backoff(
+    qtbot, tmp_path, monkeypatch
+):
+    from pptx_finder.ui import main_window as main_window_mod
+
+    root_a = tmp_path / "SelectedA"
+    root_b = tmp_path / "SelectedB"
+    outside = tmp_path / "OutsideSibling"
+    for d in (root_a / "sub1", root_b / "sub2", outside / "sub3"):
+        d.mkdir(parents=True)
+    (root_a / "sub1" / "selectedadoc.ppt").write_bytes(b"ppt")
+    (root_b / "sub2" / "selectedbdoc.ppt").write_bytes(b"ppt")
+    (outside / "sub3" / "outsidesecretdoc.ppt").write_bytes(b"ppt")
+    (tmp_path / "ancestorrootdoc.ppt").write_bytes(b"ppt")
+
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    try:
+        # 1) 即使折叠祖先为共同父目录 tmp_path，也只扫描用户选定的 SelectedA / SelectedB，绝不越界扫 OutsideSibling
+        scan_res = main_window_mod._scan_known_index_changes(
+            str(tmp_path / "ui.db"),
+            supported_exts=(".ppt",),
+            capped_roots=(str(tmp_path),),
+            index_roots=(str(root_a), str(root_b)),
+            limit=200,
+        )
+        found_names = {os.path.basename(p) for p in scan_res["paths"]}
+        assert found_names == {"selectedadoc.ppt", "selectedbdoc.ppt"}
+
+        # 2) 超 4096 目录截断且处于退避期时：挂入 _coverage_scan_timer，且绝不把 self._index_roots 缩小成局部目录
+        orig_roots = [str(root_a), str(root_b)]
+        win._index_roots = list(orig_roots)
+        win._index_all_files_enabled = False
+        win._full_scan_backoff_until = time.time() + 120.0
+        win._coverage_scan_timer.stop()
+        win._coverage_scan_reason = ""
+        win._on_known_index_reconciled(
+            win._startup_index_token,
+            {
+                "checked": 0,
+                "paths": [],
+                "pending_paths": [],
+                "remaining": 0,
+                "capped_walk_truncated": True,
+            },
+            capped_roots=(str(root_a / "sub1"),),
+        )
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "live_dirs_capped"
+        assert win._coverage_scan_roots == orig_roots
+        assert win._index_roots == orig_roots
+    finally:
+        win._coverage_scan_timer.stop()
+        conn.close()

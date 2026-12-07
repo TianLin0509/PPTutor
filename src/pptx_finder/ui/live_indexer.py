@@ -24,21 +24,38 @@ _STOP = object()  # 毒丸：唤醒阻塞中的 queue.get 并退出
 
 
 def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
-    """将超出父目录槽位的溢出路径按盘符折叠为公共祖先根（最多 32 项，O(1) 内存）。"""
+    """将超出父目录槽位的溢出路径按盘符前两级目录前缀折叠为公共祖先根（上限 64 项，O(1) 内存）。"""
     if not parent:
         return
     norm_parent = os.path.abspath(parent)
-    drive, _ = os.path.splitdrive(norm_parent)
-    dkey = os.path.normcase(drive) if drive else "__rel__"
-    existing = roots_map.get(dkey)
-    if existing is None:
-        if len(roots_map) < 32:
-            roots_map[dkey] = norm_parent
+    drive, tail = os.path.splitdrive(norm_parent)
+    parts = [p for p in tail.replace("/", "\\").split("\\") if p]
+    if drive:
+        bucket_parts = parts[:2]
+        bkey = os.path.normcase(
+            drive + ("\\" + "\\".join(bucket_parts) if bucket_parts else "\\")
+        )
+    else:
+        bkey = "__rel__"
+    existing = roots_map.get(bkey)
+    if existing is not None:
+        try:
+            roots_map[bkey] = os.path.commonpath([existing, norm_parent])
+        except ValueError:
+            pass
         return
-    try:
-        roots_map[dkey] = os.path.commonpath([existing, norm_parent])
-    except ValueError:
-        pass
+    if len(roots_map) < 64:
+        roots_map[bkey] = norm_parent
+        return
+    # 超过 64 个不同前缀桶时，合并入同盘已有桶，保持严格有界
+    dprefix = os.path.normcase(drive) if drive else "__rel__"
+    for k, val in list(roots_map.items()):
+        if k.startswith(dprefix):
+            try:
+                roots_map[k] = os.path.commonpath([val, norm_parent])
+                return
+            except ValueError:
+                continue
 
 
 class LiveIndexer(QThread):

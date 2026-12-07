@@ -701,5 +701,35 @@ def test_fts_guard_triggers_v3_never_conflict_with_upsert_or_rollback_and_filena
         assert conn.execute(
             "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'onlyfnameunique'"
         ).fetchone()[0] == 0
+
+        # 执行过 delete_non_content_filename_fts 后：保留集内的 .ppt 以及重新登记的 .txt 删空映射后删除均零残留
+        ppt_keep = tmp_path / "keptpptafterstrip.ppt"
+        fid_ppt = db.upsert_file(
+            conn, path=str(ppt_keep), name="keptpptafterstrip.ppt", ext=".ppt",
+            size=3, mtime=1, content_hash="", page_count=0,
+            status="filename_only", error="", indexed_at=1,
+        )
+        db.delete_non_content_filename_fts(conn, (".ppt", ".pptx"))
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid_ppt,))
+        conn.commit()
+        db.delete_file(conn, str(ppt_keep))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'keptpptafterstrip'"
+        ).fetchone()[0] == 0
+
+        txt_readd = tmp_path / "readdedtxtafterstrip.txt"
+        fid_txt = db.upsert_file(
+            conn, path=str(txt_readd), name="readdedtxtafterstrip.txt", ext=".txt",
+            size=3, mtime=1, content_hash="", page_count=0,
+            status="filename_only", error="", indexed_at=1,
+        )
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid_txt,))
+        conn.commit()
+        db.delete_file(conn, str(txt_readd))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'readdedtxtafterstrip'"
+        ).fetchone()[0] == 0
     finally:
         conn.close()

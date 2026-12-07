@@ -369,15 +369,43 @@ def _scan_known_index_changes(
     finally:
         rconn.close()
 
+    norm_roots: list[tuple[str, str]] = []
+    if index_roots:
+        for r in index_roots:
+            if not r:
+                continue
+            nr = os.path.normcase(os.path.abspath(str(r))).rstrip("\\/")
+            if not nr:
+                continue
+            norm_roots.append((nr, nr + os.sep))
+
+    def _inside_configured_roots(p: str) -> bool:
+        if not norm_roots:
+            return True
+        np = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
+        return any(np == nr or np.startswith(nr_sep) for nr, nr_sep in norm_roots)
+
+    def _can_descend_for_roots(d: str) -> bool:
+        if not norm_roots:
+            return True
+        nd = os.path.normcase(os.path.abspath(d)).rstrip("\\/")
+        nd_sep = nd + os.sep
+        return any(
+            nd == nr or nd.startswith(nr_sep) or nr.startswith(nd_sep)
+            for nr, nr_sep in norm_roots
+        )
+
     known_paths = {os.path.normcase(str(row["path"])) for row in rows}
     known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
     if extra_dirs:
-        known_dirs.update(str(d) for d in extra_dirs if d)
+        known_dirs.update(
+            str(d) for d in extra_dirs if d and _inside_configured_roots(str(d))
+        )
     excluded_dir_names = config_mod.EXCLUDE_DIR_NAMES - {"temp", "tmp"}
     capped_walk_truncated = False
     if capped_roots:
         # 当溢出父目录数超过槽位上限（如 >512 个不同目录）时，按折叠后的公共祖先根做有界剪枝展开，
-        # 即使关闭「索引所有文件」（仅内容文档模式）也能在排空对账中直接找回被封顶目录里的新文档。
+        # 严格限制在用户配置的 index_roots 边界内（既能穿过共同祖先进入选定根，也绝不越界扫兄弟目录）。
         bfs_q = deque(sorted((str(r) for r in capped_roots if r), key=str.casefold))
         visited_capped: set[str] = set()
         capped_dir_budget = 4096
@@ -387,16 +415,20 @@ def _scan_known_index_changes(
             if ck in visited_capped:
                 continue
             visited_capped.add(ck)
-            if policy is not None:
-                if policy.skip(cdir, is_dir=True):
-                    continue
-            else:
-                cleaf = os.path.basename(cdir.rstrip("\\/")).casefold()
-                if cleaf in excluded_dir_names:
-                    continue
-            if is_project_output_path(cdir, explicit_output_roots=explicit_out):
+            if not _can_descend_for_roots(cdir):
                 continue
-            known_dirs.add(cdir)
+            within_root = _inside_configured_roots(cdir)
+            if within_root:
+                if policy is not None:
+                    if policy.skip(cdir, is_dir=True):
+                        continue
+                else:
+                    cleaf = os.path.basename(cdir.rstrip("\\/")).casefold()
+                    if cleaf in excluded_dir_names:
+                        continue
+                if is_project_output_path(cdir, explicit_output_roots=explicit_out):
+                    continue
+                known_dirs.add(cdir)
             try:
                 sub_entries = os.scandir(ext_path(cdir))
             except OSError:
@@ -410,13 +442,16 @@ def _scan_known_index_changes(
                     if not is_sub_dir:
                         continue
                     sub_path = os.path.join(cdir, sub.name)
-                    if policy is not None:
-                        if policy.skip(sub_path, is_dir=True):
+                    if not _can_descend_for_roots(sub_path):
+                        continue
+                    if _inside_configured_roots(sub_path):
+                        if policy is not None:
+                            if policy.skip(sub_path, is_dir=True):
+                                continue
+                        elif sub.name.casefold() in excluded_dir_names:
                             continue
-                    elif sub.name.casefold() in excluded_dir_names:
-                        continue
-                    if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
-                        continue
+                        if is_project_output_path(sub_path, explicit_output_roots=explicit_out):
+                            continue
                     if len(visited_capped) + len(bfs_q) < capped_dir_budget:
                         bfs_q.append(sub_path)
                     else:
@@ -8196,15 +8231,24 @@ class MainWindow(QMainWindow):
                 self._live.arm_drain_callback()
             else:
                 QTimer.singleShot(20, self._on_live_overflow)
-        elif bool(payload.get("capped_walk_truncated")) and not (
-            self._indexer is not None and self._indexer.isRunning()
-        ) and not (self._coverage_scan_timer.isActive() and self._coverage_scan_reason):
-            # 超大规模目录爆发超出 4096 目录有界展开上限：不依赖「索引所有文件」开关，直接安排单工作线程补扫
-            scan_roots = [r for r in capped_roots if r] or (
-                list(self._index_roots) if self._index_roots else None
-            )
-            if time.time() >= self._full_scan_backoff_until:
-                self._schedule_full_coverage_scan(scan_roots, "live_dirs_capped")
+        elif bool(payload.get("capped_walk_truncated")):
+            # 超大规模目录爆发超出 4096 目录有界展开上限：始终保持用户原有 self._index_roots 不缩小，
+            # 且即使处于退避期或已有扫描在途也挂入 _coverage_scan_timer（在途冲突由 _run_scheduled_coverage_scan 自动顺延）。
+            self._inventory_dirs_overflowed = True
+            if not (self._coverage_scan_timer.isActive() and self._coverage_scan_reason):
+                wait_backoff_ms = int(
+                    max(0.0, self._full_scan_backoff_until - time.time()) * 1000
+                )
+                delay_ms = max(
+                    self._FULL_COVERAGE_DELAY_MS,
+                    wait_backoff_ms + 50 if wait_backoff_ms > 0 else 0,
+                )
+                self._coverage_scan_roots = (
+                    list(self._index_roots) if self._index_roots else None
+                )
+                self._coverage_scan_reason = "live_dirs_capped"
+                self._coverage_scan_timer.setInterval(delay_ms)
+                self._coverage_scan_timer.start()
         self._queue_pending_index_resume(pending_paths)
 
     def _queue_pending_index_resume(self, paths: list[str]) -> None:
