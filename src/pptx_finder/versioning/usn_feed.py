@@ -273,7 +273,7 @@ class UsnFeed:
     def start(self) -> None:
         if self._thread is not None or not self._volumes:
             return
-        self._thread = threading.Thread(target=self._run, name="UsnFeed", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="PptDoctor-UsnFeed", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -312,6 +312,8 @@ class UsnFeed:
 
     # ---------------------------------------------------------------- 主循环
     def _run(self) -> None:
+        from ..thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-UsnFeed")
         while not self._stop.is_set():
             self._wake.clear()
             for vol in list(self._volumes):

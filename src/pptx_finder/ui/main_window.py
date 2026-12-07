@@ -316,6 +316,7 @@ def _scan_known_index_changes(
     *,
     limit: int = 200,
     supported_exts: tuple[str, ...] | set[str] | None = None,
+    extra_dirs: tuple[str, ...] | set[str] | None = None,
 ) -> dict:
     """Cheap startup reconciliation that never walks the disks.
 
@@ -345,6 +346,8 @@ def _scan_known_index_changes(
         ]
         known_paths = {os.path.normcase(str(row["path"])) for row in rows}
         known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
+        if extra_dirs:
+            known_dirs.update(str(d) for d in extra_dirs if d)
         for row in rows:
             path = str(row["path"])
             changed = False
@@ -1357,6 +1360,7 @@ class MainWindow(QMainWindow):
         # 实时索引后台线程：保存事件不在主线程 parse/写库（防 UI 冻结）。
         # do_index=False 的测试无此线程，走 _index_file_live 的同步兜底。
         self._live: LiveIndexer | None = None
+        self._live_overflow_extra_dirs: dict[str, str] = {}
         self._live_overflow_signal.connect(self._on_live_overflow, Qt.QueuedConnection)
         if do_index:
             self._live = LiveIndexer(
@@ -1366,8 +1370,9 @@ class MainWindow(QMainWindow):
                 explicit_output_roots_provider=self.explicit_output_roots,
                 index_all_files_provider=lambda: self._index_all_files_enabled,
                 max_pending=self._LIVE_MAX_PENDING,
-                # 溢出可能在任意线程被发现：只发信号，排队切回主线程再处理
+                # 溢出与泄压都在后台/任意线程触发：只发信号，排队切回主线程再处理
                 on_overflow=self._live_overflow_signal.emit,
+                on_overflow_drained=self._live_overflow_signal.emit,
             )
             self._live.indexed.connect(self._on_live_indexed)
             self._live.start()
@@ -7806,15 +7811,37 @@ class MainWindow(QMainWindow):
         if not conn_path:
             self._startup_index_check_error = "known_reconcile_no_db_path"
             return
+        extra_dirs: tuple[str, ...] = ()
+        extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+        if extra_map and (
+            self._live is None
+            or self._live.pending_count() <= max(1, self._live._max_pending // 2)
+        ):
+            extra_dirs = tuple(extra_map.values())
+            extra_map.clear()
+        batch_limit = (
+            max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
+            if extra_dirs else 200
+        )
         self._known_reconcile_inflight = True
         task = BackgroundTask(
-            lambda conn_path=conn_path, exts=self._enabled_index_exts():
-            _scan_known_index_changes(conn_path, supported_exts=exts),
+            (
+                lambda conn_path=conn_path, exts=self._enabled_index_exts(),
+                extra_dirs=extra_dirs, batch_limit=batch_limit:
+                _scan_known_index_changes(
+                    conn_path, supported_exts=exts,
+                    extra_dirs=extra_dirs, limit=batch_limit,
+                )
+            ) if extra_dirs else (
+                lambda conn_path=conn_path, exts=self._enabled_index_exts():
+                _scan_known_index_changes(conn_path, supported_exts=exts)
+            ),
             "startup-known-file-reconcile",
         )
         self._bg_tasks.append(task)
         task.done.connect(
-            lambda payload, token=token: self._on_known_index_reconciled(token, payload)
+            lambda payload, token=token, extra_dirs=extra_dirs:
+            self._on_known_index_reconciled(token, payload, extra_dirs=extra_dirs)
         )
         task.finished.connect(lambda task=task: self._finish_known_index_reconcile(task))
         task.start()
@@ -7828,10 +7855,25 @@ class MainWindow(QMainWindow):
             self._schedule_known_index_reconcile(self._known_reconcile_pending_token)
 
     def _on_live_overflow(self) -> None:
-        """LiveIndexer 积压封顶：溢出的路径不再逐条排队，改由一次合并的已知文件对账收拢。"""
+        """LiveIndexer 积压封顶 / 泄压：溢出的父目录合并进单飞已知文件对账分波收拢。"""
         if self._closing:
             return
-        _log.info("live index queue overflowed; scheduling merged known-file reconcile")
+        if self._live is not None:
+            dirs, capped = self._live.take_overflow_dirs()
+            extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+            if extra_map is None:
+                extra_map = {}
+                self._live_overflow_extra_dirs = extra_map
+            for parent in dirs:
+                key = os.path.normcase(parent)
+                if key not in extra_map:
+                    if len(extra_map) < 512:
+                        extra_map[key] = parent
+                    else:
+                        capped = True
+            if capped:
+                self._inventory_dirs_overflowed = True
+        _log.info("live index queue overflow/drain event; scheduling merged known-file reconcile")
         self._schedule_known_index_reconcile(self._startup_index_token)
 
     def _schedule_full_coverage_scan(self, roots: list[str] | None, reason: str) -> None:
@@ -7865,7 +7907,9 @@ class MainWindow(QMainWindow):
         finally:
             self._starting_automatic_coverage = False
 
-    def _on_known_index_reconciled(self, token: int, payload: object) -> None:
+    def _on_known_index_reconciled(
+        self, token: int, payload: object, *, extra_dirs: tuple[str, ...] = ()
+    ) -> None:
         if self._closing or token != self._startup_index_token:
             return
         if not isinstance(payload, dict):
@@ -7880,6 +7924,9 @@ class MainWindow(QMainWindow):
         self._startup_known_remaining = int(payload.get("remaining", 0) or 0)
         for path in paths:
             self._submit_live_index(path)
+        if self._startup_known_remaining > 0 and extra_dirs and self._live is not None:
+            # 同一波溢出目录还有未选进本批的候选：塞回 LiveIndexer 待本批消化完再续一轮
+            self._live.seed_overflow_dirs(extra_dirs)
         self._queue_pending_index_resume(pending_paths)
 
     def _queue_pending_index_resume(self, paths: list[str]) -> None:

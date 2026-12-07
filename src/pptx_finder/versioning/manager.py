@@ -1638,12 +1638,14 @@ class VersionManager:
         self._vault_maintenance_thread = threading.Thread(
             target=self._vault_maintenance_loop,
             args=(stop_event,),
-            name="PPTDoctorVaultMaintenance",
+            name="PptDoctor-VaultMaint",
             daemon=True,
         )
         self._vault_maintenance_thread.start()
 
     def _vault_maintenance_loop(self, stop_event=None) -> None:
+        from ..thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-VaultMaint")
         # 托盘常驻数周重维护也得能跑到：启动即跑一次，之后按重维护节流间隔
         # 周期触发；间隔内的重活仍由 _run_vault_maintenance_serialized 的账本节流。
         event = stop_event or self._vault_maintenance_stop
@@ -1871,12 +1873,14 @@ class VersionManager:
         self._reconcile_thread = threading.Thread(
             target=self._reconcile_loop,
             args=(stop_event,),
-            name="PPTDoctorVersionReconcile",
+            name="PptDoctor-VersionReconcile",
             daemon=True,
         )
         self._reconcile_thread.start()
 
     def _reconcile_loop(self, stop_event=None) -> None:
+        from ..thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-VersionReconcile")
         # 启动即补一次离线期间漏拍；旧实现先睡 5 分钟，首屏看似受保护但
         # 刚开机的保存记录仍处于盲区。
         event = stop_event or self._reconcile_stop

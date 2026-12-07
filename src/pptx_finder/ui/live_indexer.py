@@ -8,6 +8,7 @@ IndexWorker 的 SQLite 写锁，busy_timeout 最长 8s，主线程一卡就「�
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 
@@ -36,6 +37,8 @@ class LiveIndexer(QThread):
         index_all_files_provider=None,
         max_pending: int = 4096,
         on_overflow=None,
+        on_overflow_drained=None,
+        max_overflow_dirs: int = 512,
     ) -> None:
         super().__init__(parent)
         self._db_path = db_path
@@ -48,10 +51,14 @@ class LiveIndexer(QThread):
         self._queued: set[str] = set()
         self._lock = threading.Lock()
         # 积压上限：批量解压几十万文件、慢解析或库锁时，待解析路径不能在内存里无限堆。
-        # 超出的不再入队，同一波积压只回调一次 on_overflow，由调用方做一次合并对账兜底；
-        # 消费线程把积压消化到一半以下时重置门闩。
+        # 超出的不再入队，同一波积压只回调一次 on_overflow，并记下有界的父目录集合；
+        # 消费线程把积压消化到一半以下时重置门闩并触发 on_overflow_drained，分波补齐。
         self._max_pending = max(1, int(max_pending))
         self._on_overflow = on_overflow
+        self._on_overflow_drained = on_overflow_drained
+        self._max_overflow_dirs = max(1, int(max_overflow_dirs))
+        self._overflow_dirs: dict[str, str] = {}
+        self._overflow_dirs_capped = False
         self._overflow_latched = False
         self._overflow_dropped = 0
 
@@ -66,6 +73,14 @@ class LiveIndexer(QThread):
                 return
             if len(self._queued) >= self._max_pending:
                 self._overflow_dropped += 1
+                parent = os.path.dirname(path)
+                if parent:
+                    key = os.path.normcase(parent)
+                    if key not in self._overflow_dirs:
+                        if len(self._overflow_dirs) < self._max_overflow_dirs:
+                            self._overflow_dirs[key] = parent
+                        else:
+                            self._overflow_dirs_capped = True
                 if not self._overflow_latched:
                     self._overflow_latched = True
                     fire = True
@@ -87,6 +102,28 @@ class LiveIndexer(QThread):
         with self._lock:
             return len(self._queued)
 
+    def take_overflow_dirs(self) -> tuple[tuple[str, ...], bool]:
+        with self._lock:
+            dirs = tuple(self._overflow_dirs.values())
+            capped = self._overflow_dirs_capped
+            self._overflow_dirs.clear()
+            self._overflow_dirs_capped = False
+            return dirs, capped
+
+    def seed_overflow_dirs(self, dirs: tuple[str, ...] | list[str]) -> None:
+        if not dirs:
+            return
+        with self._lock:
+            for parent in dirs:
+                if not parent:
+                    continue
+                key = os.path.normcase(parent)
+                if key not in self._overflow_dirs:
+                    if len(self._overflow_dirs) < self._max_overflow_dirs:
+                        self._overflow_dirs[key] = parent
+                    else:
+                        self._overflow_dirs_capped = True
+
     def overflow_stats(self) -> dict:
         with self._lock:
             return {
@@ -94,6 +131,8 @@ class LiveIndexer(QThread):
                 "max_pending": self._max_pending,
                 "latched": self._overflow_latched,
                 "dropped": self._overflow_dropped,
+                "overflow_dirs": len(self._overflow_dirs),
+                "overflow_dirs_capped": self._overflow_dirs_capped,
             }
 
     def stop(self) -> None:
@@ -125,10 +164,14 @@ class LiveIndexer(QThread):
                 item = self._q.get()
                 if item is _STOP or self._stop.is_set():
                     break
+                fire_drained = False
                 with self._lock:
                     self._queued.discard(item)
                     if self._overflow_latched and len(self._queued) <= self._max_pending // 2:
                         self._overflow_latched = False
+                        fire_drained = True
+                    elif not self._queued and (self._overflow_dirs or self._overflow_dirs_capped):
+                        fire_drained = True
                 try:
                     kwargs = {}
                     if self._allowed_exts_provider is not None:
@@ -149,5 +192,10 @@ class LiveIndexer(QThread):
                         self.indexed.emit(item)
                 except Exception:  # noqa: BLE001 单文件失败不杀线程
                     log.warning("live index failed %s", item, exc_info=True)
+                if fire_drained and self._on_overflow_drained is not None:
+                    try:
+                        self._on_overflow_drained()
+                    except Exception:  # noqa: BLE001
+                        log.warning("live index overflow-drained callback failed", exc_info=True)
         finally:
             conn.close()

@@ -278,6 +278,44 @@ def test_overflow_signal_from_worker_thread_runs_reconcile_on_main_thread(
         conn.close()
 
 
+def test_live_indexer_overflow_recovers_brand_new_directory_on_drain(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    burst_dir = tmp_path / "brand_new_burst"
+    burst_dir.mkdir()
+    files = []
+    for i in range(25):
+        p = burst_dir / f"deck-{i:02d}.txt"
+        p.write_text(f"unique-overflow-token-{i:02d}", encoding="utf-8")
+        files.append(p)
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".txt",),
+        index_all_files_provider=lambda: True,
+        max_pending=6,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".txt",))
+    for p in files:
+        live.submit(str(p))
+    assert live.pending_count() == 6
+    assert live.overflow_stats()["dropped"] == 19
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 25,
+            timeout=15000,
+        )
+    finally:
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()
+
+
 # ---------------------------------------------------------------- 3. 断档单飞 + 全扫退避
 
 
