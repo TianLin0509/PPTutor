@@ -396,7 +396,11 @@ def _scan_known_index_changes(
         )
 
     known_paths = {os.path.normcase(str(row["path"])) for row in rows}
-    known_dirs = {os.path.dirname(str(row["path"])) for row in rows}
+    known_dirs = {
+        d
+        for d in (os.path.dirname(str(row["path"])) for row in rows)
+        if d and _inside_configured_roots(d)
+    }
     if extra_dirs:
         known_dirs.update(
             str(d) for d in extra_dirs if d and _inside_configured_roots(str(d))
@@ -8001,9 +8005,16 @@ class MainWindow(QMainWindow):
         extra_dirs: tuple[str, ...] = ()
         capped_roots: tuple[str, ...] = ()
         check_missing = False
+        live_max_pending = (
+            int(getattr(self._live, "_max_pending", self._LIVE_MAX_PENDING))
+            if self._live is not None
+            else self._LIVE_MAX_PENDING
+        )
+        live_pending_fn = getattr(self._live, "pending_count", None) if self._live is not None else None
+        live_pending = int(live_pending_fn()) if callable(live_pending_fn) else 0
         can_drain_overflow = (
             self._live is None
-            or self._live.pending_count() <= max(1, self._live._max_pending // 2)
+            or live_pending <= max(1, live_max_pending // 2)
         )
         extra_map = getattr(self, "_live_overflow_extra_dirs", None)
         cap_map = getattr(self, "_live_overflow_capped_roots", None)
@@ -8022,9 +8033,11 @@ class MainWindow(QMainWindow):
                 self._live_overflow_check_missing = False
         elif has_overflow_todo and self._live is not None:
             # 队列当前仍高于半数水位：挂上泄压门闩，防止本批待办在队列排空后永久搁置
-            self._live.arm_drain_callback()
+            arm_fn = getattr(self._live, "arm_drain_callback", None)
+            if callable(arm_fn):
+                arm_fn()
         batch_limit = (
-            max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
+            max(200, live_max_pending // 2)
             if (extra_dirs or capped_roots or check_missing) else 200
         )
         policy_roots = (
@@ -8085,8 +8098,10 @@ class MainWindow(QMainWindow):
             from .live_indexer import fold_capped_overflow_root
 
             self._live_overflow_check_missing = True
-            dirs, capped = self._live.take_overflow_dirs()
-            capped_roots = self._live.take_overflow_capped_roots()
+            take_dirs_fn = getattr(self._live, "take_overflow_dirs", None)
+            dirs, capped = take_dirs_fn() if callable(take_dirs_fn) else ((), False)
+            take_roots_fn = getattr(self._live, "take_overflow_capped_roots", None)
+            capped_roots = take_roots_fn() if callable(take_roots_fn) else ()
             extra_map = getattr(self, "_live_overflow_extra_dirs", None)
             if extra_map is None:
                 extra_map = {}
@@ -8108,8 +8123,13 @@ class MainWindow(QMainWindow):
                         fold_capped_overflow_root(cap_map, parent)
             if capped:
                 self._inventory_dirs_overflowed = True
-            if self._live.pending_count() > max(1, self._live._max_pending // 2):
-                self._live.arm_drain_callback()
+            pending_fn = getattr(self._live, "pending_count", None)
+            pending_now = int(pending_fn()) if callable(pending_fn) else 0
+            max_pending_now = int(getattr(self._live, "_max_pending", self._LIVE_MAX_PENDING))
+            if pending_now > max(1, max_pending_now // 2):
+                arm_fn = getattr(self._live, "arm_drain_callback", None)
+                if callable(arm_fn):
+                    arm_fn()
                 return
         _log.info("live index queue overflow/drain event; scheduling merged known-file reconcile")
         self._schedule_known_index_reconcile(self._startup_index_token)
@@ -8124,6 +8144,16 @@ class MainWindow(QMainWindow):
     def _run_scheduled_coverage_scan(self) -> None:
         if self._closing or not self._coverage_scan_reason:
             return
+        if self._coverage_scan_reason in (
+            "live_dirs_capped",
+            "inventory_live_overflow",
+            "automatic_retry_backoff",
+        ):
+            backoff_rem = self._full_scan_backoff_until - time.time()
+            if backoff_rem > 0:
+                self._coverage_scan_timer.setInterval(max(100, int(backoff_rem * 1000) + 50))
+                self._coverage_scan_timer.start()
+                return
         index_busy = self._indexer is not None and self._indexer.isRunning()
         user_busy = (
             self._search_pending_req is not None

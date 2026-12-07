@@ -784,13 +784,26 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
         "SELECT id FROM files WHERE status='filename_only' "
         f"AND lower(ext) NOT IN ({marks})"
     )
-    conn.execute(
+    expected_strip = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM files WHERE status='filename_only' "
+            f"AND lower(ext) NOT IN ({marks})",
+            keep,
+        ).fetchone()[0]
+    )
+    cur = conn.execute(
         "DELETE FROM file_names_fts WHERE rowid IN ("
         "SELECT fts_rowid FROM file_names_fts_map WHERE file_id IN (" + matching + ")) "
         "AND file_id IN (" + matching + ")",
         keep + keep,
     )
+    deleted = max(0, int(cur.rowcount or 0))
     conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
+    if deleted < expected_strip:
+        conn.execute(
+            "DELETE FROM file_names_fts WHERE file_id IN (" + matching + ")",
+            keep,
+        )
     delete_meta(conn, "filename_only_fts_stripped")
     set_meta(
         conn,
@@ -802,8 +815,13 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
 
 def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int, str, str]]) -> None:
     """Replace [(page_no, raw_text, tokenized_content)] and their rowid map."""
-    raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (file_id,))
-    old_raw_count = max(0, int(raw_cur.rowcount or 0))
+    has_raw = conn.execute(
+        "SELECT 1 FROM pages_raw WHERE file_id=? LIMIT 1", (file_id,)
+    ).fetchone() is not None
+    old_raw_count = 0
+    if has_raw:
+        raw_cur = conn.execute("DELETE FROM pages_raw WHERE file_id=?", (file_id,))
+        old_raw_count = max(0, int(raw_cur.rowcount or 0))
     has_map = conn.execute(
         "SELECT 1 FROM pages_fts_map WHERE file_id=? LIMIT 1", (file_id,)
     ).fetchone() is not None

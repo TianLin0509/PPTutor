@@ -15,6 +15,7 @@ import logging
 import hashlib
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import (
@@ -1169,6 +1170,13 @@ class _ScanSeen:
         return self.count
 
 
+_LIVE_BUSY_THREAD_LOCAL = threading.local()
+
+
+def set_propagate_sqlite_busy(enabled: bool) -> None:
+    _LIVE_BUSY_THREAD_LOCAL.enabled = bool(enabled)
+
+
 def index_single(
     conn: sqlite3.Connection,
     path: str,
@@ -1265,7 +1273,7 @@ def index_single(
                 conn.rollback()
             except Exception:  # noqa: BLE001
                 pass
-            if _raise_on_busy:
+            if _raise_on_busy or getattr(_LIVE_BUSY_THREAD_LOCAL, "enabled", False):
                 raise
         log.warning("index_single failed %s: %s", path, e)
         try:

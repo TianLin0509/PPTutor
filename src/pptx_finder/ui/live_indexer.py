@@ -47,15 +47,39 @@ def fold_capped_overflow_root(roots_map: dict[str, str], parent: str) -> None:
     if len(roots_map) < 64:
         roots_map[bkey] = norm_parent
         return
-    # 超过 64 个不同前缀桶时，合并入同盘已有桶，保持严格有界
+    # 超过 64 个不同前缀桶时：优先合并入同盘已有桶；若当前是全新盘符（尚无同盘桶），
+    # 按鸽巢原理先将占比 >=2 桶的既有盘符合并腾出 1 个槽位，绝不丢弃新盘符目录。
     dprefix = os.path.normcase(drive) if drive else "__rel__"
     for k, val in list(roots_map.items()):
-        if k.startswith(dprefix):
+        if k == dprefix or k.startswith(dprefix + "\\"):
             try:
                 roots_map[k] = os.path.commonpath([val, norm_parent])
                 return
             except ValueError:
                 continue
+    by_drive: dict[str, list[str]] = {}
+    for k in roots_map:
+        kd = os.path.normcase(os.path.splitdrive(roots_map[k])[0]) or "__rel__"
+        by_drive.setdefault(kd, []).append(k)
+    victim_keys = max(by_drive.values(), key=len, default=[])
+    if len(victim_keys) >= 2:
+        k1, k2 = victim_keys[0], victim_keys[1]
+        v1 = roots_map.pop(k1)
+        v2 = roots_map.pop(k2)
+        vd = os.path.normcase(os.path.splitdrive(v1)[0]) or "__rel__"
+        try:
+            merged_v = os.path.commonpath([v1, v2])
+        except ValueError:
+            merged_v = v1
+        merged_key = vd + "\\" if vd != "__rel__" else "__rel__"
+        if merged_key in roots_map:
+            try:
+                roots_map[merged_key] = os.path.commonpath([roots_map[merged_key], merged_v])
+            except ValueError:
+                pass
+        else:
+            roots_map[merged_key] = merged_v
+        roots_map[bkey] = norm_parent
 
 
 class LiveIndexer(QThread):
@@ -216,12 +240,14 @@ class LiveIndexer(QThread):
 
     def run(self) -> None:
         set_current_thread_name("PptDoctor-LiveIndexer")
+        indexer.set_propagate_sqlite_busy(True)
         conn = None
         connect_attempts = 0
         while not self._stop.is_set():
             try:
                 conn = db.connect(self._db_path)  # 自有连接，绝不与主线程共用
-                conn.execute("PRAGMA busy_timeout = 1500")
+                if hasattr(conn, "execute"):
+                    conn.execute("PRAGMA busy_timeout = 1500")
                 break
             except Exception:  # noqa: BLE001 transient lock/path failure is recoverable
                 connect_attempts += 1
@@ -260,7 +286,7 @@ class LiveIndexer(QThread):
                         kwargs["index_all_files"] = bool(
                             self._index_all_files_provider()
                         )
-                    if indexer.index_single(conn, item, _raise_on_busy=True, **kwargs):
+                    if indexer.index_single(conn, item, **kwargs):
                         self.indexed.emit(item)
                     self._busy_retries.pop(item, None)
                 except sqlite3.OperationalError as exc:

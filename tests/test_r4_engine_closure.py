@@ -731,5 +731,20 @@ def test_fts_guard_triggers_v3_never_conflict_with_upsert_or_rollback_and_filena
         assert conn.execute(
             "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'readdedtxtafterstrip'"
         ).fetchone()[0] == 0
+
+        # 待剥离的 .log 行若事先已丢失映射，delete_non_content_filename_fts 仍兜底清除原始 FTS 孤行
+        log_orphan = tmp_path / "premissingmaplog.log"
+        fid_log = db.upsert_file(
+            conn, path=str(log_orphan), name="premissingmaplog.log", ext=".log",
+            size=3, mtime=1, content_hash="", page_count=0,
+            status="filename_only", error="", indexed_at=1,
+        )
+        conn.execute("DELETE FROM file_names_fts_map WHERE file_id=?", (fid_log,))
+        conn.commit()
+        db.delete_non_content_filename_fts(conn, (".ppt", ".pptx"))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'premissingmaplog'"
+        ).fetchone()[0] == 0
     finally:
         conn.close()

@@ -967,7 +967,24 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
 
     win, conn = _window(qtbot, tmp_path, monkeypatch)
     try:
-        # 1) 即使折叠祖先为共同父目录 tmp_path，也只扫描用户选定的 SelectedA / SelectedB，绝不越界扫 OutsideSibling
+        # 即使库内已有历史遗留的 OutsideSibling/known.ppt，配置了 SelectedA/SelectedB 后也绝不越界扫描 OutsideSibling
+        known_outside = outside / "sub3" / "knownlegacyoutside.ppt"
+        known_outside.write_bytes(b"ppt")
+        db.upsert_file(
+            conn,
+            path=str(known_outside),
+            name=known_outside.name,
+            ext=".ppt",
+            size=known_outside.stat().st_size,
+            mtime=known_outside.stat().st_mtime,
+            content_hash="",
+            page_count=0,
+            status="filename_only",
+            error="",
+            indexed_at=1.0,
+        )
+        conn.commit()
+        # 1) 即使折叠祖先为共同父目录 tmp_path 且存在范围外旧行，也只扫描用户选定的 SelectedA / SelectedB
         scan_res = main_window_mod._scan_known_index_changes(
             str(tmp_path / "ui.db"),
             supported_exts=(".ppt",),
@@ -1000,6 +1017,26 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         assert win._coverage_scan_reason == "live_dirs_capped"
         assert win._coverage_scan_roots == orig_roots
         assert win._index_roots == orig_roots
+
+        # 若定时器触发时尚未过新刷新的退避截止时刻，_run_scheduled_coverage_scan 必须顺延而非提前启动
+        started_scans = []
+        monkeypatch.setattr(win, "_start_indexing", lambda *a, **k: started_scans.append((a, k)))
+        win._full_scan_backoff_until = time.time() + 90.0
+        win._run_scheduled_coverage_scan()
+        assert started_scans == []
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "live_dirs_capped"
+
+        # 3) 64 个同盘前两级桶占满后进入全新盘符 E:\，鸽巢合并旧盘桶保留新盘符目录不丢失
+        from pptx_finder.ui.live_indexer import fold_capped_overflow_root
+
+        buckets: dict[str, str] = {}
+        for idx in range(64):
+            fold_capped_overflow_root(buckets, rf"D:\Top{idx // 8}\Sub{idx % 8}\Leaf")
+        assert len(buckets) == 64
+        fold_capped_overflow_root(buckets, r"E:\FreshDrive\Docs\Project")
+        assert len(buckets) == 64
+        assert any(v.upper().startswith("E:\\") for v in buckets.values())
     finally:
         win._coverage_scan_timer.stop()
         conn.close()
