@@ -14,6 +14,7 @@ import threading
 from PySide6.QtCore import QThread, Signal
 
 from .. import db, indexer
+from ..thread_diag import set_current_thread_name
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ class LiveIndexer(QThread):
         compute_content_hash_provider=None,
         explicit_output_roots_provider=None,
         index_all_files_provider=None,
+        max_pending: int = 4096,
+        on_overflow=None,
     ) -> None:
         super().__init__(parent)
         self._db_path = db_path
@@ -44,22 +47,61 @@ class LiveIndexer(QThread):
         self._stop = threading.Event()
         self._queued: set[str] = set()
         self._lock = threading.Lock()
+        # 积压上限：批量解压几十万文件、慢解析或库锁时，待解析路径不能在内存里无限堆。
+        # 超出的不再入队，同一波积压只回调一次 on_overflow，由调用方做一次合并对账兜底；
+        # 消费线程把积压消化到一半以下时重置门闩。
+        self._max_pending = max(1, int(max_pending))
+        self._on_overflow = on_overflow
+        self._overflow_latched = False
+        self._overflow_dropped = 0
 
     def submit(self, path: str) -> None:
         """主线程调用：仅入队，立即返回（不阻塞 UI）。"""
         if self._stop.is_set():
             return
+        fire = False
+        accepted = False
         with self._lock:
             if path in self._queued:
                 return
-            self._queued.add(path)
-        self._q.put(path)
+            if len(self._queued) >= self._max_pending:
+                self._overflow_dropped += 1
+                if not self._overflow_latched:
+                    self._overflow_latched = True
+                    fire = True
+            else:
+                self._queued.add(path)
+                accepted = True
+        if fire:
+            callback = self._on_overflow
+            if callback is not None:
+                try:
+                    callback()   # 锁外回调；调用方负责切回主线程
+                except Exception:  # noqa: BLE001 回调失败不影响入队路径
+                    log.warning("live index overflow callback failed", exc_info=True)
+            return
+        if accepted:
+            self._q.put(path)
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._queued)
+
+    def overflow_stats(self) -> dict:
+        with self._lock:
+            return {
+                "pending": len(self._queued),
+                "max_pending": self._max_pending,
+                "latched": self._overflow_latched,
+                "dropped": self._overflow_dropped,
+            }
 
     def stop(self) -> None:
         self._stop.set()
         self._q.put(_STOP)
 
     def run(self) -> None:
+        set_current_thread_name("PptDoctor-LiveIndexer")
         conn = None
         connect_attempts = 0
         while not self._stop.is_set():
@@ -85,6 +127,8 @@ class LiveIndexer(QThread):
                     break
                 with self._lock:
                     self._queued.discard(item)
+                    if self._overflow_latched and len(self._queued) <= self._max_pending // 2:
+                        self._overflow_latched = False
                 try:
                     kwargs = {}
                     if self._allowed_exts_provider is not None:

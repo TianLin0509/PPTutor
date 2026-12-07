@@ -86,6 +86,8 @@ class IndexWorker(QThread):
             self._stop.wait(min(0.05, remaining))
 
     def run(self) -> None:
+        from ..thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-IndexWorker")
         background_mode = (
             _set_windows_background_mode(True)
             if self._background_priority else False
