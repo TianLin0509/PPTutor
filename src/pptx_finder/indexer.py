@@ -373,7 +373,7 @@ def purge_non_content_filename_only(
         f"AND lower(ext) NOT IN ({qmarks})",
         keep,
     )
-    db.mark_fts_maps_verified(conn)
+    db.mark_fts_maps_verified(conn, "file_names_fts")
     conn.commit()
     return int(cur.rowcount or 0)
 
@@ -1175,6 +1175,7 @@ def index_single(
     compute_content_hash: bool = True,
     explicit_output_roots: tuple[str, ...] | list[str] = (),
     index_all_files: bool = False,
+    _raise_on_busy: bool = False,
 ) -> bool:
     """实时增量：索引单个文件（watcher 捕获到新建/改存时调用）。
 
@@ -1254,10 +1255,24 @@ def index_single(
         conn.commit()
         return True
     except Exception as e:  # noqa: BLE001
+        is_busy = isinstance(e, sqlite3.OperationalError) and (
+            "locked" in str(e).lower() or "busy" in str(e).lower()
+        )
+        if is_busy:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            if _raise_on_busy:
+                raise
         log.warning("index_single failed %s: %s", path, e)
         try:
             _mark_index_failure(conn, p, e)
             conn.commit()
         except Exception:  # noqa: BLE001
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
             log.debug("failed to persist live index error %s", path, exc_info=True)
         return False

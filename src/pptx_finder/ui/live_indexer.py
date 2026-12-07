@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import sqlite3
 import threading
 
 from PySide6.QtCore import QThread, Signal
@@ -62,6 +63,7 @@ class LiveIndexer(QThread):
         self._overflow_latched = False
         self._overflow_dropped = 0
         self._drain_armed = False
+        self._busy_retries: dict[str, int] = {}
 
     def submit(self, path: str) -> None:
         """主线程调用：仅入队，立即返回（不阻塞 UI）。"""
@@ -220,9 +222,44 @@ class LiveIndexer(QThread):
                         kwargs["index_all_files"] = bool(
                             self._index_all_files_provider()
                         )
-                    if indexer.index_single(conn, item, **kwargs):
+                    if indexer.index_single(conn, item, _raise_on_busy=True, **kwargs):
                         self.indexed.emit(item)
+                    self._busy_retries.pop(item, None)
+                except sqlite3.OperationalError as exc:
+                    if ("locked" in str(exc).lower() or "busy" in str(exc).lower()) and not self._stop.is_set():
+                        attempt = self._busy_retries.get(item, 0) + 1
+                        if attempt <= 4:
+                            self._busy_retries[item] = attempt
+                            if self._stop.wait(min(0.8, 0.1 * (2 ** (attempt - 1)))):
+                                break
+                            requeued = False
+                            with self._lock:
+                                if item not in self._queued and len(self._queued) < self._max_pending + 16:
+                                    self._queued.add(item)
+                                    requeued = True
+                            if requeued:
+                                self._q.put(item)
+                                continue
+                        # 重试耗尽或队列拥塞：转入溢出目录与缺失核查，待锁释放后由对账兜底收拢
+                        self._busy_retries.pop(item, None)
+                        parent = os.path.dirname(item)
+                        with self._lock:
+                            if parent:
+                                key = os.path.normcase(parent)
+                                if key not in self._overflow_dirs:
+                                    if len(self._overflow_dirs) < self._max_overflow_dirs:
+                                        self._overflow_dirs[key] = parent
+                                    else:
+                                        self._overflow_dirs_capped = True
+                            if not self._queued:
+                                fire_drained = True
+                            else:
+                                self._drain_armed = True
+                    else:
+                        self._busy_retries.pop(item, None)
+                        log.warning("live index failed %s", item, exc_info=True)
                 except Exception:  # noqa: BLE001 单文件失败不杀线程
+                    self._busy_retries.pop(item, None)
                     log.warning("live index failed %s", item, exc_info=True)
                 if fire_drained and self._on_overflow_drained is not None:
                     try:

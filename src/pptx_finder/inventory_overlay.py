@@ -154,7 +154,8 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
         if previous is None and not dirs and not hot:
             return {**totals, "entries": 0, "unchanged": True}
         builder = namestore.NameStoreBuilder()
-        latest = {}
+        hot_latest = {}
+        dir_latest = {}
         completed_dirty: set[str] = set()
         hot_keys = {key for key, _path, _seq in hot}
 
@@ -166,10 +167,10 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             if item is not None:
                 p, size, mtime, is_dir = item
                 if policy is None or not policy.skip(p, is_dir=is_dir):
-                    if key not in latest and len(latest) >= max_entries:
+                    if key not in hot_latest and len(hot_latest) >= max_entries:
                         totals["overflowed"] = True
                         continue
-                    latest[key] = _metadata(p, size, mtime, is_dir)
+                    hot_latest[key] = _metadata(p, size, mtime, is_dir)
             totals["hot_folded"].append((key, seq))
 
         for directory in dirs:
@@ -179,13 +180,13 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                     directory, baseline=baseline, snapshot_at=snapshot_at,
                     full_dir_max=full_dir_max, policy=policy, strict=False,
                 ):
-                    if key in latest:
+                    if key in hot_latest or key in dir_latest:
                         continue
-                    if len(latest) >= max_entries:
+                    if len(hot_latest) + len(dir_latest) >= max_entries:
                         totals["overflowed"] = True
                         truncated_dir = True
                         break
-                    latest[key] = record
+                    dir_latest[key] = record
                 totals["dirs"] += 1
                 if not truncated_dir:
                     completed_dirty.add(os.path.normcase(os.path.abspath(directory)))
@@ -196,27 +197,28 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
         if previous is not None:
             # Entries are serialized oldest first so the next batch can
             # drop exactly the oldest history when new rows take its slots.
-            remaining = max_entries - len(latest)
             eligible = array("I")
             seen = set()
             for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
                 key = os.path.normcase(path)
-                if (key in latest or key in hot_keys or key in seen
+                if (key in hot_latest or key in dir_latest or key in hot_keys or key in seen
                         or os.path.normcase(os.path.dirname(path)) in completed_dirty):
                     continue
                 seen.add(key)
                 eligible.append(i)
             del seen
-            need_evict = max(0, len(eligible) - remaining)
-            totals["evicted"] = need_evict
-            if need_evict == 0:
+            need_drop = max(0, len(hot_latest) + len(dir_latest) + len(eligible) - max_entries)
+            if need_drop == 0:
+                totals["evicted"] = 0
                 for i in eligible:
                     path, _name, size, mtime, is_dir = previous.entry(i)
                     builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
             else:
                 # 1) 先在全量 eligible 上按 4096 块分批用紧凑目录映射筛出「主索引已覆盖」条目（纯内存、零磁盘 stat）；
-                # 2) 若仍不足 need_evict，在有界本地窗口内淘汰磁盘已不存在条目（跳过 UNC 远程路径防阻塞）；
-                # 3) 确需淘汰仅存在于增量层的存活孤本时，记录 evicted_uncovered 并置 overflowed=True 触发低优主索引合并。
+                # 2) 若仍不足 need_drop，在有界本地窗口（<=8192）内淘汰磁盘已不存在条目（跳过 UNC 远程路径）；
+                # 3) 若仍有缺口且存在批量脏目录新增 dir_latest，优先裁剪 dir_latest 溢出部分，绝不让单个脏目录
+                #    批量灌入把 previous 中未入主索引的存活旧孤本挤丢；
+                # 4) 仅当显式 hot_latest + 存活孤本总和仍超 max_entries 时，才 FIFO 淘汰最老孤本并置 overflowed=True。
                 drop_positions: set[int] = set()
                 covered_positions: set[int] = set()
                 cached_paths: dict[int, str] = {}
@@ -226,7 +228,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                         with main:
                             chunk_step = 4096
                             for start in range(0, len(eligible), chunk_step):
-                                if len(drop_positions) >= need_evict:
+                                if len(drop_positions) >= need_drop:
                                     break
                                 stop = min(len(eligible), start + chunk_step)
                                 chunk_paths = []
@@ -246,12 +248,13 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                 for pos, p in chunk_paths:
                                     if os.path.normcase(p) in covered:
                                         covered_positions.add(pos)
-                                        if len(drop_positions) < need_evict:
+                                        if len(drop_positions) < need_drop:
                                             drop_positions.add(pos)
-                if len(drop_positions) < need_evict:
-                    stat_limit = min(len(eligible), max(need_evict * 8, 2048), 8192)
+                stat_limit = 0
+                if len(drop_positions) < need_drop:
+                    stat_limit = min(len(eligible), max(need_drop * 8, 2048), 8192)
                     for pos in range(stat_limit):
-                        if len(drop_positions) >= need_evict:
+                        if len(drop_positions) >= need_drop:
                             break
                         if pos in drop_positions:
                             continue
@@ -261,40 +264,46 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                             cached_paths[pos] = p
                         if not p.startswith("\\\\") and not os.path.lexists(ext_path(p)):
                             drop_positions.add(pos)
+                if len(drop_positions) < need_drop and dir_latest:
+                    trim_dirs = min(len(dir_latest), need_drop - len(drop_positions))
+                    if trim_dirs > 0:
+                        for _ in range(trim_dirs):
+                            dir_latest.popitem()
+                        totals["overflowed"] = True
+                        need_drop -= trim_dirs
                 evicted_uncovered = 0
-                if len(drop_positions) < need_evict:
+                if len(drop_positions) < need_drop:
                     for pos in range(len(eligible)):
-                        if len(drop_positions) >= need_evict:
+                        if len(drop_positions) >= need_drop:
                             break
                         if pos in drop_positions:
                             continue
-                        p = cached_paths.get(pos)
-                        if p is None:
-                            p = previous.entry(eligible[pos])[0]
                         drop_positions.add(pos)
-                        if pos not in covered_positions and (
-                            p.startswith("\\\\") or os.path.lexists(ext_path(p))
-                        ):
+                        if pos not in covered_positions:
+                            # pos < stat_limit 且未在步骤 2 被判定死亡 → 已知存活，无需再次 lexists；
+                            # pos >= stat_limit 超出有界 stat 预算 → 保守按存活孤本记数，防止 20 万次磁盘 stat。
                             evicted_uncovered += 1
                 del cached_paths
+                totals["evicted"] = len(drop_positions)
                 totals["evicted_uncovered"] = evicted_uncovered
                 if evicted_uncovered > 0:
                     totals["overflowed"] = True
                 log.info(
                     "overlay evicted %d entries (%d uncovered; overflowed=%s)",
-                    need_evict, evicted_uncovered, totals["overflowed"],
+                    totals["evicted"], evicted_uncovered, totals["overflowed"],
                 )
                 for pos, i in enumerate(eligible):
                     if pos in drop_positions:
                         continue
                     path, _name, size, mtime, is_dir = previous.entry(i)
                     builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
-        for path, size, mtime, is_dir in latest.values():
-            if is_dir:
-                builder.add_dir(path, mtime)
-            else:
-                builder.add(path, size, mtime)
-        totals["added"] = len(latest)
+        for store_dict in (hot_latest, dir_latest):
+            for path, size, mtime, is_dir in store_dict.values():
+                if is_dir:
+                    builder.add_dir(path, mtime)
+                else:
+                    builder.add(path, size, mtime)
+        totals["added"] = len(hot_latest) + len(dir_latest)
         path = builder.write(kind=namestore.OVERLAY)
         if policy is not None:
             _clean_overlay = (path, policy.cache_key())

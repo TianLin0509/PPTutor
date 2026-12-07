@@ -720,3 +720,91 @@ def test_live_overflow_reconcile_recovers_from_transient_sqlite_busy_and_skips_e
         live.stop()
         live.wait(3000)
         conn.close()
+
+
+def test_live_overflow_survives_consumer_sqlite_busy_and_above_half_refill_race(
+        qtbot, tmp_path, monkeypatch):
+    import sqlite3
+    from pptx_finder import indexer
+
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    monkeypatch.setattr(win, "_enabled_index_exts", lambda: (".txt",))
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    extra = tmp_path / "extra_new"
+    extra.mkdir()
+
+    doomed = docs / "doomedconsumerbusy.txt"
+    doomed.write_text("doomedconsumerbusy", encoding="utf-8")
+    assert indexer.index_single(conn, str(doomed), supported_exts=(".txt",), index_all_files=True)
+
+    dropped_new = extra / "droppednewafterrefill.txt"
+    dropped_new.write_text("droppednewafterrefill", encoding="utf-8")
+
+    live = LiveIndexer(
+        str(tmp_path / "ui.db"),
+        win,
+        allowed_exts_provider=lambda: (".txt",),
+        index_all_files_provider=lambda: True,
+        max_pending=6,
+        on_overflow=win._live_overflow_signal.emit,
+        on_overflow_drained=win._live_overflow_signal.emit,
+    )
+    win._live = live
+
+    real_index_single = indexer.index_single
+    del_busy = {"n": 0}
+    gate = threading.Event()
+
+    def gated_flaky_index_single(c, path, *a, **kw):
+        if "refill-" in str(path):
+            gate.wait(0.35)
+        if os.path.normcase(str(path)) == os.path.normcase(str(doomed)) and del_busy["n"] < 2:
+            del_busy["n"] += 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_index_single(c, path, *a, **kw)
+
+    monkeypatch.setattr(indexer, "index_single", gated_flaky_index_single)
+
+    real_scan = main_window_mod._scan_known_index_changes
+    scan_busy = {"n": 0}
+
+    def flaky_scan(*a, **kw):
+        scan_busy["n"] += 1
+        if scan_busy["n"] == 1:
+            for k in range(5):
+                rf = docs / f"refill-{k}.txt"
+                rf.write_text("rf", encoding="utf-8")
+                live.submit(str(rf))
+            raise sqlite3.OperationalError("database is locked")
+        return real_scan(*a, **kw)
+
+    monkeypatch.setattr(main_window_mod, "_scan_known_index_changes", flaky_scan)
+
+    for i in range(6):
+        p = docs / f"initial-{i}.txt"
+        p.write_text("init", encoding="utf-8")
+        live.submit(str(p))
+    doomed.unlink()
+    live.submit(str(doomed))       # dropped at cap=6
+    live.submit(str(dropped_new))  # dropped at cap=6
+    live.start()
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                del_busy["n"] == 2
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'doomedconsumerbusy'"
+                ).fetchone()[0] == 0
+                and conn.execute(
+                    "SELECT COUNT(*) FROM file_names_fts WHERE file_names_fts MATCH 'droppednewafterrefill'"
+                ).fetchone()[0] == 1
+            ),
+            timeout=20000,
+        )
+    finally:
+        gate.set()
+        win._live = None
+        live.stop()
+        live.wait(3000)
+        conn.close()

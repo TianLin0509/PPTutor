@@ -455,12 +455,116 @@ def test_fts_guard_triggers_detect_old_version_interior_write_and_fast_init_db(
             (fids[10],),
         )
         conn.commit()
-        assert db.meta_value(conn, "fts_map_unverified") == "1"
+        assert db.meta_value(conn, "pages_fts_map_unverified") == "1"
 
         db.init_db(conn)
-        assert db.meta_value(conn, "fts_map_unverified") in (None, "")
+        assert db.meta_value(conn, "pages_fts_map_unverified") in (None, "")
         _assert_fts_maps(conn)
         db.replace_pages(conn, fids[9], [(1, "newtok9", "newtok9")])
         assert conn.execute(
             "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'hijackedinterior'"
         ).fetchone()[0] == 1
+
+
+def test_fts_per_table_dirty_flag_not_masked_by_filename_rebuild_and_atomic_verify_under_writes(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_FULL_MAX", 10)
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_HEAD_ROWS", 2)
+    monkeypatch.setattr(db, "_FTS_FAST_SYNC_TAIL_ROWS", 2)
+    db_file = tmp_path / "index.db"
+    with db.connect(db_file) as conn:
+        db.init_db(conn)
+        fids = []
+        for i in range(20):
+            fid = db.upsert_file(
+                conn, path=str(tmp_path / f"m{i}.pptx"), name=f"Multi{i}", ext=".pptx",
+                size=10, mtime=1, content_hash="", page_count=1,
+                status="ok", error="", indexed_at=1,
+            )
+            db.replace_pages(conn, fid, [(1, f"ptok{i}", f"ptok{i}")])
+            fids.append(fid)
+        conn.commit()
+
+        # Simultaneously cause interior pages_fts drift AND delete 1 row from file_names_fts
+        # so init_db triggers _ensure_filename_index -> _rebuild_filename_fts!
+        conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fids[9],))
+        conn.execute("INSERT OR REPLACE INTO pages_raw(file_id,page_no,raw_text) VALUES(?,1,'x')", (fids[10],))
+        conn.execute("DELETE FROM pages_fts WHERE rowid=10")
+        conn.execute(
+            "INSERT INTO pages_fts(rowid,content,file_id,page_no) VALUES(10,'survivingten',?,1)",
+            (fids[10],),
+        )
+        conn.execute("DELETE FROM file_names_fts WHERE rowid=5")
+        conn.commit()
+
+        db.init_db(conn)
+        _assert_fts_maps(conn)
+        db.delete_file(conn, str(tmp_path / "m9.pptx"))
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'survivingten'"
+        ).fetchone()[0] == 1
+
+    # Concurrent normal writer every 2ms must produce 0 false-positive rebuilds in verify_fts_maps_full.
+    stop = threading.Event()
+    errors = []
+
+    def writer():
+        wconn = db.connect(db_file)
+        idx = 100
+        try:
+            while not stop.is_set():
+                fid = db.upsert_file(
+                    wconn, path=str(tmp_path / f"live-{idx}.pptx"), name=f"Live{idx}", ext=".pptx",
+                    size=10, mtime=idx, content_hash="", page_count=1,
+                    status="ok", error="", indexed_at=idx,
+                )
+                db.replace_pages(wconn, fid, [(1, f"livetok{idx}", f"livetok{idx}")])
+                wconn.commit()
+                idx += 1
+                time.sleep(0.002)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            wconn.close()
+
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        repaired_results = [db.verify_fts_maps_full(db_file) for _ in range(5)]
+    finally:
+        stop.set()
+        t.join(timeout=5)
+    assert not errors
+    assert repaired_results == [False, False, False, False, False]
+
+
+def test_overlay_dirty_dir_truncation_trims_bulk_dir_before_evicting_live_orphan(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "app"))
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    for i in range(3):
+        (dir_a / f"a-{i}.txt").write_text("a", encoding="utf-8")
+    b_orphan = dir_b / "b-orphan.txt"
+    b_orphan.write_text("b", encoding="utf-8")
+
+    ob = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob.add(str(b_orphan), 1, 2)
+        ob.write(kind=namestore.OVERLAY)
+    finally:
+        ob.close()
+
+    res = inventory_overlay.reconcile_overlay((str(dir_a),), (), max_entries=2)
+    assert res["overflowed"] is True
+    assert res["evicted_uncovered"] == 0
+    with namestore.open_store(namestore.OVERLAY) as store:
+        kept = {Path(store.entry(i)[0]) for i in range(store.count)}
+    assert len(kept) == 2
+    assert b_orphan in kept

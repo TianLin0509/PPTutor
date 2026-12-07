@@ -51,6 +51,8 @@ META_LAST_SCAN_ERROR_EXAMPLES = "last_scan_error_examples"
 META_LAST_SCAN_ERROR_PATHS = "last_scan_error_paths"
 _META_FTS_ROWID_MAP = "fts_rowid_map_v1"
 _META_FTS_MAP_UNVERIFIED = "fts_map_unverified"
+_META_PAGES_FTS_UNVERIFIED = "pages_fts_map_unverified"
+_META_NAMES_FTS_UNVERIFIED = "file_names_fts_map_unverified"
 _FTS_FAST_SYNC_FULL_MAX = 20_000
 _FTS_FAST_SYNC_HEAD_ROWS = 512
 _FTS_FAST_SYNC_TAIL_ROWS = 4_096
@@ -112,29 +114,36 @@ CREATE TABLE IF NOT EXISTS minhash(
   group_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-CREATE TRIGGER IF NOT EXISTS trg_files_ai_fts_guard AFTER INSERT ON files
+DROP TRIGGER IF EXISTS trg_files_ai_fts_guard;
+DROP TRIGGER IF EXISTS trg_files_au_fts_guard;
+DROP TRIGGER IF EXISTS trg_files_ad_fts_guard;
+DROP TRIGGER IF EXISTS trg_pages_raw_ai_fts_guard;
+DROP TRIGGER IF EXISTS trg_pages_raw_au_fts_guard;
+DROP TRIGGER IF EXISTS trg_pages_raw_ad_fts_guard;
+CREATE TRIGGER IF NOT EXISTS trg_files_ai_fts_guard_v2 AFTER INSERT ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_files_au_fts_guard AFTER UPDATE OF name, path ON files
+CREATE TRIGGER IF NOT EXISTS trg_files_au_fts_guard_v2 AFTER UPDATE OF name, path ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_files_ad_fts_guard AFTER DELETE ON files
+CREATE TRIGGER IF NOT EXISTS trg_files_ad_fts_guard_v2 AFTER DELETE ON files
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('file_names_fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ai_fts_guard AFTER INSERT ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ai_fts_guard_v2 AFTER INSERT ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_au_fts_guard AFTER UPDATE ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_au_fts_guard_v2 AFTER UPDATE ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ad_fts_guard AFTER DELETE ON pages_raw
+CREATE TRIGGER IF NOT EXISTS trg_pages_raw_ad_fts_guard_v2 AFTER DELETE ON pages_raw
 BEGIN
-  INSERT OR REPLACE INTO meta(key, value) VALUES('fts_map_unverified', '1');
+  INSERT OR REPLACE INTO meta(key, value) VALUES('pages_fts_map_unverified', '1');
 END;
 """
 
@@ -265,30 +274,38 @@ def init_db(conn: sqlite3.Connection) -> None:
     # index was not chosen by the parameterized report query; keep the earlier
     # lightweight-row SQL optimization without taxing all-file inventory writes.
     conn.execute("DROP INDEX IF EXISTS idx_files_ext_mtime")
+    # 在 _ensure_filename_index（可能重建 file_names_fts 并清理文件名表标记）之前先快照脏标记，
+    # 且页表与文件名表标记各自独立，杜绝文件名回填掩盖旧版回退对 pages_fts 的内部改写。
+    first_map = meta_value(conn, _META_FTS_ROWID_MAP) != "1"
+    legacy_dirty = meta_value(conn, _META_FTS_MAP_UNVERIFIED) == "1"
+    pages_dirty = legacy_dirty or meta_value(conn, _META_PAGES_FTS_UNVERIFIED) == "1"
+    names_dirty = legacy_dirty or meta_value(conn, _META_NAMES_FTS_UNVERIFIED) == "1"
     # 顺序有讲究：格式版本守门必须排在文件名索引回填之前。反过来（旧顺序）撞上
     # INDEX_VERSION 升级时，会先把全表 name_norm + FTS 老老实实重建一遍，下一句
     # 就 DELETE 清空——回填的活 100% 白干，还是在 GUI 线程上白干。
     _migrate_index_version(conn)
     _ensure_filename_index(conn)
     _ensure_parse_retry_columns(conn)
-    if (
-        meta_value(conn, _META_FTS_ROWID_MAP) != "1"
-        or meta_value(conn, _META_FTS_MAP_UNVERIFIED) == "1"
-    ):
+    if first_map or pages_dirty or not _fts_map_in_sync(conn, "pages_fts", full=False):
         _rebuild_fts_map(conn, "pages_fts")
+    if first_map or names_dirty or not _fts_map_in_sync(conn, "file_names_fts", full=False):
         _rebuild_fts_map(conn, "file_names_fts")
+    if first_map:
         set_meta(conn, _META_FTS_ROWID_MAP, "1")
-        mark_fts_maps_verified(conn)
-    else:
-        for fts_table in ("pages_fts", "file_names_fts"):
-            if not _fts_map_in_sync(conn, fts_table, full=False):
-                _rebuild_fts_map(conn, fts_table)
-        mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn)
     conn.commit()
 
 
-def mark_fts_maps_verified(conn: sqlite3.Connection) -> None:
-    conn.execute("DELETE FROM meta WHERE key=?", (_META_FTS_MAP_UNVERIFIED,))
+def mark_fts_maps_verified(conn: sqlite3.Connection, table: str | None = None) -> None:
+    if table == "pages_fts":
+        conn.execute("DELETE FROM meta WHERE key=?", (_META_PAGES_FTS_UNVERIFIED,))
+    elif table == "file_names_fts":
+        conn.execute("DELETE FROM meta WHERE key=?", (_META_NAMES_FTS_UNVERIFIED,))
+    else:
+        conn.execute(
+            "DELETE FROM meta WHERE key IN (?,?,?)",
+            (_META_FTS_MAP_UNVERIFIED, _META_PAGES_FTS_UNVERIFIED, _META_NAMES_FTS_UNVERIFIED),
+        )
 
 
 def _backfill_fts_map(conn: sqlite3.Connection, table: str) -> None:
@@ -367,16 +384,50 @@ def _fts_map_in_sync(conn: sqlite3.Connection, table: str, *, full: bool = True)
 
 
 def verify_fts_maps_full(db_path: str | Path) -> bool:
-    """Off-UI full bidirectional verification and self-heal for large FTS maps."""
+    """Off-UI full bidirectional verification and self-heal for large FTS maps.
+
+    Uses an explicit ``BEGIN`` read transaction on ``connect_readonly`` so concurrent
+    normal writers cannot cause cross-SELECT snapshot skew or false-positive rebuilds;
+    only acquires ``BEGIN IMMEDIATE`` write lock and re-verifies when real drift exists.
+    """
+    rconn = connect_readonly(db_path, busy_timeout_ms=3000)
+    try:
+        rconn.execute("BEGIN")
+        try:
+            drifted = [
+                t for t in ("pages_fts", "file_names_fts")
+                if not _fts_map_in_sync(rconn, t, full=True)
+            ]
+        finally:
+            try:
+                rconn.execute("END")
+            except sqlite3.OperationalError:
+                pass
+    finally:
+        rconn.close()
+    if not drifted:
+        return False
+
     repaired = False
-    with connect(db_path) as conn:
-        for fts_table in ("pages_fts", "file_names_fts"):
-            if not _fts_map_in_sync(conn, fts_table, full=True):
-                _rebuild_fts_map(conn, fts_table)
-                repaired = True
-        if repaired:
-            mark_fts_maps_verified(conn)
-            conn.commit()
+    wconn = connect(db_path)
+    try:
+        wconn.isolation_level = None
+        wconn.execute("BEGIN IMMEDIATE")
+        try:
+            for fts_table in ("pages_fts", "file_names_fts"):
+                if not _fts_map_in_sync(wconn, fts_table, full=True):
+                    _rebuild_fts_map(wconn, fts_table)
+                    mark_fts_maps_verified(wconn, fts_table)
+                    repaired = True
+            wconn.execute("COMMIT")
+        except Exception:
+            try:
+                wconn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            raise
+    finally:
+        wconn.close()
     return repaired
 
 
@@ -409,7 +460,7 @@ def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
         ),
     )
     _backfill_fts_map(conn, "file_names_fts")
-    mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn, "file_names_fts")
 
 
 def _ensure_filename_index(conn: sqlite3.Connection) -> None:
@@ -628,13 +679,13 @@ def insert_filename_fts_rows(conn: sqlite3.Connection, rows) -> None:
             "INSERT OR REPLACE INTO file_names_fts_map(fts_rowid,file_id) VALUES(?,?)",
             (cursor.lastrowid, file_id),
         )
-    mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn, "file_names_fts")
 
 
 def delete_filename_fts_rows(conn: sqlite3.Connection, file_ids) -> None:
     for file_id in file_ids:
         _delete_fts_rows(conn, "file_names_fts", file_id)
-    mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn, "file_names_fts")
 
 
 def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, ...]) -> None:
@@ -650,7 +701,7 @@ def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, .
         keep + keep,
     )
     conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
-    mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn, "file_names_fts")
 
 
 def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int, str, str]]) -> None:
@@ -678,7 +729,7 @@ def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int,
             "INSERT INTO pages_raw(file_id,page_no,raw_text) VALUES(?,?,?)",
             (file_id, page_no, raw),
         )
-    mark_fts_maps_verified(conn)
+    mark_fts_maps_verified(conn, "pages_fts")
 
 
 def touch_stat(conn: sqlite3.Connection, file_id: int, size: int, mtime: float, indexed_at: float) -> None:

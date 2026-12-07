@@ -521,6 +521,9 @@ def _scan_known_index_changes(
     }
 
 
+_ORIG_SCAN_KNOWN_INDEX_CHANGES = _scan_known_index_changes
+
+
 def _count_inventory_leftovers(conn) -> int:
     """「索引所有文件」关闭状态下残留的非内容盘点行数（启动自检/收尾复检用）。"""
     keep = tuple(e.lower() for e in SUPPORTED_EXTS)
@@ -7916,6 +7919,9 @@ class MainWindow(QMainWindow):
             or self._live.pending_count() <= max(1, self._live._max_pending // 2)
         )
         extra_map = getattr(self, "_live_overflow_extra_dirs", None)
+        has_overflow_todo = bool(
+            extra_map or getattr(self, "_live_overflow_check_missing", False)
+        )
         if can_drain_overflow:
             if extra_map:
                 extra_dirs = tuple(extra_map.values())
@@ -7923,6 +7929,9 @@ class MainWindow(QMainWindow):
             if getattr(self, "_live_overflow_check_missing", False):
                 check_missing = True
                 self._live_overflow_check_missing = False
+        elif has_overflow_todo and self._live is not None:
+            # 队列当前仍高于半数水位：挂上泄压门闩，防止本批待办在队列排空后永久搁置
+            self._live.arm_drain_callback()
         batch_limit = (
             max(200, (self._live._max_pending if self._live is not None else self._LIVE_MAX_PENDING) // 2)
             if (extra_dirs or check_missing) else 200
@@ -7933,6 +7942,10 @@ class MainWindow(QMainWindow):
             else None
         )
         explicit_out = tuple(getattr(self, "_explicit_output_roots", ()) or ())
+        use_full_sig = (
+            bool(extra_dirs or check_missing)
+            or _scan_known_index_changes is _ORIG_SCAN_KNOWN_INDEX_CHANGES
+        )
         self._known_reconcile_inflight = True
         task = BackgroundTask(
             (
@@ -7946,7 +7959,7 @@ class MainWindow(QMainWindow):
                     index_roots=policy_roots,
                     explicit_output_roots=explicit_out,
                 )
-            ) if (extra_dirs or check_missing) else (
+            ) if use_full_sig else (
                 lambda conn_path=conn_path, exts=self._enabled_index_exts():
                 _scan_known_index_changes(conn_path, supported_exts=exts)
             ),
@@ -7990,6 +8003,9 @@ class MainWindow(QMainWindow):
                         capped = True
             if capped:
                 self._inventory_dirs_overflowed = True
+            if self._live.pending_count() > max(1, self._live._max_pending // 2):
+                self._live.arm_drain_callback()
+                return
         _log.info("live index queue overflow/drain event; scheduling merged known-file reconcile")
         self._schedule_known_index_reconcile(self._startup_index_token)
 
