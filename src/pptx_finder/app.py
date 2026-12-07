@@ -499,7 +499,7 @@ class _FeatureRuntime:
                 overflow_now = True
             if self._names_thread is None:
                 self._names_thread = threading.Thread(
-                    target=self._names_loop, name="PPTDoctorNameBatch", daemon=True)
+                    target=self._names_loop, name="PptDoctor-NamesBatch", daemon=True)
                 self._names_thread.start()
             self._names_event.set()
         if overflow_now:
@@ -507,6 +507,9 @@ class _FeatureRuntime:
             self._on_journal_gap("", "names_pending_overflow")
 
     def _names_loop(self) -> None:
+        # 单一常驻批处理线程：Event 唤醒 + 可中断等待，不为每批新建 Timer 线程
+        from .thread_diag import set_current_thread_name
+        set_current_thread_name("PptDoctor-NamesBatch")
         while not self._stop_requested.is_set():
             self._names_event.wait()
             self._names_event.clear()
@@ -882,6 +885,8 @@ def _create_main_window():
 
 def main() -> int:
     multiprocessing.freeze_support()  # PyInstaller 下多进程必需
+    from .thread_diag import maybe_start_tracemalloc
+    maybe_start_tracemalloc()   # 仅 PPTX_FINDER_TRACEMALLOC=1 时开启，默认不开
     from .logging_setup import configure_logging
     configure_logging()
     log = logging.getLogger(__name__)

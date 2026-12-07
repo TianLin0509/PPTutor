@@ -1858,6 +1858,12 @@ class SettingsDialog(QDialog):
 
     def _build_diagnostics_payload(self, ui_lines: list[str]) -> dict:
         lines = list(ui_lines)
+        # 进程内存 / 线程 / 对象类型摘要：只在打开诊断这一刻、在后台线程里统计一次
+        try:
+            from ..thread_diag import format_memory_diagnostics
+            lines.extend(format_memory_diagnostics().splitlines())
+        except Exception as exc:  # noqa: BLE001 diagnostics must stay available
+            lines.append(f"memory: unavailable ({type(exc).__name__}: {exc})")
         guarded_docs: int | None = None
         try:
             actual, target = _read_autostart_status_off_ui()

@@ -1,0 +1,506 @@
+"""R4（2026-12-07）托盘生命周期与有界队列。
+
+钉住：
+  · 托盘待机时任何后台刷新都不重搜、不刷概览、不查库刷状态栏，瘦身放掉的名称索引映射
+    在整个隐藏期间保持关闭；唤起瞬间自动补刷一次并能搜到隐藏期间新建的文件；
+  · 从未显示过（没进过托盘）的无界面窗口保持原有被动刷新行为；
+  · LiveIndexer 待解析队列有上限，溢出同一波只回调一次，回调经信号切回主线程；
+  · 断档风暴下已知文件对账严格「最多 1 在途 + 1 尾随」，自动全扫倒计时不被反复推迟；
+  · 自动全扫失败按 5/10/20/40/60 分钟指数退避，手动重扫不受限并清零；
+  · 原生线程命名与按需内存诊断。
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from pptx_finder import db, namestore, thread_diag
+from pptx_finder.ui import main_window as main_window_mod
+from pptx_finder.ui import search_worker as sw_mod
+from pptx_finder.ui.live_indexer import LiveIndexer
+from pptx_finder.ui.main_window import ALL_FILES_SCOPE_LABEL, MainWindow
+
+
+def _window(qtbot, tmp_path, monkeypatch):
+    from pptx_finder.ui import theme
+
+    monkeypatch.setattr(theme, "apply_to_app", lambda *a, **k: None)
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "appdata"))
+    conn = db.connect(tmp_path / "ui.db")
+    db.init_db(conn)
+    win = MainWindow(conn=conn, do_index=False, index_all_files_enabled=True)
+    qtbot.addWidget(win)
+    return win, conn
+
+
+def _attach_counting_worker(win, db_path: Path):
+    worker = sw_mod.SearchWorker(str(db_path), win)
+    calls = []
+    original = worker.request
+
+    def counting_request(*args, **kwargs):
+        calls.append(args[1] if len(args) > 1 else kwargs.get("query"))
+        return original(*args, **kwargs)
+
+    worker.request = counting_request
+    worker.searched.connect(win._on_search_done)
+    worker.start()
+    win._search_worker = worker
+    return worker, calls
+
+
+def _stop_worker(win, worker):
+    win._search_worker = None
+    worker.stop()
+    worker.wait(3000)
+
+
+def _result_paths(win) -> set[str]:
+    return {os.path.normcase(r.path) for r in (win._results_raw or [])}
+
+
+# ---------------------------------------------------------------- 1. 托盘待机零重搜
+
+
+def test_tray_hidden_blocks_passive_research_and_keeps_name_store_closed(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    files_dir = tmp_path / "docs"
+    files_dir.mkdir()
+    old = files_dir / "AI 旧方案.txt"
+    old.write_text("x", encoding="utf-8")
+    builder = namestore.NameStoreBuilder()
+    builder.add(str(old), 1, old.stat().st_mtime)
+    builder.write(kind=namestore.MAIN)
+    builder.close()
+    worker, calls = _attach_counting_worker(win, tmp_path / "ui.db")
+    try:
+        win.type_filter.setCurrentText(ALL_FILES_SCOPE_LABEL)
+        assert win._all_files_scope()
+        win.show()
+        qtbot.waitExposed(win)
+        win.search_box.setText("AI")
+        win._do_search()
+        qtbot.waitUntil(lambda: os.path.normcase(str(old)) in _result_paths(win), timeout=5000)
+        assert worker._name_store_obj
+
+        win.hide()
+        assert win._tray_standby
+        win._slim_hidden_memory()
+        qtbot.waitUntil(lambda: worker._name_store_obj is None, timeout=3000)
+        calls.clear()
+
+        # 隐藏期间：新文件 + 热层落盘 + 增量层对账 + LiveIndexer 完成 + 状态刷新，全来一遍
+        new = files_dir / "AI 隐藏期间新建.txt"
+        new.write_text("x", encoding="utf-8")
+        win.note_names_changed([str(new)])
+        win._hot_write_timer.stop()
+        win._write_hot_layer()
+        qtbot.waitUntil(lambda: not win._hot_write_inflight, timeout=5000)
+        win._on_inventory_reconciled({"added": 1, "dirs": 1, "entries": 1})
+        win._on_live_indexed(str(new))
+        win._after_name_index_update()
+        win._do_live_refresh()
+        win._refresh_search_passive()
+        win._refresh_status()
+        qtbot.wait(400)
+
+        assert calls == []                              # 隐藏期间零次搜索请求
+        assert worker._name_store_obj is None           # 名称索引映射始终没被重新打开
+        assert not win._live_refresh.isActive()
+        assert not win._live_status_refresh.isActive()
+        assert win._search_stale and win._status_stale
+
+        win.show()
+        qtbot.waitExposed(win)
+        assert not win._tray_standby
+        assert calls == ["AI"]                          # 唤起瞬间自动补刷一次
+        assert not win._search_stale and not win._status_stale
+        qtbot.waitUntil(lambda: os.path.normcase(str(new)) in _result_paths(win), timeout=5000)
+    finally:
+        _stop_worker(win, worker)
+        win._hot_write_timer.stop()
+        conn.close()
+
+
+def test_enter_standby_stops_pending_live_timers_and_marks_stale(qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    try:
+        win.show()
+        qtbot.waitExposed(win)
+        win._switch_page("search")
+        win.search_box.blockSignals(True)
+        win.search_box.setText("AI")
+        win.search_box.blockSignals(False)
+        win._after_live_index()
+        assert win._live_refresh.isActive() and win._live_status_refresh.isActive()
+        win.hide()
+        assert win._tray_standby
+        assert not win._live_refresh.isActive()
+        assert not win._live_status_refresh.isActive()
+        assert win._search_stale and win._status_stale
+        assert win._live_refresh_pending is False
+    finally:
+        conn.close()
+
+
+def test_dashboard_refresh_is_deferred_while_hidden_and_replayed_on_wake(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    recent_calls = []
+    try:
+        win.show()
+        qtbot.waitExposed(win)
+        win._show_recent()
+        assert win._showing_recent
+        win.hide()
+        monkeypatch.setattr(win, "_show_recent",
+                            lambda **kw: recent_calls.append(kw))
+        win._after_live_index()
+        win._do_live_refresh()
+        assert recent_calls == []
+        assert win._dashboard_stale
+        win.show()
+        qtbot.waitExposed(win)
+        if win._current_page_key() in ("", "dashboard"):
+            assert recent_calls and recent_calls[-1].get("dashboard_force_refresh")
+            assert not win._dashboard_stale
+    finally:
+        conn.close()
+
+
+def test_never_shown_window_keeps_original_passive_behavior(qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    requested = []
+    try:
+        assert win._tray_standby is False
+        win._switch_page("search")
+        win.search_box.blockSignals(True)
+        win.search_box.setText("AI")
+        win.search_box.blockSignals(False)
+        win._after_live_index()
+        assert win._live_refresh.isActive()
+        assert win._live_status_refresh.isActive()
+        win._live_refresh.stop()
+        win._live_status_refresh.stop()
+        monkeypatch.setattr(win, "_run_passive_search", lambda: requested.append(1))
+        win._refresh_search_passive()
+        assert requested == [1]
+        assert win._status_stale is False
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 2. LiveIndexer 有界队列
+
+
+def test_live_indexer_caps_queue_and_fires_overflow_once_per_wave(tmp_path):
+    fired = []
+    live = LiveIndexer(str(tmp_path / "x.db"), max_pending=8,
+                       on_overflow=lambda: fired.append(threading.current_thread().name))
+    for i in range(20):
+        live.submit(f"C:/nope/{i}.pptx")
+    assert live.pending_count() == 8
+    assert len(fired) == 1
+    live.submit("C:/nope/3.pptx")              # 已排队的去重，不算溢出
+    assert live.overflow_stats()["dropped"] == 12
+    # 消费线程消化到一半以下才重置门闩
+    for _ in range(4):
+        item = live._q.get_nowait()
+        with live._lock:
+            live._queued.discard(item)
+            if live._overflow_latched and len(live._queued) <= live._max_pending // 2:
+                live._overflow_latched = False
+    assert live.overflow_stats()["latched"] is False
+    for i in range(100, 120):
+        live.submit(f"C:/nope/{i}.pptx")
+    assert len(fired) == 2
+    assert live.pending_count() == 8
+
+
+def test_live_indexer_consumer_drains_and_resets_overflow_latch(qtbot, tmp_path):
+    conn = db.connect(tmp_path / "live.db")
+    db.init_db(conn)
+    conn.close()
+    fired = []
+    live = LiveIndexer(str(tmp_path / "live.db"), max_pending=16, on_overflow=lambda: fired.append(1))
+    for i in range(40):
+        live.submit(str(tmp_path / f"missing-{i}.pptx"))
+    assert len(fired) == 1
+    live.start()
+    try:
+        qtbot.waitUntil(lambda: live.pending_count() == 0, timeout=10000)
+        assert live.overflow_stats()["latched"] is False
+        for i in range(40):
+            live.submit(str(tmp_path / f"again-{i}.pptx"))
+        assert len(fired) == 2
+    finally:
+        live.stop()
+        live.wait(3000)
+
+
+def test_live_indexer_default_cap_is_thread_safe_under_concurrent_submit(tmp_path):
+    fired = []
+    live = LiveIndexer(str(tmp_path / "x.db"), on_overflow=lambda: fired.append(1))
+    assert live._max_pending == 4096
+
+    def burst(k):
+        for i in range(2000):
+            live.submit(f"C:/burst/{k}/{i}.pptx")
+
+    threads = [threading.Thread(target=burst, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert live.pending_count() == 4096
+    assert live._q.qsize() == 4096
+    assert fired == [1]
+
+
+def test_overflow_signal_from_worker_thread_runs_reconcile_on_main_thread(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    seen = []
+    try:
+        monkeypatch.setattr(win, "_schedule_known_index_reconcile",
+                            lambda token: seen.append(threading.current_thread()))
+        t = threading.Thread(target=win._live_overflow_signal.emit)
+        t.start()
+        t.join()
+        qtbot.waitUntil(lambda: bool(seen), timeout=3000)
+        assert seen == [threading.main_thread()]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 3. 断档单飞 + 全扫退避
+
+
+def test_twelve_journal_gaps_collapse_to_one_inflight_plus_one_trailing(
+        qtbot, tmp_path, monkeypatch):
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    started = []
+    gate = threading.Event()
+
+    def slow_scan(conn_path, supported_exts=None):
+        started.append(time.monotonic())
+        gate.wait(5)
+        return {"paths": [], "pending_paths": [], "checked": 0, "remaining": 0}
+
+    monkeypatch.setattr(main_window_mod, "_scan_known_index_changes", slow_scan)
+    try:
+        win._startup_index_check_decision = "use_existing"
+        win._last_full_scan_wall = 0.0
+        win.on_journal_gap("C:\\", "gap-0")
+        assert win._coverage_scan_timer.isActive()
+        first_remaining = win._coverage_scan_timer.remainingTime()
+        qtbot.wait(300)
+        for i in range(1, 12):
+            win.on_journal_gap("C:\\", f"gap-{i}")
+        # 倒计时没有被重复断档往后推
+        assert win._coverage_scan_timer.remainingTime() <= first_remaining - 200
+        qtbot.waitUntil(lambda: len(started) == 1, timeout=3000)
+        assert win._known_reconcile_inflight and win._known_reconcile_pending
+        tasks = [t for t in win._bg_tasks
+                 if getattr(t, "objectName", lambda: "")() == "startup-known-file-reconcile"]
+        assert len(tasks) <= 1
+        gate.set()
+        qtbot.waitUntil(lambda: len(started) == 2 and not win._known_reconcile_inflight,
+                        timeout=5000)
+        qtbot.wait(200)
+        assert len(started) == 2                        # 1 在途 + 1 尾随
+        assert not win._known_reconcile_pending
+    finally:
+        gate.set()
+        win._coverage_scan_timer.stop()
+        conn.close()
+
+
+def test_full_scan_failures_back_off_exponentially_and_manual_rescan_is_exempt(
+        qtbot, tmp_path, monkeypatch):
+    created = []
+
+    class _FakeWorker(QObject):
+        progress = Signal(int, int, str)
+        finished_index = Signal(dict)
+        finished = Signal()
+
+        def __init__(self, *a, **k):
+            super().__init__()
+            created.append(self)
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def wait(self, _timeout=0):
+            return True
+
+        def note_user_activity(self):
+            pass
+
+    monkeypatch.setattr(main_window_mod, "IndexWorker", _FakeWorker)
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    try:
+        win._startup_index_check_decision = "use_existing"
+        expected = [300, 600, 1200, 2400, 3600, 3600]
+        for n, sec in enumerate(expected, start=1):
+            before = time.time()
+            win._on_index_done({"error": "disk gone"} if n % 2 else {"cancelled": 1})
+            assert win._full_scan_failures == n
+            assert abs(win._full_scan_backoff_until - (before + sec)) < 5
+        assert win._last_full_scan_wall == 0.0
+
+        # 退避期内：断档与溢出对账都不自动排全扫
+        win._last_full_scan_wall = 0.0
+        win.on_journal_gap("C:\\", "gap")
+        assert not win._coverage_scan_timer.isActive()
+        assert win._inventory_dirs_overflowed
+        win._run_inventory_reconcile()
+        assert not win._coverage_scan_timer.isActive()
+        assert win._inventory_dirs_overflowed
+
+        # 自动全扫入口本身也走同一退避（期满后照常排）
+        win._full_scan_backoff_until = time.time() - 1
+        win._run_inventory_reconcile()
+        assert win._coverage_scan_timer.isActive()
+        win._coverage_scan_timer.stop()
+        win._coverage_scan_reason = ""
+
+        # 手动重扫：不受退避限制，并清零
+        win._full_scan_failures = 3
+        win._full_scan_backoff_until = time.time() + 1200
+        assert win._request_full_rescan() is True
+        assert created
+        assert win._full_scan_failures == 0 and win._full_scan_backoff_until == 0.0
+
+        # 成功完成清零
+        win._full_scan_failures = 2
+        win._full_scan_backoff_until = time.time() + 600
+        win._on_index_done({"files": 1})
+        assert win._full_scan_failures == 0 and win._full_scan_backoff_until == 0.0
+        assert win._last_full_scan_wall > 0
+    finally:
+        win._coverage_scan_timer.stop()
+        conn.close()
+
+
+def test_automatic_coverage_scan_does_not_clear_backoff(qtbot, tmp_path, monkeypatch):
+    class _FakeWorker(QObject):
+        progress = Signal(int, int, str)
+        finished_index = Signal(dict)
+        finished = Signal()
+
+        def __init__(self, *a, **k):
+            super().__init__()
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def wait(self, _timeout=0):
+            return True
+
+        def note_user_activity(self):
+            pass
+
+    monkeypatch.setattr(main_window_mod, "IndexWorker", _FakeWorker)
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    try:
+        win._full_scan_failures = 2
+        win._full_scan_backoff_until = time.time() + 600
+        win._coverage_scan_reason = "journal_gap"
+        win._coverage_scan_roots = None
+        win._run_scheduled_coverage_scan()
+        assert win._current_scan_automatic is True
+        assert win._full_scan_failures == 2
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 5. 线程命名 + 内存诊断
+
+
+def test_set_current_thread_name_sets_python_and_native_names():
+    out = {}
+
+    def body():
+        thread_diag.set_current_thread_name("PptDoctor-UnitProbe")
+        out["py"] = threading.current_thread().name
+        out["native"] = thread_diag.get_native_thread_name()
+
+    t = threading.Thread(target=body)
+    t.start()
+    t.join()
+    assert out["py"] == "PptDoctor-UnitProbe"
+    if os.name == "nt":
+        assert out["native"] == "PptDoctor-UnitProbe"
+
+
+def test_search_worker_thread_carries_native_name(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "data"))
+    conn = db.connect(tmp_path / "ui.db")
+    db.init_db(conn)
+    conn.close()
+    worker = sw_mod.SearchWorker(str(tmp_path / "ui.db"))
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: any(t.name == "PptDoctor-SearchWorker"
+                                    for t in threading.enumerate()), timeout=3000)
+    finally:
+        worker.stop()
+        worker.wait(3000)
+
+
+def test_collect_memory_diagnostics_reads_private_bytes_and_stays_small(monkeypatch):
+    data = thread_diag.collect_memory_diagnostics()
+    assert data["threads"] >= 1
+    assert len(data["gc_count"]) == 3
+    assert 0 < len(data["top_objects"]) <= 8
+    if os.name == "nt":
+        assert data["private_bytes_mb"] > 0
+        assert data["working_set_mb"] > 0
+        assert data["peak_working_set_mb"] >= data["working_set_mb"]
+    text = thread_diag.format_memory_diagnostics(data)
+    assert text.startswith("memory: ")
+    assert "tracemalloc_top" not in text            # 默认不开
+    assert len(text.encode("utf-8")) < 12 * 1024
+
+
+def test_tracemalloc_only_when_env_enabled(monkeypatch):
+    import tracemalloc
+
+    monkeypatch.delenv(thread_diag.TRACEMALLOC_ENV, raising=False)
+    assert thread_diag.maybe_start_tracemalloc() is False
+    was_tracing = tracemalloc.is_tracing()
+    monkeypatch.setenv(thread_diag.TRACEMALLOC_ENV, "1")
+    try:
+        assert thread_diag.maybe_start_tracemalloc() is True
+        junk = [bytearray(1024) for _ in range(200)]
+        text = thread_diag.format_memory_diagnostics()
+        assert "tracemalloc_top" in text
+        assert len(text.encode("utf-8")) < 12 * 1024
+        del junk
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_overlay_baseline_cap_matches_backend_default():
+    # 显式传参不得覆盖后端按目录编号快速过滤后的新默认上限
+    assert MainWindow._OVERLAY_BASELINE_MAX_RECORDS == 15_000_000

@@ -1010,6 +1010,13 @@ class _PopupHideFilter(QObject):
 
 
 class MainWindow(QMainWindow):
+    #: LiveIndexer 积压溢出（可能在任意线程发出，排队切回主线程处理）
+    _live_overflow_signal = Signal()
+    #: 实时内容解析队列容量上限：超出不再入队，改由一次合并的已知文件对账兜底
+    _LIVE_MAX_PENDING = 4096
+    #: 自动全扫失败退避（秒）：首败 5 分钟，逐次翻倍，封顶 60 分钟
+    _FULL_SCAN_BACKOFF_BASE_SEC = 300.0
+    _FULL_SCAN_BACKOFF_MAX_SEC = 3600.0
     _SEARCH_SLOW_HINT_MS = 1000
     _AUTO_PREVIEW_DELAY_MS = 420
     _RESIZE_PREVIEW_DELAY_MS = 45
@@ -1261,6 +1268,9 @@ class MainWindow(QMainWindow):
         self._debounce.timeout.connect(self._on_debounce_timeout)
         # 后台重搜被推迟时置位：用户不在搜索页就只记一笔，回到搜索页再刷
         self._search_stale = False
+        # 托盘待机期间被拦下的后台刷新：概览 / 状态栏各记一笔，唤起时各补一次
+        self._dashboard_stale = False
+        self._status_stale = False
         self._passive_search = False  # 为真时本次 _do_search 是后台被动重搜（不切页）
         self._search_slow_hint_timer = QTimer(self)
         self._search_slow_hint_timer.setSingleShot(True)
@@ -1347,6 +1357,7 @@ class MainWindow(QMainWindow):
         # 实时索引后台线程：保存事件不在主线程 parse/写库（防 UI 冻结）。
         # do_index=False 的测试无此线程，走 _index_file_live 的同步兜底。
         self._live: LiveIndexer | None = None
+        self._live_overflow_signal.connect(self._on_live_overflow, Qt.QueuedConnection)
         if do_index:
             self._live = LiveIndexer(
                 self._db_path,
@@ -1354,6 +1365,9 @@ class MainWindow(QMainWindow):
                 compute_content_hash_provider=lambda: self._smart_grouping_enabled,
                 explicit_output_roots_provider=self.explicit_output_roots,
                 index_all_files_provider=lambda: self._index_all_files_enabled,
+                max_pending=self._LIVE_MAX_PENDING,
+                # 溢出可能在任意线程被发现：只发信号，排队切回主线程再处理
+                on_overflow=self._live_overflow_signal.emit,
             )
             self._live.indexed.connect(self._on_live_indexed)
             self._live.start()
@@ -1399,6 +1413,14 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001 热层坏了就当空的，不影响启动
                 _log.warning("hot name layer restore failed", exc_info=True)
         self._last_full_scan_wall = 0.0  # 上次完整扫描成功结束的时间（time.time）
+        # 已知文件对账单飞：最多 1 轮在途 + 1 轮尾随，断档风暴不再一次建十几个线程
+        self._known_reconcile_inflight = False
+        self._known_reconcile_pending = False
+        self._known_reconcile_pending_token = 0
+        # 自动全扫失败退避：5 → 10 → 20 → 60 分钟封顶；手动重扫不受限并清零
+        self._full_scan_failures = 0
+        self._full_scan_backoff_until = 0.0
+        self._current_scan_automatic = False
         self._inventory_reconcile_inflight = False
         self._inventory_reconcile_timer = QTimer(self)
         self._inventory_reconcile_timer.setInterval(self._INVENTORY_RECONCILE_INTERVAL_MS)
@@ -3042,6 +3064,10 @@ class MainWindow(QMainWindow):
         """
         if self._closing:
             return
+        if getattr(self, "_tray_standby", False):
+            # 托盘待机没人在看：不重搜（否则会把刚瘦身放掉的名称索引映射重新打开），唤起时补一次
+            self._search_stale = True
+            return
         if self._current_page_key() != "search" or self._overlay_active():
             # 浮层盖着搜索页时也不重建列表 / 预览：演示中不在浮层背后闪，关浮层再补
             self._search_stale = True
@@ -3228,6 +3254,18 @@ class MainWindow(QMainWindow):
         self._tray_standby = True
         self._standby_entered_at = time.monotonic()
         self._standby_stats["entered"] += 1
+        # 已排着的后台视图刷新 / 状态栏查库一并撤下，转记脏标记，唤起时各补一次
+        live_refresh = getattr(self, "_live_refresh", None)
+        if (live_refresh is not None and live_refresh.isActive()) or getattr(
+                self, "_live_refresh_pending", False):
+            if live_refresh is not None:
+                live_refresh.stop()
+            self._mark_view_stale_for_standby()
+        self._live_refresh_pending = False
+        status_refresh = getattr(self, "_live_status_refresh", None)
+        if status_refresh is not None and status_refresh.isActive():
+            status_refresh.stop()
+            self._status_stale = True
         timer = getattr(self, "_inventory_reconcile_timer", None)
         if timer is not None:
             timer.setInterval(self._STANDBY_RECONCILE_INTERVAL_MS)
@@ -3269,6 +3307,36 @@ class MainWindow(QMainWindow):
                 # 瘦身时放掉了内存里的预览大图；磁盘缓存还在，重新请求一次毫秒级恢复
                 self._last_preview_key = None
                 QTimer.singleShot(0, self._request_preview)
+        self._catch_up_after_standby()
+
+    def _mark_view_stale_for_standby(self) -> None:
+        """托盘待机时被拦下的一次视图刷新：按当前视图记到搜索或概览的脏标记上。"""
+        query = self.search_box.text().strip()
+        if query or self._current_page_key() == "search":
+            self._search_stale = True
+        if not query and getattr(self, "_showing_recent", False):
+            self._dashboard_stale = True
+
+    def _catch_up_after_standby(self) -> None:
+        """唤起瞬间把待机期间攒下的刷新各补一次（搜索请求本身是异步的，不挡首帧）。"""
+        if self._closing:
+            return
+        if getattr(self, "_status_stale", False):
+            self._status_stale = False
+            self._refresh_status()
+        query = self.search_box.text().strip()
+        page = self._current_page_key()
+        if getattr(self, "_search_stale", False) and page == "search" and not self._overlay_active():
+            self._search_stale = False
+            self._dashboard_stale = False
+            if query:
+                self._run_passive_search()
+            else:
+                self._show_recent(recent_force_refresh=True)
+            return
+        if getattr(self, "_dashboard_stale", False) and not query and page in ("", "dashboard"):
+            self._dashboard_stale = False
+            self._show_recent(dashboard_force_refresh=True, recent_force_refresh=True)
 
     def _slim_hidden_memory(self) -> None:
         """隐藏满 90 秒仍没唤起：放掉只为「正在看」服务的内存（磁盘缓存一律不动）。"""
@@ -3690,6 +3758,12 @@ class MainWindow(QMainWindow):
         _log.info("change journal gap on %s: %s", root, reason)
         self._schedule_known_index_reconcile(self._startup_index_token)
         if time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC:
+            if self._coverage_scan_timer.isActive() and self._coverage_scan_reason:
+                return   # 自动全扫已在倒计时：重复断档不把它往后推
+            if time.time() < self._full_scan_backoff_until:
+                # 上一轮自动全扫失败，退避期内不再自动排；期满由对账定时器补
+                self._inventory_dirs_overflowed = True
+                return
             self._schedule_full_coverage_scan(self._index_roots, "journal_gap")
         else:
             # 冷却期内不立即全扫，但留标记：冷却期满后由对账定时器补跑一次全量校准
@@ -3794,6 +3868,8 @@ class MainWindow(QMainWindow):
             and not self._inventory_reconcile_inflight
             and not (self._indexer is not None and self._indexer.isRunning())
             and time.time() - self._last_full_scan_wall >= self._OVERFLOW_RESCAN_MIN_SEC
+            and time.time() >= self._full_scan_backoff_until
+            and not (self._coverage_scan_timer.isActive() and self._coverage_scan_reason)
         ):
             self._inventory_dirs_overflowed = False
             self._schedule_full_coverage_scan(
@@ -3842,8 +3918,9 @@ class MainWindow(QMainWindow):
     #: 浏览器缓存这类目录一分钟能 churn 几千个文件，不封顶的话增量层会越滚越大，
     #: 而每轮对账都要把它整份重扫一遍。
     _OVERLAY_MAX_ENTRIES = 200_000
-    #: 全量索引超过这么多条时，不再为取基线整表过一遍（1100 万条 3 个目录要 2.4 秒、持有 GIL）
-    _OVERLAY_BASELINE_MAX_RECORDS = 1_000_000
+    #: 全量索引超过这么多条时，不再为取基线整表过一遍。后端已按目录编号快速过滤，
+    #: 与 NameStore.entries_for_directories 的默认上限保持一致
+    _OVERLAY_BASELINE_MAX_RECORDS = 15_000_000
     #: 目录子项不多时整目录进增量层（改名也能搜到）；大目录只收快照之后新增或改过的
     _OVERLAY_FULL_DIR_MAX = 200
 
@@ -7717,11 +7794,19 @@ class MainWindow(QMainWindow):
         task.start()
 
     def _schedule_known_index_reconcile(self, token: int) -> None:
-        """Reconcile only paths already in the DB; never walk whole drives."""
+        """Reconcile only paths already in the DB; never walk whole drives.
+
+        单飞合并：在途时再来的请求只记一笔尾随，结束后最多再补 1 轮。
+        """
+        if getattr(self, "_known_reconcile_inflight", False):
+            self._known_reconcile_pending = True
+            self._known_reconcile_pending_token = token
+            return
         conn_path = _sqlite_file_path(self._conn)
         if not conn_path:
             self._startup_index_check_error = "known_reconcile_no_db_path"
             return
+        self._known_reconcile_inflight = True
         task = BackgroundTask(
             lambda conn_path=conn_path, exts=self._enabled_index_exts():
             _scan_known_index_changes(conn_path, supported_exts=exts),
@@ -7731,10 +7816,23 @@ class MainWindow(QMainWindow):
         task.done.connect(
             lambda payload, token=token: self._on_known_index_reconciled(token, payload)
         )
-        task.finished.connect(
-            lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None
-        )
+        task.finished.connect(lambda task=task: self._finish_known_index_reconcile(task))
         task.start()
+
+    def _finish_known_index_reconcile(self, task) -> None:
+        if task in self._bg_tasks:
+            self._bg_tasks.remove(task)
+        self._known_reconcile_inflight = False
+        if self._known_reconcile_pending and not self._closing:
+            self._known_reconcile_pending = False
+            self._schedule_known_index_reconcile(self._known_reconcile_pending_token)
+
+    def _on_live_overflow(self) -> None:
+        """LiveIndexer 积压封顶：溢出的路径不再逐条排队，改由一次合并的已知文件对账收拢。"""
+        if self._closing:
+            return
+        _log.info("live index queue overflowed; scheduling merged known-file reconcile")
+        self._schedule_known_index_reconcile(self._startup_index_token)
 
     def _schedule_full_coverage_scan(self, roots: list[str] | None, reason: str) -> None:
         """Queue a complete but single-worker scan after the startup interaction burst."""
@@ -7964,8 +8062,13 @@ class MainWindow(QMainWindow):
     def _after_live_index(self) -> None:
         if self._closing:
             return
-        self._live_refresh_pending = True
         self._index_status_cache = None
+        if self._tray_standby:
+            # 托盘待机：不排刷新定时器、不查库刷状态栏，只记脏，唤起时各补一次
+            self._status_stale = True
+            self._mark_view_stale_for_standby()
+            return
+        self._live_refresh_pending = True
         self._live_status_refresh.start()  # 合并 watcher 风暴下的状态 DB 查询
         self._schedule_live_refresh()
 
@@ -7980,6 +8083,12 @@ class MainWindow(QMainWindow):
     def _do_live_refresh(self) -> None:
         """live 索引去抖到点：把风暴期间累积的新文件一次性并入当前视图。"""
         if self._closing:
+            return
+        if self._tray_standby:
+            # 窗口藏在托盘：不重搜、不刷概览、不排重试定时器，记脏等唤起
+            self._mark_view_stale_for_standby()
+            self._live_refresh_pending = False
+            self._live_refresh.stop()
             return
         if self._search_pending_req is not None and self.search_box.text().strip():
             self._live_refresh_after_search = True
@@ -8016,6 +8125,11 @@ class MainWindow(QMainWindow):
         if self._indexer is not None and self._indexer.isRunning():
             self._toast("正在扫描中，请稍候…")
             return False
+        self._current_scan_automatic = bool(getattr(self, "_starting_automatic_coverage", False))
+        if not self._current_scan_automatic:
+            # 用户（或首建）主动发起的扫描不受自动退避限制，并把退避清零
+            self._full_scan_failures = 0
+            self._full_scan_backoff_until = 0.0
         if roots:
             self._index_roots = self._resolve_index_roots(roots)
             self._explicit_output_roots = explicit_project_output_roots(
@@ -8211,6 +8325,17 @@ class MainWindow(QMainWindow):
         cancelled = bool(int((summary or {}).get("cancelled", 0) or 0))
         if not error and not cancelled:
             self._last_full_scan_wall = time.time()
+            self._full_scan_failures = 0
+            self._full_scan_backoff_until = 0.0
+        else:
+            # 失败或中途取消：不更新上次全扫时间，同时按指数退避推迟下一次「自动」全扫，
+            # 否则溢出标记仍在时对账定时器会每 15 秒重排一次全盘扫描
+            self._full_scan_failures = int(getattr(self, "_full_scan_failures", 0)) + 1
+            backoff = min(
+                self._FULL_SCAN_BACKOFF_MAX_SEC,
+                self._FULL_SCAN_BACKOFF_BASE_SEC * (2 ** (self._full_scan_failures - 1)),
+            )
+            self._full_scan_backoff_until = time.time() + backoff
         if error or cancelled:
             self.index_bar.hide()
             self.index_phase_label.hide()
@@ -8319,6 +8444,10 @@ class MainWindow(QMainWindow):
         return stats
 
     def _refresh_status(self, summary: dict | None = None, *, celebrate: bool = False) -> None:
+        if summary is None and not celebrate and getattr(self, "_tray_standby", False):
+            # 托盘待机：状态栏没人看，不为它查库；唤起时补一次
+            self._status_stale = True
+            return
         payload_summary = dict(summary or {}) if summary else None
         if (
             payload_summary is None
