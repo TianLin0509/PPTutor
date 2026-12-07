@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+from array import array
 from itertools import chain, islice
 
 from . import hot_names, namestore
@@ -104,23 +105,24 @@ def unchanged_overlay(dirs, hot, *, baseline, snapshot_at, full_dir_max, policy=
         if prior != expected:
             return None
         return {"added": 0, "dirs": checked, "entries": previous.count,
-                "overflowed": False, "hot_folded": folded, "unchanged": True}
+                "overflowed": False, "evicted": 0, "hot_folded": folded, "unchanged": True}
     finally:
         previous.close()
 
 
 def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
-                      baseline_max_records=1_000_000, full_dir_max=200):
+                      baseline_max_records=15_000_000, full_dir_max=200):
     """Merge the latest paths and dirty directories into a bounded filename layer.
 
     The caller serializes invocations with the existing inventory task. An empty
     batch can remove excluded legacy entries before the next full scan.
     """
     global _clean_overlay
+    hot = tuple(hot)
     policy = IndexPathPolicy(index_roots) if index_roots else None
     if policy is not None:
         dirs = tuple(d for d in dirs if not policy.skip(d, is_dir=True))
-    totals = {"added": 0, "dirs": 0, "overflowed": False, "hot_folded": []}
+    totals = {"added": 0, "dirs": 0, "overflowed": False, "evicted": 0, "hot_folded": []}
     builder = None
     previous = None
     try:
@@ -147,23 +149,9 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
         if previous is None and not dirs and not hot:
             return {**totals, "entries": 0, "unchanged": True}
         builder = namestore.NameStoreBuilder()
-        seen = set()
+        latest = {}
         dirty = {os.path.normcase(os.path.abspath(d)) for d in dirs}
         hot_keys = {key for key, _path, _seq in hot}
-
-        if previous is not None:
-            for i, path, size, mtime, is_dir in previous.iter_inventory_entries(policy):
-                key = os.path.normcase(path)
-                if (os.path.normcase(os.path.dirname(path)) in dirty
-                        or key in hot_keys or key in seen):
-                    continue
-                if len(seen) >= max_entries:
-                    totals["overflowed"] = True
-                    break
-                seen.add(key)
-                builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
-            previous.close()
-            previous = None
 
         for key, path, seq in hot:
             try:
@@ -173,38 +161,51 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             if item is not None:
                 p, size, mtime, is_dir = item
                 if policy is None or not policy.skip(p, is_dir=is_dir):
-                    if len(seen) >= max_entries:
+                    if key not in latest and len(latest) >= max_entries:
                         totals["overflowed"] = True
-                        break
-                    if key not in seen:
-                        seen.add(key)
-                        if is_dir:
-                            builder.add_dir(p, mtime)
-                        else:
-                            builder.add(p, size, mtime)
-                        totals["added"] += 1
+                        continue
+                    latest[key] = _metadata(p, size, mtime, is_dir)
             totals["hot_folded"].append((key, seq))
 
         for directory in dirs:
             try:
-                for key, (p, size, mtime, is_dir) in _directory_delta(
+                for key, record in _directory_delta(
                     directory, baseline=baseline, snapshot_at=snapshot_at,
                     full_dir_max=full_dir_max, policy=policy, strict=False,
                 ):
-                    if key in seen:
+                    if key in latest:
                         continue
-                    if len(seen) >= max_entries:
+                    if len(latest) >= max_entries:
                         totals["overflowed"] = True
                         break
-                    seen.add(key)
-                    if is_dir:
-                        builder.add_dir(p, mtime)
-                    else:
-                        builder.add(p, size, mtime)
-                    totals["added"] += 1
+                    latest[key] = record
                 totals["dirs"] += 1
             except OSError:
                 continue
+        if previous is not None:
+            # Entries are serialized oldest first so the next batch can
+            # drop exactly the oldest history when new rows take its slots.
+            remaining = max_entries - len(latest)
+            eligible = array("I")
+            seen = set()
+            for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
+                key = os.path.normcase(path)
+                if (key in latest or key in hot_keys or key in seen
+                        or os.path.normcase(os.path.dirname(path)) in dirty):
+                    continue
+                seen.add(key)
+                eligible.append(i)
+            del seen
+            totals["evicted"] = max(0, len(eligible) - remaining)
+            for i in islice(eligible, totals["evicted"], None):
+                path, _name, size, mtime, is_dir = previous.entry(i)
+                builder.add_folded(path, size, mtime, is_dir, previous.norm_name(i))
+        for path, size, mtime, is_dir in latest.values():
+            if is_dir:
+                builder.add_dir(path, mtime)
+            else:
+                builder.add(path, size, mtime)
+        totals["added"] = len(latest)
         path = builder.write(kind=namestore.OVERLAY)
         if policy is not None:
             _clean_overlay = (path, policy.cache_key())

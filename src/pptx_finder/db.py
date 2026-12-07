@@ -48,6 +48,7 @@ META_SCAN_POLICY_VERSION = "scan_policy_version"
 META_LAST_SCAN_UNREADABLE_DIRS = "last_scan_unreadable_dirs"
 META_LAST_SCAN_ERROR_EXAMPLES = "last_scan_error_examples"
 META_LAST_SCAN_ERROR_PATHS = "last_scan_error_paths"
+_META_FTS_ROWID_MAP = "fts_rowid_map_v1"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -83,6 +84,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS file_names_fts USING fts5(
 CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
   content, file_id UNINDEXED, page_no UNINDEXED
 );
+CREATE TABLE IF NOT EXISTS pages_fts_map(
+  fts_rowid INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pages_fts_map_file_id ON pages_fts_map(file_id);
+CREATE TABLE IF NOT EXISTS file_names_fts_map(
+  fts_rowid INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_file_names_fts_map_file_id ON file_names_fts_map(file_id);
 CREATE TABLE IF NOT EXISTS pages_raw(
   file_id INTEGER NOT NULL,
   page_no INTEGER NOT NULL,
@@ -231,7 +242,27 @@ def init_db(conn: sqlite3.Connection) -> None:
     _migrate_index_version(conn)
     _ensure_filename_index(conn)
     _ensure_parse_retry_columns(conn)
+    if meta_value(conn, _META_FTS_ROWID_MAP) != "1":
+        _backfill_fts_map(conn, "pages_fts")
+        _backfill_fts_map(conn, "file_names_fts")
+        set_meta(conn, _META_FTS_ROWID_MAP, "1")
     conn.commit()
+
+
+def _backfill_fts_map(conn: sqlite3.Connection, table: str) -> None:
+    conn.execute(
+        f"INSERT OR IGNORE INTO {table}_map(fts_rowid,file_id) "
+        f"SELECT rowid,file_id FROM {table} WHERE file_id IS NOT NULL"
+    )
+
+
+def _delete_fts_rows(conn: sqlite3.Connection, table: str, file_id: int) -> None:
+    args = (file_id,)
+    conn.execute(
+        f"DELETE FROM {table} WHERE rowid IN ("
+        f"SELECT fts_rowid FROM {table}_map WHERE file_id=?)", args,
+    )
+    conn.execute(f'DELETE FROM "{table}_map" WHERE file_id=?', args)
 
 
 def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
@@ -245,6 +276,7 @@ def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
     同步调用的，窗口还没 show 就已经假死。
     """
     conn.execute("DELETE FROM file_names_fts")
+    conn.execute("DELETE FROM file_names_fts_map")
     conn.executemany(
         "INSERT INTO file_names_fts(content,file_id) VALUES(?,?)",
         (
@@ -252,6 +284,7 @@ def _rebuild_filename_fts(conn: sqlite3.Connection) -> None:
             for r in conn.execute("SELECT id, name FROM files")
         ),
     )
+    _backfill_fts_map(conn, "file_names_fts")
 
 
 def _ensure_filename_index(conn: sqlite3.Connection) -> None:
@@ -310,7 +343,8 @@ def _migrate_index_version(conn: sqlite3.Connection) -> None:
         return
     has_data = conn.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None
     if has_data:
-        for t in ("files", "file_names_fts", "pages_fts", "pages_raw", "minhash"):
+        for t in ("files", "file_names_fts", "file_names_fts_map", "pages_fts",
+                  "pages_fts_map", "pages_raw", "minhash"):
             conn.execute(f"DELETE FROM {t}")
         log.info("索引格式 %s→%s：已清空旧索引，将全量重建", stored, INDEX_VERSION)
         set_meta(conn, META_INDEX_REBUILD_REASON, f"index_version:{stored or 'none'}->{INDEX_VERSION}")
@@ -452,43 +486,64 @@ def upsert_file(
 def _update_filename_index(
     conn: sqlite3.Connection, file_id: int, name: str, *, had_row: bool = True
 ) -> None:
-    """重写这个文件的文件名 FTS 行。
-
-    had_row=False 表示本次是**新插入**，此前不可能有对应的 FTS 行，那句 DELETE
-    必须跳过。原因和 indexer._write_filename_only_batch 注释里写的是同一件事：
-    file_id 是 FTS5 的 UNINDEXED 列，`DELETE ... WHERE file_id=?` 每次都是全表扫，
-    逐行删让首次建库塌成 O(n²)。盘点那条路当年修了，内容类文件走的这条没修——
-    2026-08-29 实测：连写 24,000 行，吞吐从 4,805 行/秒掉到 392 行/秒（末/首 0.08）。
-    id 来自 AUTOINCREMENT、不会被回收，所以「新 id 必无残留 FTS 行」是成立的。
-    """
+    """Replace a filename FTS row in the same transaction as the file."""
     name = sqlite_safe_text(name)
     if had_row:
-        conn.execute("DELETE FROM file_names_fts WHERE file_id=?", (file_id,))
-    conn.execute(
-        "INSERT INTO file_names_fts(content,file_id) VALUES(?,?)",
-        (tokenize(name), file_id),
+        _delete_fts_rows(conn, "file_names_fts", file_id)
+    insert_filename_fts_rows(conn, ((tokenize(name), file_id),))
+
+
+def insert_filename_fts_rows(conn: sqlite3.Connection, rows) -> None:
+    for content, file_id in rows:
+        cursor = conn.execute(
+            "INSERT INTO file_names_fts(content,file_id) VALUES(?,?)",
+            (content, file_id),
+        )
+        conn.execute(
+            "INSERT INTO file_names_fts_map(fts_rowid,file_id) VALUES(?,?)",
+            (cursor.lastrowid, file_id),
+        )
+
+
+def delete_filename_fts_rows(conn: sqlite3.Connection, file_ids) -> None:
+    for file_id in file_ids:
+        _delete_fts_rows(conn, "file_names_fts", file_id)
+
+
+def delete_non_content_filename_fts(conn: sqlite3.Connection, keep: tuple[str, ...]) -> None:
+    marks = ",".join("?" * len(keep))
+    matching = (
+        "SELECT id FROM files WHERE status='filename_only' "
+        f"AND lower(ext) NOT IN ({marks})"
     )
+    conn.execute(
+        "DELETE FROM file_names_fts WHERE rowid IN ("
+        "SELECT fts_rowid FROM file_names_fts_map WHERE file_id IN (" + matching + "))",
+        keep,
+    )
+    conn.execute("DELETE FROM file_names_fts_map WHERE file_id IN (" + matching + ")", keep)
 
 
 def replace_pages(conn: sqlite3.Connection, file_id: int, pages: list[tuple[int, str, str]]) -> None:
-    """pages: [(page_no, raw_text, tokenized_content)]。先清旧页再写。
-
-    同 _update_filename_index：`DELETE FROM pages_fts WHERE file_id=?` 是全表扫，
-    而首次建库时绝大多数文件根本没有旧页。先用 pages_raw 探一下——它有
-    PRIMARY KEY(file_id, page_no)，这次探测是索引查找；有旧页才发那两句 DELETE。
-    实测 6,000 份 ×10 页：吞吐从 406 份/秒掉到 29 份/秒，修掉这一处才是大头。
-    """
+    """Replace [(page_no, raw_text, tokenized_content)] and their rowid map."""
     had_pages = conn.execute(
-        "SELECT 1 FROM pages_raw WHERE file_id=? LIMIT 1", (file_id,)).fetchone() is not None
+        "SELECT 1 FROM pages_fts_map WHERE file_id=? LIMIT 1", (file_id,)).fetchone() is not None
     if had_pages:
-        conn.execute("DELETE FROM pages_fts WHERE file_id=?", (file_id,))
+        _delete_fts_rows(conn, "pages_fts", file_id)
+    if had_pages or conn.execute(
+            "SELECT 1 FROM pages_raw WHERE file_id=? LIMIT 1", (file_id,),
+    ).fetchone() is not None:
         conn.execute("DELETE FROM pages_raw WHERE file_id=?", (file_id,))
     for page_no, raw, tok in pages:
         raw = sqlite_safe_text(raw)
         tok = sqlite_safe_text(tok)
-        conn.execute(
+        cursor = conn.execute(
             "INSERT INTO pages_fts(content,file_id,page_no) VALUES(?,?,?)",
             (tok, file_id, page_no),
+        )
+        conn.execute(
+            "INSERT INTO pages_fts_map(fts_rowid,file_id) VALUES(?,?)",
+            (cursor.lastrowid, file_id),
         )
         conn.execute(
             "INSERT INTO pages_raw(file_id,page_no,raw_text) VALUES(?,?,?)",
@@ -508,9 +563,9 @@ def delete_file(conn: sqlite3.Connection, path: str) -> None:
     if not row:
         return
     fid = row["id"]
-    conn.execute("DELETE FROM pages_fts WHERE file_id=?", (fid,))
+    _delete_fts_rows(conn, "pages_fts", fid)
     conn.execute("DELETE FROM pages_raw WHERE file_id=?", (fid,))
-    conn.execute("DELETE FROM file_names_fts WHERE file_id=?", (fid,))
+    _delete_fts_rows(conn, "file_names_fts", fid)
     conn.execute("DELETE FROM minhash WHERE file_id=?", (fid,))
     conn.execute("DELETE FROM files WHERE id=?", (fid,))
 

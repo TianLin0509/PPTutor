@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pptx_finder import db, indexer, inventory_overlay, namestore, path_policy, scanner
+from pptx_finder.versioning import manager, usn_feed
+
+
+def test_full_scan_applies_repo_worktree_wechat_and_explicit_policy(tmp_path):
+    repo = tmp_path / "worktree"
+    ordinary = tmp_path / "ordinary"
+    received = tmp_path / "xwechat_files" / "account"
+    explicit = received / "msg" / "attach"
+    keep = [
+        repo / "src" / "report.HTML",
+        repo / "notes.mdc",
+        repo / "docs" / "sheet.xlsm",
+        ordinary / "run.py",
+        received / "msg" / "file" / "2026" / "archive.zip",
+        received / "filestorage" / "file" / "legacy.bin",
+        explicit / "manual.py",
+    ]
+    drop = [
+        repo / "src" / "run.py",
+        repo / "src" / "Makefile",
+        repo / ".git-check" / "events.jsonl",
+        ordinary / "Android" / "SDK" / "doc.pdf",
+        ordinary / "pnpm" / "store" / "doc.pdf",
+        ordinary / "AppData" / "Roaming" / "uv" / "doc.pdf",
+        ordinary / "gh-runner" / "_work" / "doc.pdf",
+        ordinary / "site-packages" / "doc.pdf",
+        received / "msg" / "stray.md",
+        received / "notes.md",
+        received.parent / "all_users" / "msg" / "file" / "doc.pdf",
+        received / "msg" / "video" / "clip.mp4",
+        received / "filestorage" / "cache" / "doc.pdf",
+    ]
+    for path in keep + drop:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (repo / ".git").write_text("gitdir: ../metadata", encoding="utf-8")
+    dirs = []
+    roots = [str(tmp_path), str(explicit)]
+    assert set(scanner.iter_ppt_files(
+        roots, inventory_all=True, dir_cb=dirs.append, exclude_roots=[],
+    )) == set(keep)
+    assert str(repo / "src") in dirs
+    assert str(received / "msg") in dirs
+    policy = path_policy.IndexPathPolicy(roots, exclude_roots=[])
+    assert all(not policy.skip(p) for p in keep)
+    assert all(policy.skip(p) for p in drop)
+    assert path_policy.IndexPathPolicy((repo / "src",), exclude_roots=[]).skip(drop[1]) is False
+    assert path_policy.IndexPathPolicy((repo,), exclude_roots=[]).skip(drop[0]) is False
+    assert path_policy.IndexPathPolicy((tmp_path,), exclude_roots=[]).skip(keep[-1]) is True
+
+
+def test_git_cache_detects_marker_after_invalidation(tmp_path):
+    folder = tmp_path / "repo" / "src"
+    folder.mkdir(parents=True)
+    path = folder / "source.js"
+    policy = path_policy.IndexPathPolicy((tmp_path,), exclude_roots=[])
+    assert not policy.skip(path)
+    (folder.parent / ".git").mkdir()
+    path_policy.invalidate_project_marker_cache()
+    assert policy.skip(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive roots need Windows paths")
+def test_top_level_temp_and_runtime_explicit_opt_in(tmp_path):
+    drive = Path(tmp_path.anchor)
+    policy = path_policy.IndexPathPolicy((drive,), exclude_roots=[])
+    roots = ("Temp", "Tmp")
+    for name in roots:
+        parent = drive / name / "fixture"
+        file = parent / "design.pptx"
+        assert policy.skip(file)
+        assert not path_policy.IndexPathPolicy((parent,), exclude_roots=[]).skip(file)
+    cache = drive / "Work" / "cache" / "uv"
+    assert policy.skip(cache / "design.pptx")
+    assert not path_policy.IndexPathPolicy((cache,), exclude_roots=[]).skip(cache / "design.pptx")
+
+
+@pytest.mark.parametrize("case,tainted,drop_near,drop_far", [
+    ("excluded", True, False, False),
+    ("clean", False, False, False),
+    ("evicted", True, True, False),
+    ("rename", False, True, False),
+    ("orphan", True, True, True),
+])
+def test_unseen_usn_directory_never_resets_resolvable_volume(
+    case, tainted, drop_near, drop_far,
+):
+    base = Path.cwd().anchor
+    parent = os.path.join(base, "project")
+    other = os.path.join(base, "unrelated")
+    journal_paths = {1: parent, 2: other}
+    if case == "orphan":
+        journal_paths.pop(1)
+    handler = SimpleNamespace(
+        skip_directory=lambda p: case == "excluded" and p == parent,
+        other_dir_changed=lambda p: None,
+    )
+    journal = SimpleNamespace(path_for=journal_paths.get)
+    feed = usn_feed.UsnFeed(handler, [])
+    volume = usn_feed._Volume(journal, base)
+    feed._dir_path(volume, 2)
+    volume.dirs[4] = os.path.join(parent, "child")
+    for cache in (volume.files, volume.paths):
+        cache[5] = os.path.join(parent, "child", "test.pptx")
+        cache[6] = os.path.join(other, "test.pptx")
+    if tainted:
+        volume.dirs[9] = os.path.join(other, "oldest")
+        volume.dirs.popitem()
+        assert volume.dirs.evictions == 1
+    reason = usn_feed._RENAME_OLD if case == "rename" else usn_feed._DELETE
+    feed._process_dir_events(volume, [(10, 1, 0, 0, reason, usn_feed._IS_DIR)])
+    assert (4 not in volume.dirs) == drop_near
+    assert (2 not in volume.dirs) == drop_far
+    for cache in (volume.files, volume.paths):
+        assert (5 not in cache) == drop_near
+        assert (6 not in cache) == drop_far
+    if case == "orphan":
+        assert volume.dirs.evictions == 0
+
+
+def test_full_overlay_replaces_oldest_and_acknowledges_deleted_hot(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "app"))
+    old = [tmp_path / f"old-{i}.txt" for i in range(4)]
+    builder = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        for file in old:
+            builder.add(str(file), 7, 11)
+        builder.write(kind=namestore.OVERLAY)
+    finally:
+        builder.close()
+    for i in range(3):
+        hot = tmp_path / f"new-{i}.txt"
+        hot.write_text("new", encoding="utf-8")
+        gone = tmp_path / "deleted.txt"
+        batch = [(os.path.normcase(str(p)), str(p), seq) for seq, p in enumerate((hot, gone))]
+        result = inventory_overlay.reconcile_overlay((), batch, max_entries=4)
+        assert result["hot_folded"] == [(key, seq) for key, _, seq in batch]
+        assert result["entries"] == 4
+        assert result["evicted"] == 1 and not result["overflowed"]
+        with namestore.open_store(namestore.OVERLAY) as store:
+            paths = [Path(store.entry(n)[0]) for n in range(store.count)]
+            assert paths == old[i + 1:] + [tmp_path / f"new-{j}.txt" for j in range(i + 1)]
+
+
+def test_directory_lookup_exact_and_preserves_disjoint_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(namestore, "_DIRECTORY_LOOKUP_MIN_RECORDS", 1)
+    one, longer, other = [tmp_path / name for name in ("docs", "docs-extra", "other")]
+    path = tmp_path / "main.idx"
+    builder = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        for child in (one / "a.txt", longer / "b.txt", one / "b.txt", other / "c.txt"):
+            builder.add(str(child), 10, 20)
+        builder.add_dir(str(one / "folder"))
+        builder.write(dest=path)
+    finally:
+        builder.close()
+    with namestore.NameStore(path) as store:
+        rows = store.entries_for_directories((one, tmp_path / "missing"))
+        assert [item[1] for item in rows.values()] == ["a.txt", "b.txt", "folder"]
+        first = store._main_directory_lookup(None)
+    with namestore.NameStore(path) as store:
+        assert store._main_directory_lookup(None) is first
+        assert not store.entries_for_directories((tmp_path / "missing",))
+
+
+def _assert_fts_maps(conn):
+    for table in ("pages_fts", "file_names_fts"):
+        expected = [tuple(row) for row in conn.execute(f"SELECT rowid,file_id FROM {table} ORDER BY rowid")]
+        mapped = [tuple(row) for row in conn.execute(
+            f"SELECT fts_rowid,file_id FROM {table}_map ORDER BY fts_rowid",
+        )]
+        assert mapped == expected
+
+
+def test_fts_migration_updates_and_purge_keep_maps_in_transaction(tmp_path):
+    with db.connect(tmp_path / "index.db") as conn:
+        db.init_db(conn)
+        doc, text = str(tmp_path / "deck.pptx"), str(tmp_path / "asset.bin")
+        file_id = db.upsert_file(conn, path=doc, name="Filename", ext=".pptx",
+                                 size=7, mtime=1, content_hash="", page_count=1,
+                                 status="ok", error="", indexed_at=1)
+        db.replace_pages(conn, file_id, [(1, "original", "original")])
+        # Simulate an existing index created before rowid maps were available.
+        conn.execute("UPDATE pages_fts SET rowid=1000")
+        conn.execute("UPDATE file_names_fts SET rowid=900")
+        conn.execute("DROP TABLE pages_fts_map")
+        conn.execute("DROP TABLE file_names_fts_map")
+        db.delete_meta(conn, "fts_rowid_map_v1")
+        conn.commit()
+        db.init_db(conn)
+        _assert_fts_maps(conn)
+        assert conn.execute("SELECT fts_rowid FROM pages_fts_map").fetchone()[0] == 1000
+        assert conn.execute("SELECT fts_rowid FROM file_names_fts_map").fetchone()[0] == 900
+
+        indexer._write_filename_only_batch(conn, [(text, "asset", ".bin", 8, 1, 1)])
+        indexer._write_filename_only_batch(conn, [(text, "renamed", ".bin", 8, 2, 2)])
+        db.replace_pages(conn, file_id, [(2, "updated", "updated")])
+        assert conn.execute("SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'original'").fetchone()[0] == 0
+        _assert_fts_maps(conn)
+        assert indexer.purge_non_content_filename_only(conn) == 1
+        _assert_fts_maps(conn)
+        conn.execute("SAVEPOINT trial")
+        db.delete_file(conn, doc)
+        _assert_fts_maps(conn)
+        assert conn.execute("SELECT COUNT(*) FROM pages_fts_map").fetchone()[0] == 0
+        conn.execute("ROLLBACK TO trial")
+        _assert_fts_maps(conn)
+        assert conn.execute("SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'updated'").fetchone()[0] == 1
+
+
+def test_storage_incremental_cache_and_near_limit_exact(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(manager, "get_vault_max_mb", lambda: 1024)
+    obj = manager.VersionManager()
+    calls = []
+    measure = obj._measure_storage
+    monkeypatch.setattr(obj, "_measure_storage", lambda: (calls.append(True), measure())[1])
+    clock = manager.time.monotonic
+    try:
+        obj._check_storage_admission()
+        assert len(calls) == 1
+        before = obj._storage_data_bytes
+        obj._storage_measured_at = clock() - 31
+        obj._accept_snapshot_storage("doc", "version", {"bytes": 512, "unknown": False})
+        obj._check_storage_admission()
+        assert obj._storage_data_bytes == before + 512
+        assert len(calls) == 1
+        obj._storage_data_bytes = 1000 * 1024**2
+        obj._check_storage_admission()
+        assert len(calls) == 2
+        obj._storage_measured_at = clock() - 3601
+        obj._check_storage_admission()
+        assert len(calls) == 3
+    finally:
+        obj.stop()
+        obj._read_conn.close()
+        obj._conn.close()

@@ -28,6 +28,8 @@ from . import capacity, store, vault
 
 SESSION_GAP_SEC = 30 * 60
 KEEP_PER_DOC = 100
+_STORAGE_CALIBRATION_SEC = 3600
+_STORAGE_MIN_HEADROOM = 64 * 1024**2
 _DIFF_SAMPLE_LIMIT = 6
 _DEFAULT_RECONCILE_INTERVAL_SEC = 300.0
 _DEFAULT_RECONCILE_BATCH_DOCS = 500
@@ -285,7 +287,7 @@ class VersionManager:
         try:
             with self._vault_location_lock:
                 with self._lock:
-                    self._check_storage_admission(preserve_version_ids)
+                    self._check_storage_admission(preserve_version_ids, verify_near=False)
                 with vault.stable_snapshot_source(path) as snapshot_source:
                     content_hash = vault.file_hash(snapshot_source)
                     with self._lock, vault._VAULT_MIGRATION_LOCK:
@@ -353,11 +355,12 @@ class VersionManager:
             return self._measure_storage_locked()
 
     def _measure_storage_locked(self):
+        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
         result = capacity.usage()
-        self._cache_storage_measurement(result)
+        self._cache_storage_measurement(result, data_version)
         return result
 
-    def _cache_storage_measurement(self, result):
+    def _cache_storage_measurement(self, result, data_version):
         root = Path(result['directory'])
         self._storage_cache_root = str(root)
         database_bytes = result.get('database_bytes')
@@ -365,19 +368,27 @@ class VersionManager:
             database_bytes = capacity.db_bytes(root)
         self._storage_data_bytes = max(0, result['saved_bytes'] - database_bytes)
         self._storage_measured_at = time.monotonic()
-        self._storage_data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
+        self._storage_data_version = data_version
 
-    def _storage_cache_stale(self):
+    def _storage_cache_stale(self, data_version):
         return (self._storage_data_bytes is None
                 or self._storage_cache_root != str(vault._vault_dir_no_create())
-                or time.monotonic() - self._storage_measured_at >= 30
-                or self._storage_data_version != self._conn.execute('PRAGMA data_version').fetchone()[0])
+                or time.monotonic() - self._storage_measured_at >= _STORAGE_CALIBRATION_SEC
+                or self._storage_data_version != data_version)
 
-    def _storage_bytes(self):
+    def _storage_bytes(self, limit, *, verify_near=True):
         root = vault._vault_dir_no_create()
-        if self._storage_cache_stale():
+        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
+        if self._storage_cache_stale(data_version):
             return self._measure_storage()['saved_bytes']
-        return self._storage_data_bytes + capacity.db_bytes(root)
+        size = self._storage_data_bytes + capacity.db_bytes(root)
+        if size >= limit or (verify_near and self._storage_near_limit(size, limit)):
+            return self._measure_storage()['saved_bytes']
+        return size
+
+    @staticmethod
+    def _storage_near_limit(size, limit):
+        return limit - size <= max(limit // 20, _STORAGE_MIN_HEADROOM)
 
     def _capacity_error(self, size, limit, *, rejected=False):
         message = (
@@ -388,12 +399,12 @@ class VersionManager:
         self._storage_last_error = message
         return vault.VaultCapacityError(message)
 
-    def _check_storage_admission(self, preserve_version_ids=None):
+    def _check_storage_admission(self, preserve_version_ids=None, *, verify_near=True):
         limit = int(get_vault_max_mb()) * 1024**2
         if not limit:
             return
         try:
-            size = self._storage_bytes()
+            size = self._storage_bytes(limit, verify_near=verify_near)
             signature = (self._storage_cache_root, limit)
             if size >= limit and (self._storage_check_signature != signature
                                   or time.monotonic() - self._storage_checked_at >= 30):
@@ -420,12 +431,14 @@ class VersionManager:
         for artifact in (vault._manifest_path(doc_id, version_id), vault.version_file(doc_id, version_id)):
             if artifact.is_file():
                 added += artifact.stat().st_size
-        if growth['unknown'] or self._storage_cache_stale():
+        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
+        if growth['unknown'] or self._storage_cache_stale(data_version):
             size = self._measure_storage()['saved_bytes']
         else:
             self._storage_data_bytes += added
-            size = self._storage_bytes()
-            if size > limit:
+            self._storage_data_version = data_version
+            size = self._storage_data_bytes + capacity.db_bytes(vault._vault_dir_no_create())
+            if self._storage_near_limit(size, limit):
                 size = self._measure_storage()['saved_bytes']
         if size <= limit:
             self._storage_last_error = ''
@@ -505,7 +518,7 @@ class VersionManager:
             state['saved_bytes'] += database_bytes-state['database_bytes']
             state['database_bytes'] = database_bytes
             state['total_bytes'] = state['saved_bytes']+state['temporary_bytes']
-            self._cache_storage_measurement(state)
+            self._cache_storage_measurement(state, self._storage_data_version)
         blocked = bool(limit and state['saved_bytes'] >= limit)
         if blocked:
             self._capacity_error(state['saved_bytes'], limit)
@@ -1562,6 +1575,7 @@ class VersionManager:
         # exit can leave only unreachable artifacts, never a live row pointing
         # at a manifest that was already removed.
         self._conn.commit()
+        self._storage_data_bytes = None
         for version_id, thumb_path in evictions:
             vault.delete_version_artifacts(doc_id, version_id)
             if thumb_path:
@@ -1594,6 +1608,7 @@ class VersionManager:
             evictions.append((str(v["version_id"]), thumb_path))
         if evictions:
             self._conn.commit()
+            self._storage_data_bytes = None
         for version_id, thumb_path in evictions:
             vault.delete_version_artifacts(doc_id, version_id)
             if thumb_path:

@@ -22,8 +22,17 @@ _PROJECT_OUTPUT_DIRS = frozenset({"dist", "build", "out", "target", "artifacts"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _MARKER_CACHE_TTL_SEC = 2.0
 _MARKER_CACHE_MAX = 4096
+_GIT_CACHE_MAX = 8192
+_WECHAT_ROOT_NAMES = {"xwechat_files", "wechat files"}
+_WECHAT_NON_ACCOUNTS = {
+    "all_users", "backup", "apm_record", "business", "cache", "config", "db_storage",
+    "resource", "temp", "attach", "video", "migrate", "msgattach", "customemotion",
+    "applet", "wmpf", "radium",
+}
+_WECHAT_TRANSFER_PARENTS = {"msg", "filestorage"}
 
 _known_project_roots: OrderedDict[str, tuple[bool, float]] = OrderedDict()
+_git_roots: OrderedDict[str, tuple[str, float]] = OrderedDict()
 _known_project_roots_lock = threading.Lock()
 
 
@@ -43,6 +52,26 @@ def is_temporary_file(name: str) -> bool:
     return name.startswith("~$") or name.casefold().startswith(".pptdoctor-snapshot-")
 
 
+def _wechat_subpath(directory: str) -> list[str] | None:
+    parts = directory.replace("\\", "/").casefold().split("/")
+    for i, part in enumerate(parts):
+        if part in _WECHAT_ROOT_NAMES:
+            return parts[i + 1:]
+    return None
+
+
+def _wechat_directory_allowed(parts: list[str]) -> bool:
+    if not parts:
+        return True
+    if parts[0] in _WECHAT_NON_ACCOUNTS:
+        return False
+    if len(parts) == 1:
+        return True
+    if parts[1] not in _WECHAT_TRANSFER_PARENTS:
+        return False
+    return len(parts) == 2 or parts[2] == "file"
+
+
 class IndexPathPolicy:
     """Resolve roots once. Directory rules can be applied without disk probes."""
 
@@ -55,7 +84,10 @@ class IndexPathPolicy:
         self._temp_roots = system_temp_roots()
         self._home_prefix = _norm(Path.home()).rstrip(os.sep) + os.sep
         self._claude_projects = os.path.join(self._home_prefix, ".claude", "projects") + os.sep
-        self._explicit_roots = tuple(dict.fromkeys(_norm(root) for root in roots))
+        self._explicit_roots = tuple(
+            root for root in dict.fromkeys(map(_norm, roots))
+            if os.path.splitdrive(root)[1].strip("\\/")
+        )
         self._runtime_roots = tuple(sorted(
             (root for root in self._explicit_roots
              if self._runtime_directory(root) or self._home_runtime_directory(root)),
@@ -64,6 +96,11 @@ class IndexPathPolicy:
         self._output_roots = tuple(
             root for root in self._explicit_roots
             if not _PROJECT_OUTPUT_DIRS.isdisjoint(root.replace("\\", "/").casefold().split("/"))
+        )
+        self._wechat_roots = tuple(
+            root for root in self._explicit_roots
+            if (parts := _wechat_subpath(root)) is not None
+            and not _wechat_directory_allowed(parts)
         )
         self._vault_root = ""
         self._vault_revision = -1
@@ -95,6 +132,11 @@ class IndexPathPolicy:
                     and parts[i + 1] in ("cache", "worktrees")):
                 return True
         appdata = "/" + folded + "/"
+        if any(part in appdata for part in config.EXCLUDE_RUNTIME_PATHS):
+            return True
+        if any(parts[i] in ("gh-runner", "actions-runner") and part in ("_work", "_diag")
+               for i, part in enumerate(parts[1:])):
+            return True
         if "/appdata/local/" not in appdata:
             return False
         if any(f"/appdata/local/{suffix}/" in appdata for suffix in config.EXCLUDE_APPDATA_LOCAL):
@@ -123,30 +165,62 @@ class IndexPathPolicy:
         slug = normalized[len(self._claude_projects):].rstrip(os.sep)
         return bool(slug) and os.sep not in slug
 
-    def skip_normalized(self, path: str, *, is_dir: bool, check_project: bool = True) -> bool:
-        if self._vault_root and _under_normalized(path, self._vault_root):
+    def _skip_directory(self, directory: str, *, check_project: bool) -> bool:
+        if self._vault_root and _under_normalized(directory, self._vault_root):
             return True
-        if any(_under_normalized(path, root) for root in self._hard_roots):
+        if any(_under_normalized(directory, root) for root in self._hard_roots):
             return True
-        directory, name = (path, "") if is_dir else os.path.split(path)
-        if is_temporary_file(name) or (name.casefold().endswith(".jsonl")
-                                       and self.skips_claude_transcripts(directory)):
-            return True
-        explicit = next((r for r in self._runtime_roots if _under_normalized(path, r)), "")
+        explicit = next((r for r in self._runtime_roots if _under_normalized(directory, r)), "")
         if self._runtime_directory(directory[len(explicit):]):
             return True
         if self._home_runtime_directory(directory) and not self._home_runtime_directory(explicit):
             return True
-        for root in self._temp_roots:
-            if _under_normalized(path, root) and not any(
-                    _under_normalized(r, root) and _under_normalized(path, r)
+        drive, tail = os.path.splitdrive(directory)
+        head = tail.lstrip("\\/").split(os.sep, 1)[0]
+        top_temp = (drive + os.sep + head,) if drive and head.casefold() in {"temp", "tmp"} else ()
+        for root in (*self._temp_roots, *top_temp):
+            if _under_normalized(directory, root) and not any(
+                    _under_normalized(r, root) and _under_normalized(directory, r)
                     for r in self._explicit_roots):
                 return True
+        wechat = _wechat_subpath(directory)
+        if (wechat is not None and not _wechat_directory_allowed(wechat)
+                and not any(_under_normalized(directory, r) for r in self._wechat_roots)):
+            return True
         # Most paths cannot be generated output. Avoid constructing Path objects for them.
         if check_project and not _PROJECT_OUTPUT_DIRS.isdisjoint(
-                path.replace("\\", "/").casefold().split("/")):
-            return is_project_output_path(path, explicit_output_roots=self._output_roots)
+                directory.replace("\\", "/").casefold().split("/")):
+            return is_project_output_path(directory, explicit_output_roots=self._output_roots)
         return False
+
+    def file_extensions(self, directory: str, *, check_project: bool = True) -> frozenset[str] | None:
+        """Allowed child-file extensions in an admitted normalized directory."""
+        wechat = _wechat_subpath(directory)
+        if (wechat is not None and (len(wechat) < 3 or not _wechat_directory_allowed(wechat))
+                and not any(_under_normalized(directory, r) for r in self._wechat_roots)):
+            return frozenset()
+        if check_project:
+            git_root = _containing_git_root(directory)
+            if git_root and not any(_under_normalized(r, git_root) and _under_normalized(directory, r)
+                                    for r in self._explicit_roots):
+                return config.REPO_DOCUMENT_EXTS
+        return None
+
+    def skip_normalized(self, path: str, *, is_dir: bool, check_project: bool = True) -> bool:
+        directory, name = (path, "") if is_dir else os.path.split(path)
+        if self._skip_directory(directory, check_project=check_project):
+            return True
+        if is_dir:
+            return False
+        if is_temporary_file(name) or (name.casefold().endswith(".jsonl")
+                                       and self.skips_claude_transcripts(directory)):
+            return True
+        ext = os.path.splitext(name)[1].lower()
+        if ext in config.REPO_DOCUMENT_EXTS:
+            allowed = self.file_extensions(directory, check_project=False)
+        else:
+            allowed = self.file_extensions(directory, check_project=check_project)
+        return allowed is not None and ext not in allowed
 
     def skip(self, path, *, is_dir=False, check_project=True):
         return self.skip_normalized(_norm(path), is_dir=is_dir, check_project=check_project)
@@ -196,10 +270,45 @@ def _project_root_has_marker(root: Path) -> bool:
     return found
 
 
+def _containing_git_root(directory: str) -> str:
+    """Cache both repository and ordinary directories, including ancestors."""
+    now = time.monotonic()
+    missing = []
+    found = ""
+    while directory:
+        with _known_project_roots_lock:
+            cached = _git_roots.get(directory)
+            if cached is not None and now < cached[1]:
+                _git_roots.move_to_end(directory)
+                found, expires = cached
+                break
+        missing.append(directory)
+        # `.git` is a file in linked worktrees and submodules.
+        if os.path.exists(os.path.join(directory, ".git")):
+            found = directory
+            break
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
+    else:
+        cached = None
+    if missing:
+        expires = cached[1] if cached is not None and now < cached[1] else now + _MARKER_CACHE_TTL_SEC
+        with _known_project_roots_lock:
+            for key in reversed(missing):
+                _git_roots[key] = (found, expires)
+                _git_roots.move_to_end(key)
+            while len(_git_roots) > _GIT_CACHE_MAX:
+                _git_roots.popitem(last=False)
+    return found
+
+
 def invalidate_project_marker_cache() -> None:
     """A new full scan must see markers created since the previous scan."""
     with _known_project_roots_lock:
         _known_project_roots.clear()
+        _git_roots.clear()
 
 
 def _detected_project_output_root(path: str | os.PathLike[str]) -> Path | None:

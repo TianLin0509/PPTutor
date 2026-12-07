@@ -350,13 +350,8 @@ def _write_filename_only_batch(conn: sqlite3.Connection, rows: list[tuple]) -> i
     delete_ids = sorted(
         {int(fid) for path, fid in ids.items() if path in pre_existing}
     )
-    conn.executemany(
-        "DELETE FROM file_names_fts WHERE file_id=?",
-        [(fid,) for fid in delete_ids],
-    )
-    conn.executemany(
-        "INSERT INTO file_names_fts(content,file_id) VALUES(?,?)", fts_rows,
-    )
+    db.delete_filename_fts_rows(conn, delete_ids)
+    db.insert_filename_fts_rows(conn, fts_rows)
     return len(fts_rows)
 
 
@@ -372,12 +367,7 @@ def purge_non_content_filename_only(
         for e in (content_exts if content_exts is not None else SUPPORTED_EXTS)
     )
     qmarks = ",".join("?" * len(keep))
-    conn.execute(
-        "DELETE FROM file_names_fts WHERE file_id IN ("
-        "SELECT id FROM files WHERE status='filename_only' "
-        f"AND lower(ext) NOT IN ({qmarks}))",
-        keep,
-    )
+    db.delete_non_content_filename_fts(conn, keep)
     cur = conn.execute(
         "DELETE FROM files WHERE status='filename_only' "
         f"AND lower(ext) NOT IN ({qmarks})",

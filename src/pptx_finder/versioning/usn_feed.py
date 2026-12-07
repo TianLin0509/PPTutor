@@ -106,8 +106,11 @@ class _PathCache(OrderedDict):
         super().__init__()
         self._parents: dict[str, set[int]] = {}
         self._unknown: set[int] = set()
+        self.excluded: set[int] = set()
+        self.evictions = 0
 
     def _remove_index(self, fid, path):
+        self.excluded.discard(fid)
         if path is None:
             self._unknown.discard(fid)
             return
@@ -145,12 +148,15 @@ class _PathCache(OrderedDict):
     def popitem(self, last=True):
         fid, path = super().popitem(last=last)
         self._remove_index(fid, path)
+        self.evictions += 1
         return fid, path
 
     def clear(self):
         super().clear()
         self._parents.clear()
         self._unknown.clear()
+        self.excluded.clear()
+        self.evictions = 0
 
     def update(self, *args, **kwargs):
         for fid, path in dict(*args, **kwargs).items():
@@ -411,18 +417,19 @@ class UsnFeed:
         self._state_dirty = not settled
 
     # ---------------------------------------------------------------- 翻译
-    def _dir_path(self, vol: _Volume, dir_id: int) -> str | None:
+    def _dir_path(self, vol: _Volume, dir_id: int, *, include_excluded=False) -> str | None:
         cache = vol.dirs
         try:
-            return cache[dir_id]
+            path = cache[dir_id]
         except KeyError:
-            pass
-        path = vol.journal.path_for(dir_id)
-        if path is not None and self._handler.skip_directory(path):
-            path = None
-        if len(cache) >= DIR_CACHE_MAX:
-            cache.popitem(last=False)
-        cache[dir_id] = path
+            path = vol.journal.path_for(dir_id)
+            if len(cache) >= DIR_CACHE_MAX:
+                cache.popitem(last=False)
+            cache[dir_id] = path
+            if path and self._handler.skip_directory(path):
+                cache.excluded.add(dir_id)
+        if not include_excluded and dir_id in cache.excluded:
+            return None
         return path
 
     def _process(self, vol: _Volume, records: list[usn.Record]) -> None:
@@ -596,11 +603,7 @@ class UsnFeed:
     # ---------------------------------------------------------------- 目录事件
     @staticmethod
     def _invalidate_subtree(vol: _Volume, directory: str | None) -> None:
-        """Drop stale paths without throwing away unrelated native lookups.
-
-        Unknown old paths (including excluded directories) cannot be matched
-        safely, so retain the conservative whole-volume fallback there.
-        """
+        """Use a volume reset only when even the parent cannot be resolved."""
         if not directory:
             vol.dirs.clear()
             vol.files.clear()
@@ -616,13 +619,16 @@ class UsnFeed:
         for rec in events:
             fid = rec[FID]
             reason = rec[REASON]
-            parent_path = self._dir_path(vol, rec[PARENT])
-            if parent_path:
+            parent_path = self._dir_path(vol, rec[PARENT], include_excluded=True)
+            excluded_parent = rec[PARENT] in cache.excluded
+            if parent_path and not excluded_parent:
                 handler.other_dir_changed(parent_path)
             if reason & _RENAME_OLD:
                 old = cache.get(fid)
-                vol.pending_dir_moves[fid] = (old, parent_path)
-                self._invalidate_subtree(vol, old)
+                visible_old = None if fid in cache.excluded else old
+                vol.pending_dir_moves[fid] = (visible_old, None if excluded_parent else parent_path)
+                if old or not excluded_parent:
+                    self._invalidate_subtree(vol, old or parent_path)
                 if len(vol.pending_dir_moves) > 1000:
                     vol.pending_dir_moves.clear()
                 continue
@@ -632,18 +638,27 @@ class UsnFeed:
                 if created and name_changed is not None:
                     name_changed(created)
             if reason & _DELETE:
+                excluded_old = fid in cache.excluded
                 old = cache.pop(fid, None)
-                self._invalidate_subtree(vol, old)
-                if old:
+                if old or not parent_path or (not excluded_parent and cache.evictions):
+                    self._invalidate_subtree(vol, old or parent_path)
+                if old and not excluded_old:
                     self._dir_removed(old)
-                elif parent_path:
+                elif parent_path and not excluded_parent:
                     # 这个目录没被缓存过（子文件都没动过），不知道它叫什么。
                     # 递归删除时子目录事件都查不到路径，最外层的父目录一定还在，在那里对账。
                     check_parents.add(parent_path)
                 continue
             if reason & _RENAME_NEW:
-                old, old_parent = vol.pending_dir_moves.pop(fid, (cache.get(fid), None))
-                self._invalidate_subtree(vol, old)
+                pending = vol.pending_dir_moves.pop(fid, None)
+                cached = cache.get(fid)
+                if pending is None:
+                    old, old_parent = (None if fid in cache.excluded else cached), None
+                else:
+                    old, old_parent = pending
+                if old or cached or not excluded_parent:
+                    self._invalidate_subtree(vol, old or cached or parent_path)
+                cache.pop(fid, None)
                 new = self._dir_path(vol, fid)
                 if new and getattr(handler, "name_changed", None) is not None:
                     handler.name_changed(new)

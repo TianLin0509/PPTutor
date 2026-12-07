@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from .config import SUPPORTED_EXTS, data_dir
+from .config import REPO_DOCUMENT_EXTS, SUPPORTED_EXTS, data_dir
 from .path_policy import IndexPathPolicy, invalidate_project_marker_cache, is_temporary_file
 
 DRIVE_REMOVABLE = 2
@@ -21,7 +21,8 @@ DRIVE_FIXED = 3
 _INDEXED_DRIVE_TYPES = (DRIVE_FIXED, DRIVE_REMOVABLE)
 # v7: NameStore size u32→u64；v8: 排除真实 %TEMP%、构建缓存，不再顺着目录联接重复扫
 # v9: unify source exclusions for generated runtime data and custom vaults.
-SCAN_POLICY_VERSION = "9"
+# v10: keep documents in repositories and transferred files in chat storage.
+SCAN_POLICY_VERSION = "10"
 
 
 def fixed_drives() -> list[str]:
@@ -58,6 +59,7 @@ def iter_ppt_files(
     allowed_exts = {
         e.lower() for e in (SUPPORTED_EXTS if supported_exts is None else supported_exts)
     }
+    check_git = inventory_all or not allowed_exts <= REPO_DOCUMENT_EXTS
     invalidate_project_marker_cache()
     own_roots = (data_dir(),) if exclude_roots is None else exclude_roots
     policy = IndexPathPolicy(roots, excludes=excludes, exclude_roots=own_roots)
@@ -94,11 +96,18 @@ def iter_ppt_files(
                 # 所以被排除的目录不会混进来；也在 yield 文件之前，顺序不重要但
                 # 保证每个走到这里的目录都恰好上报一次。
                 dir_cb(dirpath)
+            if not filenames:
+                continue
             skip_transcripts = policy.skips_claude_transcripts(normal)
+            extensions = policy.file_extensions(normal, check_project=check_git)
             for fn in filenames:
                 if is_temporary_file(fn) or (skip_transcripts and fn.casefold().endswith(".jsonl")):
                     continue
-                if inventory_all or os.path.splitext(fn)[1].lower() in allowed_exts:
+                if extensions is None and inventory_all:
+                    yield Path(dirpath) / fn
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if (extensions is None or ext in extensions) and (inventory_all or ext in allowed_exts):
                     yield Path(dirpath) / fn
         if scan_progress_cb is not None:
             scan_progress_cb(directories_seen, root)
