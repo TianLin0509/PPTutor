@@ -808,3 +808,66 @@ def test_overlay_preserves_unmounted_offline_drive_orphan_on_eviction(tmp_path, 
         kept2 = {store2.entry(i)[0] for i in range(store2.count)}
     assert str(perm_file) in kept2
     assert str(d_live) in kept2
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    # 同目录内 scandir 仍枚举到 old.docx 但 DirEntry.stat() 抛 PermissionError 时，不因 completed_dirty 误丢该旧记录
+    same_dirty_old = dirty_dir / "old_locked_in_dirty.docx"
+    same_dirty_old.write_bytes(b"doc")
+    ob3 = namestore.NameStoreBuilder(in_memory=True)
+    try:
+        ob3.add(str(same_dirty_old), 100, 10)
+        ob3.add(str(d_live), 100, 10)
+        ob3.write(kind=namestore.OVERLAY)
+    finally:
+        ob3.close()
+
+    real_scandir = os.scandir
+
+    class _PermEntryProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def name(self):
+            return self._inner.name
+
+        @property
+        def path(self):
+            return self._inner.path
+
+        def is_dir(self, *a, **kw):
+            return self._inner.is_dir(*a, **kw)
+
+        def is_file(self, *a, **kw):
+            return self._inner.is_file(*a, **kw)
+
+        def stat(self, *a, **kw):
+            if self._inner.name == "old_locked_in_dirty.docx":
+                raise PermissionError(13, "Access is denied", self._inner.path)
+            return self._inner.stat(*a, **kw)
+
+    class _PermScandirCtx:
+        def __init__(self, path):
+            self._ctx = real_scandir(path)
+
+        def __enter__(self):
+            return (_PermEntryProxy(e) for e in self._ctx.__enter__())
+
+        def __exit__(self, *exc):
+            return self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(os, "scandir", lambda p: _PermScandirCtx(p))
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError(13, "Access is denied", str(p)))
+        if "old_locked_in_dirty.docx" in str(p)
+        else real_lstat(p, *a, **kw),
+    )
+    res3 = inventory_overlay.reconcile_overlay((str(dirty_dir),), (), max_entries=2)
+    assert res3["overflowed"] is True
+    assert res3["evicted_uncovered"] == 0
+    with namestore.open_store(namestore.OVERLAY) as store3:
+        kept3 = {store3.entry(i)[0] for i in range(store3.count)}
+    assert str(same_dirty_old) in kept3
+    assert str(d_live) in kept3

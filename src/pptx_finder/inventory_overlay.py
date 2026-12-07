@@ -25,7 +25,16 @@ def _metadata(path, size, mtime, is_dir):
             max(0, min(int(mtime), 0xFFFFFFFF)), bool(is_dir))
 
 
-def _directory_delta(directory, *, baseline, snapshot_at, full_dir_max, policy, strict=True):
+def _directory_delta(
+    directory,
+    *,
+    baseline,
+    snapshot_at,
+    full_dir_max,
+    policy,
+    strict=True,
+    unreadable_keys: set[str] | None = None,
+):
     """One scandir, with bounded lookahead to detect a large directory."""
     with os.scandir(directory) as entries:
         head = list(islice(entries, full_dir_max + 1)) if snapshot_at else ()
@@ -38,9 +47,13 @@ def _directory_delta(directory, *, baseline, snapshot_at, full_dir_max, policy, 
                 if policy is not None and policy.skip(entry.path, is_dir=is_dir):
                     continue
                 st = entry.stat()
+            except FileNotFoundError:
+                continue
             except OSError:
                 if strict:
                     raise
+                if unreadable_keys is not None:
+                    unreadable_keys.add(os.path.normcase(entry.path))
                 continue
             if large and max(st.st_mtime, st.st_ctime) < snapshot_at - 120:
                 continue
@@ -157,13 +170,15 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
         hot_latest = {}
         dir_latest = {}
         completed_dirty: set[str] = set()
-        hot_keys = {key for key, _path, _seq in hot}
+        unreadable_in_dirty: set[str] = set()
+        hot_resolved_keys: set[str] = set()
 
         for key, path, seq in hot:
             try:
                 item = hot_names.stat_entry(path)
             except hot_names.StatUnavailable:
                 continue
+            hot_resolved_keys.add(key)
             if item is not None:
                 p, size, mtime, is_dir = item
                 if policy is None or not policy.skip(p, is_dir=is_dir):
@@ -179,6 +194,7 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                 for key, record in _directory_delta(
                     directory, baseline=baseline, snapshot_at=snapshot_at,
                     full_dir_max=full_dir_max, policy=policy, strict=False,
+                    unreadable_keys=unreadable_in_dirty,
                 ):
                     if key in hot_latest or key in dir_latest:
                         continue
@@ -202,10 +218,14 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
             dir_reverified_keys: set[str] = set()
             for i, path, _size, _mtime, _is_dir in previous.iter_inventory_entries(policy):
                 key = os.path.normcase(path)
-                if key in dir_latest and key not in hot_latest and key not in hot_keys:
+                if key in dir_latest and key not in hot_latest and key not in hot_resolved_keys:
                     dir_reverified_keys.add(key)
-                if (key in hot_latest or key in dir_latest or key in hot_keys or key in seen
-                        or os.path.normcase(os.path.dirname(path)) in completed_dirty):
+                in_completed_dirty = (
+                    os.path.normcase(os.path.dirname(path)) in completed_dirty
+                    and key not in unreadable_in_dirty
+                )
+                if (key in hot_latest or key in dir_latest or key in hot_resolved_keys
+                        or key in seen or in_completed_dirty):
                     continue
                 seen.add(key)
                 eligible.append(i)
@@ -283,10 +303,12 @@ def reconcile_overlay(dirs, hot=(), *, index_roots=None, max_entries=200_000,
                                 continue
                         try:
                             os.lstat(ext_path(p))
-                        except FileNotFoundError:
+                        except (FileNotFoundError, ValueError):
                             drop_positions.add(pos)
-                        except OSError:
-                            # PermissionError / 共享冲突 / 瞬时 IO 异常绝不当成已删除文件静默淘汰
+                        except OSError as exc:
+                            # WinError 123 无效文件名可直接淘汰；PermissionError / 共享锁等保留不误删
+                            if getattr(exc, "winerror", None) == 123:
+                                drop_positions.add(pos)
                             continue
                 if len(drop_positions) < need_drop and dir_latest:
                     gap = need_drop - len(drop_positions)

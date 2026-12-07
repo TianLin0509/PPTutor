@@ -1084,6 +1084,26 @@ def test_capped_overflow_respects_custom_index_roots_and_preserves_roots_on_trun
         win._full_scan_backoff_until = time.time() - 1.0
         win._run_scheduled_coverage_scan()
         assert len(started_scans) == 2
+
+        # 6) 距上次全扫完成仅 10s 且无失败退避时，capped_walk_truncated 不叠加 24h 冷却，保持 30s 补扫
+        win._coverage_scan_timer.stop()
+        win._coverage_scan_reason = ""
+        win._last_full_scan_wall = time.time() - 10.0
+        win._full_scan_backoff_until = 0.0
+        win._on_known_index_reconciled(
+            win._startup_index_token,
+            {
+                "checked": 0,
+                "paths": [],
+                "pending_paths": [],
+                "remaining": 0,
+                "capped_walk_truncated": True,
+            },
+            capped_roots=(str(root_a / "sub1"),),
+        )
+        assert win._coverage_scan_timer.isActive() is True
+        assert win._coverage_scan_reason == "live_dirs_capped"
+        assert win._coverage_scan_timer.interval() == win._FULL_COVERAGE_DELAY_MS
     finally:
         win._coverage_scan_timer.stop()
         conn.close()
