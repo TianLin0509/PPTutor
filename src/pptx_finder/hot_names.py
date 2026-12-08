@@ -28,6 +28,10 @@ from .path_policy import IndexPathPolicy, is_temporary_file
 HOT_MAX_ENTRIES = 50_000
 
 
+REUSE_FOUND = 1
+REUSE_MISSING = 2
+
+
 class HotNames:
     """主线程使用：note() 必须 O(1)。"""
 
@@ -41,7 +45,9 @@ class HotNames:
         # 键 -> 上次确认落盘时的记账序号。之后没再被记账（序号没变）的条目，下一次落盘
         # 直接沿用上一份 HOT 文件里的大小/时间，不再逐条 stat：待机态热层能涨到几万条，
         # 原来每次落盘都整份 stat 一遍（2026-12-09 真机剖析占后台约 2% 核）。
-        self._written_seq: dict[str, int] = {}
+        # 值为 (序号, 上次是否找到)。上次落盘时已确认不存在、之后没再记账的条目，
+        # 下次落盘直接按「不存在」处理（Agent 的临时文件建完即删，这类条目很多）。
+        self._written_seq: dict[str, tuple[int, bool]] = {}
         self._seq = 0
         self._max = max(1, int(max_entries))
         self.evicted = 0
@@ -82,8 +88,8 @@ class HotNames:
                 still_pending = current[3] if current[1] != seq else False
                 self._items[key] = (current[0], current[1], published, still_pending)
                 self._sync_pending(key, still_pending)
-                if published:
-                    self._written_seq[key] = seq
+                if current[1] == seq:
+                    self._written_seq[key] = (seq, published)
                 else:
                     self._written_seq.pop(key, None)
                 retry = retry or (not published and current[1] != seq)
@@ -93,17 +99,25 @@ class HotNames:
         """(归一化键, 路径, 记账序号)。交给后台线程，不共享可变状态。"""
         return tuple((k, p, s) for k, (p, s, _published, _mem) in self._items.items())
 
-    def write_snapshot(self, *, reuse: bool = True) -> tuple[tuple[str, str, int, bool], ...]:
-        """落盘用快照：(键, 路径, 序号, 可沿用上次落盘值)。上次落盘后没再记账的条目可沿用。
+    def write_snapshot(self, *, reuse: bool = True) -> tuple[tuple[str, str, int, int], ...]:
+        """落盘用快照：(键, 路径, 序号, 沿用方式)。
 
+        沿用方式：0 = 重新 stat；REUSE_FOUND = 沿用上次落盘的大小/时间；
+        REUSE_MISSING = 上次已确认不存在。只有上次落盘后没再记账（序号没变）的条目才沿用。
         reuse=False 时全部重新 stat（前台节拍用它：删掉的文件几秒内就从热层消失）。
         """
         if not reuse:
-            return tuple((k, p, s, False)
+            return tuple((k, p, s, 0)
                          for k, (p, s, _published, _mem) in self._items.items())
         written = self._written_seq
-        return tuple((k, p, s, written.get(k) == s)
-                     for k, (p, s, _published, _mem) in self._items.items())
+        out = []
+        for k, (p, s, _published, _mem) in self._items.items():
+            last = written.get(k)
+            mode = 0
+            if last is not None and last[0] == s:
+                mode = REUSE_FOUND if last[1] else REUSE_MISSING
+            out.append((k, p, s, mode))
+        return tuple(out)
 
     def _sync_pending(self, key: str, pending: bool, *, move_to_end: bool = False) -> None:
         if pending:
@@ -197,8 +211,11 @@ def refresh_hot_layer(snapshot) -> HotWriteResult:
         missing = []
         for item in snapshot:
             key, path = item[0], item[1]
-            reuse = len(item) > 3 and item[3]
+            reuse = item[3] if len(item) > 3 else 0
             entry = None
+            if reuse == REUSE_MISSING:
+                missing.append(key)
+                continue
             if reuse and previous is not None:
                 old = previous.get(path)
                 if old is not None:

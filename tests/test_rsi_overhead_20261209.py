@@ -45,13 +45,15 @@ def test_write_snapshot_marks_only_unchanged_written_entries_reusable():
     hot = hot_names.HotNames()
     hot.note("C:/a.txt")
     hot.note("C:/b.txt")
+    hot.note("C:/c.txt")
     snap = hot.write_snapshot()
-    assert [item[3] for item in snap] == [False, False]
-    hot.mark_written(snap)
+    assert [item[3] for item in snap] == [0, 0, 0]
+    hot.mark_written(snap, {"c:\c.txt"})
     hot.note("C:/b.txt")                      # b 又变了
     reuse = {item[1]: item[3] for item in hot.write_snapshot()}
-    assert reuse == {"C:/a.txt": True, "C:/b.txt": False}
-    assert all(not item[3] for item in hot.write_snapshot(reuse=False))
+    assert reuse == {"C:/a.txt": hot_names.REUSE_FOUND, "C:/b.txt": 0,
+                     "C:/c.txt": hot_names.REUSE_MISSING}
+    assert all(item[3] == 0 for item in hot.write_snapshot(reuse=False))
 
 
 @pytest.fixture
@@ -102,6 +104,24 @@ def test_standby_refresh_reuses_previous_values_without_stat(data_dir, monkeypat
     assert not full.changed and sum(calls.values()) == 50
 
 
+def test_known_missing_entries_are_not_restatted_in_standby(data_dir, monkeypatch):
+    hot = hot_names.HotNames()
+    gone = [str(data_dir / f"tmp{i}.log") for i in range(20)]
+    for p in gone:
+        hot.note(p)
+    snap = hot.write_snapshot()
+    res = hot_names.refresh_hot_layer(snap)
+    assert len(res.missing) == 20
+    hot.mark_written(snap, res.missing)
+    calls = Counter()
+    monkeypatch.setattr(hot_names, "stat_entry", lambda p: calls.update([p]) or None)
+    res2 = hot_names.refresh_hot_layer(hot.write_snapshot(reuse=True))
+    assert sum(calls.values()) == 0 and len(res2.missing) == 20
+    hot.note(gone[0])                          # 同名文件又出现：重新核实
+    hot_names.refresh_hot_layer(hot.write_snapshot(reuse=True))
+    assert sum(calls.values()) == 1
+
+
 def test_refresh_drops_hot_file_when_all_entries_are_gone(data_dir):
     f = data_dir / "gone.txt"
     f.write_text("x", encoding="utf-8")
@@ -131,7 +151,7 @@ class Journal:
 def churn(tmp_path):
     changed, dirty, events = [], [], []
     handler = SimpleNamespace(
-        skip_directory=lambda path: False,
+        skip_directory=lambda path: "excluded" in path,
         skip_path=lambda path: "excluded" in path,
         is_content_path=lambda path: path.endswith(".pptx"),
         name_changed=lambda p: changed.append(p) or True,
@@ -151,68 +171,23 @@ def churn(tmp_path):
                            dirty=dirty, events=events, work=work)
 
 
-def _file_calls(c):
-    return sum(n for fid, n in c.journal.calls.items() if fid != 1)   # 1 是父目录
-
-
-def _atomic_save(c, fid, name, body):
-    """模拟「写临时文件再改名」：每次一个新文件编号。"""
-    target = c.work / name
-    target.write_text(body, encoding="utf-8")
-    c.journal.paths[fid] = str(target)
-    c.feed._process_files(c.vol, {fid: [usn.USN_REASON_FILE_CREATE | usn.USN_REASON_RENAME_NEW_NAME, 1, 0]})
-
-
-def test_churny_small_dir_switches_to_listing_and_keeps_names_fresh(churn):
+def test_rename_between_hidden_dirs_skips_lookup(churn):
     c = churn
-    fid = 100
-    for i in range(module.CHURN_MIN_RESOLVES):
-        _atomic_save(c, fid, "desk.json", f"v{i}")
-        fid += 1
-    resolved = _file_calls(c)
-    assert resolved == module.CHURN_MIN_RESOLVES
-    # 第一次走列表只建基线（退回逐个反查），之后不再反查
-    _atomic_save(c, fid, "desk.json", "baseline"); fid += 1
-    before = _file_calls(c)
-    c.changed.clear()
-    for i in range(200):
-        _atomic_save(c, fid, "desk.json", f"after-{i:04d}")
-        fid += 1
-    assert _file_calls(c) == before          # 0 次反查
-    assert c.vol.churn_saved == 200
-    assert c.changed and set(c.changed) == {str(c.work / "desk.json")}
-    # 新出现的名字立刻进热层
-    _atomic_save(c, fid, "brand-new.log", "hello"); fid += 1
-    assert c.changed[-1] == str(c.work / "brand-new.log")
+    c.journal.paths[5] = "C:/excluded/objects"
+    c.journal.paths[6] = "C:/excluded/objects/pack.tmp"
+    c.feed._process_files(c.vol, {6: [usn.USN_REASON_RENAME_NEW_NAME | usn.USN_REASON_RENAME_OLD_NAME, 5, 5]})
+    c.feed._process_files(c.vol, {6: [usn.USN_REASON_RENAME_NEW_NAME, 5, 0]})
+    assert c.journal.calls[6] == 0 and not c.changed and not c.events
 
 
-def test_content_file_in_churny_dir_falls_back_and_blocks_listing(churn):
+def test_rename_out_of_hidden_dir_still_resolves(churn):
     c = churn
-    fid = 100
-    for i in range(module.CHURN_MIN_RESOLVES + 2):
-        _atomic_save(c, fid, "desk.json", f"v{i}")
-        fid += 1
-    assert c.vol.listings
-    deck = c.work / "汇报.pptx"
-    deck.write_bytes(b"PK")
-    c.journal.paths[fid] = str(deck)
-    c.events.clear()
-    c.feed._process_files(c.vol, {fid: [usn.USN_REASON_FILE_CREATE, 1, 0]})
-    assert ("created", str(deck)) in c.events                # 内容语义不变
-    assert c.journal.calls[fid] == 1
-    key = os.path.normcase(str(c.work))
-    assert key in c.vol.churn_blocked and key not in c.vol.listings
-    before = _file_calls(c)
-    _atomic_save(c, fid + 1, "desk.json", "later")
-    assert _file_calls(c) == before + 1        # 本次运行不再走列表
-
-
-def test_quiet_dir_never_uses_listing(churn):
-    c = churn
-    for fid in range(100, 110):
-        _atomic_save(c, fid, f"f{fid}.txt", "x")
-    assert not c.vol.listings and c.vol.churn_listed == 0
-    assert _file_calls(c) == 10
+    c.journal.paths[5] = "C:/excluded/tmp"
+    target = c.work / "汇报.pptx"
+    target.write_bytes(b"PK")
+    c.journal.paths[6] = str(target)
+    c.feed._process_files(c.vol, {6: [usn.USN_REASON_RENAME_NEW_NAME | usn.USN_REASON_RENAME_OLD_NAME, 1, 5]})
+    assert c.journal.calls[6] == 1 and str(target) in c.changed
 
 
 def test_delete_of_recent_path_notifies_name_layer(churn):

@@ -54,18 +54,6 @@ MAX_RECONCILE_ROWS = 20_000
 #: 否则「刚存完就退出/崩溃」：事件还排在防抖里被丢弃，位置却已写过它，这次变更永远补不回来。
 #: 晚一点的代价只是下次启动重放几条，处理本身是幂等的。
 STATE_LAG_SEC = 12.0
-#: 高频变动小目录（2026-12-09 真机：D:\VibeData\remote-entry 15 个文件，64 MB 流水账里
-#: 4 万条记录——程序反复「写临时文件再改名」保存状态，每次都换一个新文件编号，
-#: 每个编号都要 OpenFileById 反查一次路径，占流水账线程约 65% 的 CPU）。
-#: 一个目录一分钟内反查超过 CHURN_MIN_RESOLVES 次，就在接下来改成「这一块记录处理完列一次
-#: 目录、和上次的列表比对」，比对出的新名字照样逐条记进文件名热层，可搜时效不变。
-#: 只对不含内容文件（PPT 等）的小目录生效：列表里一出现内容文件，立即退回逐个反查，
-#: 并且本次运行内这个目录不再走列表，版本历史、改名配对等内容语义完全不变。
-CHURN_WINDOW_SEC = 60.0
-CHURN_MIN_RESOLVES = 64
-CHURN_LIST_MAX = 2_000
-CHURN_LISTINGS_MAX = 256
-CHURN_BLOCKED_MAX = 4_096
 _RENAME_OLD = usn.USN_REASON_RENAME_OLD_NAME
 _RENAME_NEW = usn.USN_REASON_RENAME_NEW_NAME
 _DELETE = usn.USN_REASON_FILE_DELETE
@@ -193,8 +181,7 @@ class _Volume:
     __slots__ = (
         "journal", "root", "journal_id", "cursor", "dirs", "files", "paths", "pending_moves",
         "pending_dir_moves", "records", "losses", "caught_up_at", "safe_cursor", "history",
-        "vault_revision", "churn_counts", "churn_prev", "churn_window_at", "listings",
-        "churn_blocked", "churn_listed", "churn_saved",
+        "vault_revision",
     )
 
     def __init__(self, journal: usn.VolumeJournal, root: str) -> None:
@@ -218,41 +205,6 @@ class _Volume:
         self.losses = 0
         self.caught_up_at = 0.0
         self.vault_revision = version_vault_revision()
-        # 高频变动目录：本窗口 / 上一窗口各目录的反查次数
-        self.churn_counts: dict[str, int] = {}
-        self.churn_prev: dict[str, int] = {}
-        self.churn_window_at = 0.0
-        # 归一化目录 → {文件名: (大小, 修改时间 ns)}，最近用过的排在后面
-        self.listings: OrderedDict[str, dict[str, tuple[int, int]]] = OrderedDict()
-        # 见过内容文件的目录：本次运行不再走列表
-        self.churn_blocked: set[str] = set()
-        self.churn_listed = 0     # 列目录次数（诊断用）
-        self.churn_saved = 0      # 因此省掉的反查次数（诊断用）
-
-    def note_resolve(self, dir_key: str, now: float) -> None:
-        if now - self.churn_window_at >= CHURN_WINDOW_SEC:
-            self.churn_prev = self.churn_counts
-            self.churn_counts = {}
-            self.churn_window_at = now
-        self.churn_counts[dir_key] = self.churn_counts.get(dir_key, 0) + 1
-
-    def is_churny(self, dir_key: str) -> bool:
-        if dir_key in self.churn_blocked:
-            return False
-        return (self.churn_counts.get(dir_key, 0) >= CHURN_MIN_RESOLVES
-                or self.churn_prev.get(dir_key, 0) >= CHURN_MIN_RESOLVES)
-
-    def block_churn(self, dir_key: str) -> None:
-        self.listings.pop(dir_key, None)
-        if len(self.churn_blocked) >= CHURN_BLOCKED_MAX:
-            self.churn_blocked.clear()
-        self.churn_blocked.add(dir_key)
-
-    def clear_churn(self) -> None:
-        self.churn_counts = {}
-        self.churn_prev = {}
-        self.listings.clear()
-        self.churn_blocked.clear()
 
 
 class UsnFeed:
@@ -435,7 +387,6 @@ class UsnFeed:
         vol.paths.clear()
         vol.pending_moves.clear()
         vol.pending_dir_moves.clear()
-        vol.clear_churn()
         self._state_dirty = True
         self._note_gap(vol, reason)
 
@@ -520,174 +471,112 @@ class UsnFeed:
         other_dirs: set[str] = set()
         name_changed = getattr(handler, "name_changed", None)
         accept_content = getattr(handler, "accept_content_event", None)
-        churn_ok = name_changed is not None and callable(getattr(handler, "is_content_path", None))
-        now = time.monotonic()
-        deferred: dict[str, list[tuple[int, list[int]]]] = {}
-        work = list(files.items())
-        first_pass = True
-        while work:
-            for fid, (reason, parent, old_parent) in work:
-                if vol.pending_moves:
-                    pending_parent = vol.pending_moves.pop(fid, None)
-                    if pending_parent is not None:
-                        old_parent = pending_parent
-                        reason |= _RENAME_OLD
-                pure_data = bool(reason & _DATA_CHANGE) and not reason & ~(_DATA_CHANGE | _CLOSE)
-                parent_path = self._dir_path(vol, parent)
-                if reason & _DELETE:
-                    if parent_path:
-                        check_dirs.add(parent_path)
-                        other_dirs.add(parent_path)
-                    known = known_cache.pop(fid, None)
-                    gone_path = path_cache.pop(fid, None)
-                    if gone_path is not None and name_changed is not None:
-                        # 最近见过的文件被删：让文件名热层下次落盘时重新核实它（会发现已不存在
-                        # 并撤下），不必等目录对账。热层待机落盘沿用旧值后，这是删除的快通道。
-                        name_changed(gone_path)
-                    if known is not None:
-                        check_dirs.add(os.path.dirname(known))
-                    continue
-                if reason & _RENAME_OLD and not reason & _RENAME_NEW:
-                    # 只读到改名前半截，后半截在下一块；也可能是挪到了排除目录
-                    vol.pending_moves[fid] = old_parent
-                    if len(vol.pending_moves) > 1000:
-                        vol.pending_moves.clear()
-                    continue
-                previous = known_cache.get(fid)
-                cached_path = path_cache.get(fid)
-                # DATA_* does not change a name. Reusing the same file/parent pair
-                # avoids OpenFileById + GetFinalPathNameByHandle on every poll while
-                # still delivering every metadata/content event to the hot index.
-                # Create/rename/unknown reasons must resolve the current native path.
-                path = None
-                if (cached_path is not None and parent_path is not None
-                        and pure_data
-                        and os.path.normcase(os.path.dirname(cached_path))
-                        == os.path.normcase(parent_path)):
-                    path = cached_path
-                dir_key = os.path.normcase(parent_path) if parent_path else None
-                if (path is None and first_pass and churn_ok and dir_key is not None
-                        and previous is None and not old_parent
-                        and not reason & (_RENAME_OLD | _DELETE)
-                        and vol.is_churny(dir_key)):
-                    deferred.setdefault(parent_path, []).append((fid, [reason, parent, old_parent]))
-                    continue
-                if path is None:
-                    if dir_key is not None:
-                        vol.note_resolve(dir_key, now)
-                    path = vol.journal.path_for(fid)
-                    # Failed lookup cannot be reused for DATA handling, but its old
-                    # content identity can still pair a later successful rename.
-                    path_cache.pop(fid, None)
-                if path is None or handler.skip_path(path):
-                    if path is not None:
-                        known_cache.pop(fid, None)  # Confirmed move into an excluded location.
-                    # 被挪到了看不见的地方（或已经又被删）：旧位置要对账
+        for fid, (reason, parent, old_parent) in files.items():
+            if vol.pending_moves:
+                pending_parent = vol.pending_moves.pop(fid, None)
+                if pending_parent is not None:
+                    old_parent = pending_parent
+                    reason |= _RENAME_OLD
+            pure_data = bool(reason & _DATA_CHANGE) and not reason & ~(_DATA_CHANGE | _CLOSE)
+            parent_path = self._dir_path(vol, parent)
+            if reason & _DELETE:
+                if parent_path:
+                    check_dirs.add(parent_path)
+                    other_dirs.add(parent_path)
+                known = known_cache.pop(fid, None)
+                gone_path = path_cache.pop(fid, None)
+                if gone_path is not None and name_changed is not None:
+                    # 最近见过的文件被删：让文件名热层下次落盘时重新核实它（会发现已不存在
+                    # 并撤下），不必等目录对账。热层待机落盘沿用旧值后，这是删除的快通道。
+                    name_changed(gone_path)
+                if known is not None:
+                    check_dirs.add(os.path.dirname(known))
+                continue
+            if reason & _RENAME_OLD and not reason & _RENAME_NEW:
+                # 只读到改名前半截，后半截在下一块；也可能是挪到了排除目录
+                vol.pending_moves[fid] = old_parent
+                if len(vol.pending_moves) > 1000:
+                    vol.pending_moves.clear()
+                continue
+            previous = known_cache.get(fid)
+            if (parent_path is None and previous is None
+                    and (not old_parent or self._dir_path(vol, old_parent) is None)):
+                # 新旧父目录都被排除（或已不存在）：改名发生在看不见的地方之间，比如
+                # git 对象库、%TEMP% 里「写临时文件再改名」。反查出的路径必然被跳过、
+                # 处理结果与原来一致，省掉一次 OpenFileById。2026-12-09 回放本机 C 盘
+                # 32 MB 流水账：文件反查 5735 → 822 次。不是内容文件身份（previous 为空）才走这条。
+                path_cache.pop(fid, None)
+                continue
+            cached_path = path_cache.get(fid)
+            # DATA_* does not change a name. Reusing the same file/parent pair
+            # avoids OpenFileById + GetFinalPathNameByHandle on every poll while
+            # still delivering every metadata/content event to the hot index.
+            # Create/rename/unknown reasons must resolve the current native path.
+            path = None
+            if (cached_path is not None and parent_path is not None
+                    and pure_data
+                    and os.path.normcase(os.path.dirname(cached_path))
+                    == os.path.normcase(parent_path)):
+                path = cached_path
+            if path is None:
+                path = vol.journal.path_for(fid)
+                # Failed lookup cannot be reused for DATA handling, but its old
+                # content identity can still pair a later successful rename.
+                path_cache.pop(fid, None)
+            if path is None or handler.skip_path(path):
+                if path is not None:
+                    known_cache.pop(fid, None)  # Confirmed move into an excluded location.
+                # 被挪到了看不见的地方（或已经又被删）：旧位置要对账
+                old_dir = self._dir_path(vol, old_parent) if old_parent else None
+                if old_dir:
+                    check_dirs.add(old_dir)
+                    other_dirs.add(old_dir)
+                if parent_path:
+                    other_dirs.add(parent_path)
+                continue
+            if fid not in path_cache and len(path_cache) >= PATH_CACHE_MAX:
+                path_cache.popitem(last=False)
+            path_cache[fid] = path
+            # Everything 式逐条记账：文件名层直接收下这一个路径，不等整目录重列
+            name_recorded = False
+            if name_changed is not None:
+                name_recorded = name_changed(path) is True
+            if handler.is_content_path(path):
+                if fid not in known_cache and len(known_cache) >= FILE_CACHE_MAX:
+                    known_cache.popitem(last=False)
+                known_cache[fid] = path
+                if reason & (_RENAME_OLD | _RENAME_NEW):
+                    old_dir = self._dir_path(vol, old_parent) if old_parent else None
+                    if previous and os.path.normcase(previous) != os.path.normcase(path):
+                        handler.on_moved(FileMovedEvent(previous, path))
+                    elif old_dir:
+                        check_dirs.add(old_dir)
+                        arrivals.append((path, fid, old_dir))
+                    else:
+                        handler.on_created(FileCreatedEvent(path))
+                elif accept_content is not None:
+                    accept_content(path)
+                elif reason & _CREATE:
+                    handler.on_created(FileCreatedEvent(path))
+                else:
+                    handler.on_modified(FileModifiedEvent(path))
+            else:
+                known_cache.pop(fid, None)  # Confirmed non-content destination.
+                # The hot layer already refreshes this exact file's size/mtime.
+                # Ordinary log writes do not change directory membership, so
+                # avoid rebuilding the entire overlay for the same hot paths.
+                # Missing/failed callbacks and every structural reason retain
+                # directory reconciliation as before.
+                if not (pure_data and name_recorded):
+                    other_dirs.add(os.path.dirname(path))
+                if reason & _RENAME_OLD:
                     old_dir = self._dir_path(vol, old_parent) if old_parent else None
                     if old_dir:
-                        check_dirs.add(old_dir)
                         other_dirs.add(old_dir)
-                    if parent_path:
-                        other_dirs.add(parent_path)
-                    continue
-                if fid not in path_cache and len(path_cache) >= PATH_CACHE_MAX:
-                    path_cache.popitem(last=False)
-                path_cache[fid] = path
-                # Everything 式逐条记账：文件名层直接收下这一个路径，不等整目录重列
-                name_recorded = False
-                if name_changed is not None:
-                    name_recorded = name_changed(path) is True
-                if handler.is_content_path(path):
-                    if fid not in known_cache and len(known_cache) >= FILE_CACHE_MAX:
-                        known_cache.popitem(last=False)
-                    known_cache[fid] = path
-                    if reason & (_RENAME_OLD | _RENAME_NEW):
-                        old_dir = self._dir_path(vol, old_parent) if old_parent else None
-                        if previous and os.path.normcase(previous) != os.path.normcase(path):
-                            handler.on_moved(FileMovedEvent(previous, path))
-                        elif old_dir:
-                            check_dirs.add(old_dir)
-                            arrivals.append((path, fid, old_dir))
-                        else:
-                            handler.on_created(FileCreatedEvent(path))
-                    elif accept_content is not None:
-                        accept_content(path)
-                    elif reason & _CREATE:
-                        handler.on_created(FileCreatedEvent(path))
-                    else:
-                        handler.on_modified(FileModifiedEvent(path))
-                else:
-                    known_cache.pop(fid, None)  # Confirmed non-content destination.
-                    # The hot layer already refreshes this exact file's size/mtime.
-                    # Ordinary log writes do not change directory membership, so
-                    # avoid rebuilding the entire overlay for the same hot paths.
-                    # Missing/failed callbacks and every structural reason retain
-                    # directory reconciliation as before.
-                    if not (pure_data and name_recorded):
-                        other_dirs.add(os.path.dirname(path))
-                    if reason & _RENAME_OLD:
-                        old_dir = self._dir_path(vol, old_parent) if old_parent else None
-                        if old_dir:
-                            other_dirs.add(old_dir)
-            work = []
-            first_pass = False
-            for directory, items in deferred.items():
-                changed = self._churn_listing_changes(vol, directory)
-                if changed is None:
-                    work.extend(items)     # 退回逐个反查（原语义）
-                    continue
-                vol.churn_saved += len(items)
-                for path in changed:
-                    if name_changed(path) is not True:
-                        other_dirs.add(directory)
-                if changed:
-                    other_dirs.add(directory)
-            deferred = {}
         for directory in other_dirs:
             handler.other_dir_changed(directory)
         if check_dirs or arrivals:
             self._reconcile_dirs(check_dirs, arrivals)
-
-    def _churn_listing_changes(self, vol: _Volume, directory: str) -> list[str] | None:
-        """列一次高频变动目录，返回比上次新出现或大小/时间变了的普通文件路径。
-
-        返回 None 表示这一批要退回逐个反查：第一次列（没有上次可比）、目录太大、
-        列不出来，或列表里有内容文件（PPT 等，此后本次运行该目录不再走列表）。
-        """
-        handler = self._handler
-        key = os.path.normcase(directory)
-        previous = vol.listings.get(key)
-        current: dict[str, tuple[int, int]] = {}
-        try:
-            with os.scandir(directory) as it:
-                for entry in it:
-                    if len(current) >= CHURN_LIST_MAX:
-                        vol.block_churn(key)
-                        return None
-                    if entry.is_dir(follow_symlinks=False):
-                        continue
-                    if handler.is_content_path(entry.path):
-                        vol.block_churn(key)
-                        return None
-                    st = entry.stat(follow_symlinks=False)
-                    current[entry.name] = (st.st_size, st.st_mtime_ns)
-        except OSError:
-            vol.listings.pop(key, None)
-            return None
-        vol.churn_listed += 1
-        vol.listings[key] = current
-        vol.listings.move_to_end(key)
-        while len(vol.listings) > CHURN_LISTINGS_MAX:
-            vol.listings.popitem(last=False)
-        if previous is None:
-            return None
-        changed = []
-        for name, value in current.items():
-            if previous.get(name) != value:
-                path = os.path.join(directory, name)
-                if not handler.skip_path(path):
-                    changed.append(path)
-        return changed
 
     def _reconcile_dirs(self, dirs: set[str], arrivals: list[tuple[str, int, str]]) -> None:
         """对账：这些目录里，索引已知但已经不在了的文件 = 被删除或被挪走。"""
