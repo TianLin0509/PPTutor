@@ -3703,6 +3703,11 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 pass
         self._recent_cache = None
+        # 3.5) 整窗极光底图缓存（只为窗口可见时局部重绘服务）
+        central = self.centralWidget()
+        release_bg = getattr(central, "release_cache", None)
+        if callable(release_bg):
+            release_bg()
         # 4) Python 垃圾与 C 运行库空闲堆。搜索线程是在自己线程里异步关映射的，
         #    马上 collect 会赶在它之前；收两次：现在一次、等它放完再一次。
         self._collect_garbage()
@@ -4521,6 +4526,17 @@ class MainWindow(QMainWindow):
         self._inventory_reconcile_inflight = False
         if task in self._bg_tasks:
             self._bg_tasks.remove(task)
+        self._schedule_standby_reslim()
+
+    def _schedule_standby_reslim(self) -> None:
+        """待机中跑完一轮后台大活（增量层对账、全盘扫描）后再瘦身一次：这些活会把
+        名称索引映射重新打开、在堆里留下大块临时对象，原来只在刚进托盘时瘦身一次，
+        之后的上涨一直留到下次唤起（2026-12-09 实测待机 10 分钟私有内存 +14 MB）。"""
+        if self._closing or not self._tray_standby:
+            return
+        timer = getattr(self, "_standby_slim_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(self._STANDBY_SLIM_DELAY_MS)
 
     def _purge_inventory_rows_sync(self, conn_path: str) -> int:
         own = db.connect(conn_path)
@@ -8919,6 +8935,7 @@ class MainWindow(QMainWindow):
         self._index_last_summary = dict(summary or {})
         self._remember_name_index_result(summary)
         self._invalidate_name_store()
+        self._schedule_standby_reslim()
         if self._welcome is not None:
             self._welcome.finish_index(summary)
         self._index_status_cache = None

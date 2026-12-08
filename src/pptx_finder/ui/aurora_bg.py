@@ -53,6 +53,12 @@ class AuroraCentral(QWidget):
         self._cache: QPixmap | None = None
         self._cache_key: tuple | None = None
 
+    def release_cache(self) -> None:
+        """托盘待机瘦身：放掉整窗底图（2560×1440 约 15 MB，4K 缩放可达 30 MB+）。
+        下次显示时首帧重画一次（约 20 ms），之后照旧只拷脏区。"""
+        self._cache = None
+        self._cache_key = None
+
     def _tok(self) -> dict:
         # 主窗 _tok 始终存在（__init__ 先于 _build_ui 赋值）；防御性兜底空 dict。
         return getattr(self._win, "_tok", {}) or {}
