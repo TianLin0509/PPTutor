@@ -3621,8 +3621,10 @@ class MainWindow(QMainWindow):
                 # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
                 # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
                 timer.start()
-        if self._hot_names.unpublished_count() or self._hot_write_timer.isActive():
-            # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引
+        if len(self._hot_names) or self._hot_write_timer.isActive():
+            # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引。
+            # 热层非空就补一次：待机期间落盘沿用了旧值，这次按前台口径全量核实，
+            # 把待机里被删走/挪走的旧条目从热层文件撤下（2026-12-09 评审 P3-1）。
             self._hot_write_timer.setInterval(self._STANDBY_WAKE_HOT_WRITE_MS)
             self._hot_write_timer.start()
         if self._index_all_files_enabled:
