@@ -3610,6 +3610,9 @@ class MainWindow(QMainWindow):
         if not self._tray_standby:
             return
         self._tray_standby = False
+        # 托盘唤起也让变更流水账马上追平一轮（以前只有热键 / Ctrl+L 才追）：
+        # 待机期间流水账可以放慢读，唤起这一刻把刚存的文件立刻收进来。
+        self._wake_change_feed()
         timer = getattr(self, "_inventory_reconcile_timer", None)
         if timer is not None:
             timer.setInterval(self._INVENTORY_RECONCILE_INTERVAL_MS)
@@ -3618,8 +3621,10 @@ class MainWindow(QMainWindow):
                 # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
                 # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
                 timer.start()
-        if self._hot_names.unpublished_count() or self._hot_write_timer.isActive():
-            # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引
+        if len(self._hot_names) or self._hot_write_timer.isActive():
+            # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引。
+            # 热层非空就补一次：待机期间落盘沿用了旧值，这次按前台口径全量核实，
+            # 把待机里被删走/挪走的旧条目从热层文件撤下（2026-12-09 评审 P3-1）。
             self._hot_write_timer.setInterval(self._STANDBY_WAKE_HOT_WRITE_MS)
             self._hot_write_timer.start()
         if self._index_all_files_enabled:
@@ -3700,6 +3705,11 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 pass
         self._recent_cache = None
+        # 3.5) 整窗极光底图缓存（只为窗口可见时局部重绘服务）
+        central = self.centralWidget()
+        release_bg = getattr(central, "release_cache", None)
+        if callable(release_bg):
+            release_bg()
         # 4) Python 垃圾与 C 运行库空闲堆。搜索线程是在自己线程里异步关映射的，
         #    马上 collect 会赶在它之前；收两次：现在一次、等它放完再一次。
         self._collect_garbage()
@@ -4194,7 +4204,11 @@ class MainWindow(QMainWindow):
             return
         self._hot_write_inflight = True
         self._hot_write_again = False
-        snap = self._hot_names.snapshot()
+        write_snapshot = getattr(self._hot_names, "write_snapshot", None)
+        # 托盘待机：上次落盘后没再变过的条目沿用旧值、不再逐条 stat（热层可达几万条）；
+        # 前台照旧全量 stat，删掉的文件几秒内就从结果里消失。唤起后那次补落盘也走前台口径。
+        snap = (write_snapshot(reuse=bool(self._tray_standby)) if callable(write_snapshot)
+                else self._hot_names.snapshot())
         self._hot_write_snapshot = snap
         if self._tray_standby:
             self._standby_stats["hot_writes"] += 1
@@ -4514,6 +4528,17 @@ class MainWindow(QMainWindow):
         self._inventory_reconcile_inflight = False
         if task in self._bg_tasks:
             self._bg_tasks.remove(task)
+        self._schedule_standby_reslim()
+
+    def _schedule_standby_reslim(self) -> None:
+        """待机中跑完一轮后台大活（增量层对账、全盘扫描）后再瘦身一次：这些活会把
+        名称索引映射重新打开、在堆里留下大块临时对象，原来只在刚进托盘时瘦身一次，
+        之后的上涨一直留到下次唤起（2026-12-09 实测待机 10 分钟私有内存 +14 MB）。"""
+        if self._closing or not self._tray_standby:
+            return
+        timer = getattr(self, "_standby_slim_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(self._STANDBY_SLIM_DELAY_MS)
 
     def _purge_inventory_rows_sync(self, conn_path: str) -> int:
         own = db.connect(conn_path)
@@ -8912,6 +8937,7 @@ class MainWindow(QMainWindow):
         self._index_last_summary = dict(summary or {})
         self._remember_name_index_result(summary)
         self._invalidate_name_store()
+        self._schedule_standby_reslim()
         if self._welcome is not None:
             self._welcome.finish_index(summary)
         self._index_status_cache = None

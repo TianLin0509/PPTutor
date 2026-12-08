@@ -42,6 +42,10 @@ log = logging.getLogger(__name__)
 POLL_SEC = 3.0
 #: 单轮最多连读几块（每块 256 KB，约 4000 条）。读不完留到下一轮，后台线程不能霸占 GIL。
 MAX_CHUNKS_PER_POLL = 64
+#: 一次先读多少块再统一处理（用于收集「本批已删除」的编号）。不能一口气读满 64 块：
+#: 启动时补读离线期间的积压会让 Python 一次持有几十万条记录，堆涨上去就不还了
+#: （2026-12-09 实测私有内存 +80 MB）。8 块约 2 MB 原始数据。
+CHUNKS_PER_BATCH = 8
 SAVE_STATE_SEC = 30.0
 DIR_CACHE_MAX = 20_000
 FILE_CACHE_MAX = 20_000
@@ -181,7 +185,7 @@ class _Volume:
     __slots__ = (
         "journal", "root", "journal_id", "cursor", "dirs", "files", "paths", "pending_moves",
         "pending_dir_moves", "records", "losses", "caught_up_at", "safe_cursor", "history",
-        "vault_revision",
+        "vault_revision", "gone", "lookups", "lookups_skipped",
     )
 
     def __init__(self, journal: usn.VolumeJournal, root: str) -> None:
@@ -205,6 +209,19 @@ class _Volume:
         self.losses = 0
         self.caught_up_at = 0.0
         self.vault_revision = version_vault_revision()
+        # 本轮已读到的块里出现过「删除」的编号（文件和目录）。处理这些块时它们已经被删了，
+        # 按编号反查路径必然失败：直接当作查不到，省掉一次 OpenFileById。NTFS 文件编号带
+        # 序列号，删掉的编号不会复活，所以结果与真去反查完全一致。只在本轮内有效。
+        self.gone: frozenset[int] = frozenset()
+        self.lookups = 0            # 实际反查次数（诊断用）
+        self.lookups_skipped = 0    # 因已删除而省掉的反查（诊断用）
+
+    def path_for(self, fid: int) -> str | None:
+        if fid in self.gone:
+            self.lookups_skipped += 1
+            return None
+        self.lookups += 1
+        return self.journal.path_for(fid)
 
 
 class UsnFeed:
@@ -343,11 +360,48 @@ class UsnFeed:
         if info.next_usn == vol.cursor:
             vol.caught_up_at = time.time()
             return
-        for _ in range(MAX_CHUNKS_PER_POLL):
-            next_usn, records = journal.read(vol.cursor, vol.journal_id)
-            if next_usn == vol.cursor:
-                vol.caught_up_at = time.time()
-                return
+        # 先把本轮额度内的块全部读出来（只是 DeviceIoControl，64 块约几十毫秒），
+        # 收集其中被删除的编号，再逐块处理：建完即删的临时目录/文件不再逐个反查。
+        # 2026-12-09 本机实测：USN 线程 10 分钟反查 29.4 万次，17.1 万次查的是已删除的目录。
+        caught_up = False
+        chunks_left = MAX_CHUNKS_PER_POLL
+        while chunks_left > 0 and not caught_up and not self._stop.is_set():
+            batch: list[tuple[int, list[usn.Record]]] = []
+            cursor = vol.cursor
+            read_error: BaseException | None = None
+            try:
+                for _ in range(min(CHUNKS_PER_BATCH, chunks_left)):
+                    next_usn, records = journal.read(cursor, vol.journal_id)
+                    if next_usn == cursor:
+                        caught_up = True
+                        break
+                    batch.append((next_usn, records))
+                    cursor = next_usn
+                    if self._stop.is_set():
+                        break
+            except (usn.UsnContinuityLost, OSError) as exc:
+                # 与原来逐块读逐块处理一致：出错前已读到的块照常处理，再交给上层断档/退化逻辑
+                read_error = exc
+            chunks_left -= max(1, len(batch))
+            vol.gone = frozenset(rec[FID] for _next, records in batch for rec in records
+                                 if rec[REASON] & _DELETE)
+            try:
+                self._process_batch(vol, batch)
+            finally:
+                vol.gone = frozenset()
+            del batch
+            if read_error is not None:
+                raise read_error
+        if caught_up:
+            vol.caught_up_at = time.time()
+            return
+        if self._stop.is_set():
+            return
+        # 读满额度还没追平：下一轮马上接着读，别等满一个周期
+        self._wake.set()
+
+    def _process_batch(self, vol: _Volume, batch) -> None:
+        for next_usn, records in batch:
             self._process(vol, records)
             vol.cursor = next_usn
             history = vol.history
@@ -363,8 +417,6 @@ class UsnFeed:
             if not records:
                 # 整块记录都被原因筛掉了：位置前进但没内容，继续读
                 continue
-        # 读满额度还没追平：下一轮马上接着读，别等满一个周期
-        self._wake.set()
 
     # ---------------------------------------------------------------- 断档与退化
     def _note_gap(self, vol: _Volume, reason: str) -> None:
@@ -424,7 +476,7 @@ class UsnFeed:
         try:
             path = cache[dir_id]
         except KeyError:
-            path = vol.journal.path_for(dir_id)
+            path = vol.path_for(dir_id)
             if len(cache) >= DIR_CACHE_MAX:
                 cache.popitem(last=False)
             cache[dir_id] = path
@@ -484,7 +536,11 @@ class UsnFeed:
                     check_dirs.add(parent_path)
                     other_dirs.add(parent_path)
                 known = known_cache.pop(fid, None)
-                path_cache.pop(fid, None)
+                gone_path = path_cache.pop(fid, None)
+                if gone_path is not None and name_changed is not None:
+                    # 最近见过的文件被删：让文件名热层下次落盘时重新核实它（会发现已不存在
+                    # 并撤下），不必等目录对账。热层待机落盘沿用旧值后，这是删除的快通道。
+                    name_changed(gone_path)
                 if known is not None:
                     check_dirs.add(os.path.dirname(known))
                 continue
@@ -495,6 +551,14 @@ class UsnFeed:
                     vol.pending_moves.clear()
                 continue
             previous = known_cache.get(fid)
+            if (parent_path is None and previous is None
+                    and (not old_parent or self._dir_path(vol, old_parent) is None)):
+                # 新旧父目录都被排除（或已不存在）：改名发生在看不见的地方之间，比如
+                # git 对象库、%TEMP% 里「写临时文件再改名」。反查出的路径必然被跳过、
+                # 处理结果与原来一致，省掉一次 OpenFileById。2026-12-09 回放本机 C 盘
+                # 32 MB 流水账：文件反查 5735 → 822 次。不是内容文件身份（previous 为空）才走这条。
+                path_cache.pop(fid, None)
+                continue
             cached_path = path_cache.get(fid)
             # DATA_* does not change a name. Reusing the same file/parent pair
             # avoids OpenFileById + GetFinalPathNameByHandle on every poll while
@@ -507,7 +571,7 @@ class UsnFeed:
                     == os.path.normcase(parent_path)):
                 path = cached_path
             if path is None:
-                path = vol.journal.path_for(fid)
+                path = vol.path_for(fid)
                 # Failed lookup cannot be reused for DATA handling, but its old
                 # content identity can still pair a later successful rename.
                 path_cache.pop(fid, None)

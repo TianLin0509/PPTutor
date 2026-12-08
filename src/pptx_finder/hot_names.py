@@ -28,12 +28,26 @@ from .path_policy import IndexPathPolicy, is_temporary_file
 HOT_MAX_ENTRIES = 50_000
 
 
+REUSE_FOUND = 1
+REUSE_MISSING = 2
+
+
 class HotNames:
     """主线程使用：note() 必须 O(1)。"""
 
     def __init__(self, max_entries: int = HOT_MAX_ENTRIES) -> None:
         # key -> (path, seq, published_on_disk, memory_overlay_pending)
         self._items: OrderedDict[str, tuple[str, int, bool, bool]] = OrderedDict()
+        # 「内存热层待推送」的键，按最近记账顺序排列（与 _items 中 mem_pending=True 的条目
+        # 一一对应）。主线程每 0.3 秒一批都要问待推送数量和路径：原来每次把最多 5 万条
+        # 整个过一遍，2026-12-09 真机剖析占主线程约 10% 采样；单独维护后降为 O(待推送数)。
+        self._pending: OrderedDict[str, None] = OrderedDict()
+        # 键 -> 上次确认落盘时的记账序号。之后没再被记账（序号没变）的条目，下一次落盘
+        # 直接沿用上一份 HOT 文件里的大小/时间，不再逐条 stat：待机态热层能涨到几万条，
+        # 原来每次落盘都整份 stat 一遍（2026-12-09 真机剖析占后台约 2% 核）。
+        # 值为 (序号, 上次是否找到)。上次落盘时已确认不存在、之后没再记账的条目，
+        # 下次落盘直接按「不存在」处理（Agent 的临时文件建完即删，这类条目很多）。
+        self._written_seq: dict[str, tuple[int, bool]] = {}
         self._seq = 0
         self._max = max(1, int(max_entries))
         self.evicted = 0
@@ -54,8 +68,11 @@ class HotNames:
         if key in self._items:
             self._items.move_to_end(key)
         self._items[key] = (path, self._seq, published, mem_pending)
+        self._sync_pending(key, mem_pending, move_to_end=True)
         while len(self._items) > self._max:
-            self._items.popitem(last=False)
+            old_key, _old = self._items.popitem(last=False)
+            self._pending.pop(old_key, None)
+            self._written_seq.pop(old_key, None)
             self.evicted += 1
         return not published
 
@@ -63,12 +80,18 @@ class HotNames:
         """Acknowledge names only after a successful background publication."""
         missing = set(missing)
         retry = False
-        for key, path, seq in snapshot:
+        for item in snapshot:
+            key, path, seq = item[0], item[1], item[2]
             current = self._items.get(key)
             if current is not None and current[0] == path:
                 published = key not in missing
                 still_pending = current[3] if current[1] != seq else False
                 self._items[key] = (current[0], current[1], published, still_pending)
+                self._sync_pending(key, still_pending)
+                if current[1] == seq:
+                    self._written_seq[key] = (seq, published)
+                else:
+                    self._written_seq.pop(key, None)
                 retry = retry or (not published and current[1] != seq)
         return retry
 
@@ -76,12 +99,43 @@ class HotNames:
         """(归一化键, 路径, 记账序号)。交给后台线程，不共享可变状态。"""
         return tuple((k, p, s) for k, (p, s, _published, _mem) in self._items.items())
 
+    def write_snapshot(self, *, reuse: bool = True) -> tuple[tuple[str, str, int, int], ...]:
+        """落盘用快照：(键, 路径, 序号, 沿用方式)。
+
+        沿用方式：0 = 重新 stat；REUSE_FOUND = 沿用上次落盘的大小/时间；
+        REUSE_MISSING = 上次已确认不存在。只有上次落盘后没再记账（序号没变）的条目才沿用。
+        reuse=False 时全部重新 stat（前台节拍用它：删掉的文件几秒内就从热层消失）。
+        """
+        if not reuse:
+            return tuple((k, p, s, 0)
+                         for k, (p, s, _published, _mem) in self._items.items())
+        written = self._written_seq
+        out = []
+        for k, (p, s, _published, _mem) in self._items.items():
+            last = written.get(k)
+            mode = 0
+            if last is not None and last[0] == s:
+                mode = REUSE_FOUND if last[1] else REUSE_MISSING
+            out.append((k, p, s, mode))
+        return tuple(out)
+
+    def _sync_pending(self, key: str, pending: bool, *, move_to_end: bool = False) -> None:
+        if pending:
+            if key in self._pending:
+                if move_to_end:
+                    self._pending.move_to_end(key)
+            else:
+                self._pending[key] = None
+        else:
+            self._pending.pop(key, None)
+
     def unpublished_paths(self) -> tuple[str, ...]:
         """尚未确认落盘（或并入增量层）的路径快照，随淘汰/清空自动同步不残留。"""
-        return tuple(p for p, _s, _pub, mem_pending in self._items.values() if mem_pending)
+        items = self._items
+        return tuple(items[k][0] for k in self._pending)
 
     def unpublished_count(self) -> int:
-        return sum(1 for _p, _s, _pub, mem_pending in self._items.values() if mem_pending)
+        return len(self._pending)
 
     def drop_folded(self, folded) -> int:
         """增量层已收下的条目从热层撤掉；期间又被改过的（序号变了）保留。"""
@@ -90,11 +144,15 @@ class HotNames:
             cur = self._items.get(key)
             if cur is not None and cur[1] == seq:
                 del self._items[key]
+                self._pending.pop(key, None)
+                self._written_seq.pop(key, None)
                 removed += 1
         return removed
 
     def clear(self) -> None:
         self._items.clear()
+        self._pending.clear()
+        self._written_seq.clear()
 
     def restore_from_disk(self, *, index_roots=None) -> int:
         """启动时接上上次没来得及并入增量层的热层条目，否则第一次重写会把它们覆盖掉。"""
@@ -138,31 +196,50 @@ class HotWriteResult:
 
 
 def refresh_hot_layer(snapshot) -> HotWriteResult:
-    """Stat the snapshot, publishing only when the searchable values change."""
-    entries = []
-    missing = []
-    for key, path, _seq in snapshot:
-        try:
-            entry = stat_entry(path)
-        except StatUnavailable:
-            entry = (path, 0, 0.0, False)
-        if entry is not None:
-            p, size, mtime, is_dir = entry
-            entries.append((p, size, int(mtime), is_dir))
-        else:
-            missing.append(key)
+    """Stat the snapshot, publishing only when the searchable values change.
+
+    快照条目可以是 (键, 路径, 序号) 或带第 4 项「可沿用」的 (键, 路径, 序号, reuse)。
+    reuse 为真且上一份 HOT 文件里有同一路径时，直接沿用其大小/时间，不再 stat。
+    """
     store = namestore.open_store(namestore.HOT)
-    if store is not None:
-        try:
-            if store.count == len(entries):
-                previous = {entry[0]: entry[2:]
-                            for entry in (store.entry(i) for i in range(store.count))}
-                if (all(previous.pop(p, None) == (size, mtime, is_dir)
-                        for p, size, mtime, is_dir in entries) and not previous):
-                    return HotWriteResult(len(entries), False, tuple(missing))
-        finally:
+    previous = None
+    try:
+        if store is not None:
+            previous = {entry[0]: entry[2:]
+                        for entry in (store.entry(i) for i in range(store.count))}
+        entries = []
+        missing = []
+        for item in snapshot:
+            key, path = item[0], item[1]
+            reuse = item[3] if len(item) > 3 else 0
+            entry = None
+            if reuse == REUSE_MISSING:
+                missing.append(key)
+                continue
+            if reuse and previous is not None:
+                old = previous.get(path)
+                if old is not None:
+                    size, mtime, is_dir = old
+                    entries.append((path, size, mtime, is_dir))
+                    continue
+            try:
+                entry = stat_entry(path)
+            except StatUnavailable:
+                entry = (path, 0, 0.0, False)
+            if entry is not None:
+                p, size, mtime, is_dir = entry
+                entries.append((p, size, int(mtime), is_dir))
+            else:
+                missing.append(key)
+        if previous is not None and store.count == len(entries):
+            remaining = dict(previous)
+            if (all(remaining.pop(p, None) == (size, mtime, is_dir)
+                    for p, size, mtime, is_dir in entries) and not remaining):
+                return HotWriteResult(len(entries), False, tuple(missing))
+    finally:
+        if store is not None:
             store.close()
-    elif not entries:
+    if store is None and not entries:
         return HotWriteResult(0, False, tuple(missing))
     builder = namestore.NameStoreBuilder()
     try:
