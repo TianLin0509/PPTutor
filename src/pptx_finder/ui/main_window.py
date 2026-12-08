@@ -3610,6 +3610,9 @@ class MainWindow(QMainWindow):
         if not self._tray_standby:
             return
         self._tray_standby = False
+        # 托盘唤起也让变更流水账马上追平一轮（以前只有热键 / Ctrl+L 才追）：
+        # 待机期间流水账可以放慢读，唤起这一刻把刚存的文件立刻收进来。
+        self._wake_change_feed()
         timer = getattr(self, "_inventory_reconcile_timer", None)
         if timer is not None:
             timer.setInterval(self._INVENTORY_RECONCILE_INTERVAL_MS)
@@ -4194,7 +4197,11 @@ class MainWindow(QMainWindow):
             return
         self._hot_write_inflight = True
         self._hot_write_again = False
-        snap = self._hot_names.snapshot()
+        write_snapshot = getattr(self._hot_names, "write_snapshot", None)
+        # 托盘待机：上次落盘后没再变过的条目沿用旧值、不再逐条 stat（热层可达几万条）；
+        # 前台照旧全量 stat，删掉的文件几秒内就从结果里消失。唤起后那次补落盘也走前台口径。
+        snap = (write_snapshot(reuse=bool(self._tray_standby)) if callable(write_snapshot)
+                else self._hot_names.snapshot())
         self._hot_write_snapshot = snap
         if self._tray_standby:
             self._standby_stats["hot_writes"] += 1
