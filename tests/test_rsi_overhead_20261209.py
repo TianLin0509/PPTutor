@@ -199,3 +199,71 @@ def test_delete_of_recent_path_notifies_name_layer(churn):
     c.changed.clear()
     c.feed._process_files(c.vol, {7: [usn.USN_REASON_FILE_DELETE, 1, 0]})
     assert c.changed == [str(f)]
+
+
+# ---------------------------------------------------------------- 本轮已删除编号免反查
+class BatchJournal:
+    """两块记录：第一块在临时目录 10 里建文件 11；第二块删掉文件 11 和目录 10。"""
+
+    def __init__(self, fail_second=False):
+        D = usn.FILE_ATTRIBUTE_DIRECTORY
+        self.chunks = [
+            (200, [(10, 1, 101, 0, usn.USN_REASON_FILE_CREATE, D),
+                   (11, 10, 102, 0, usn.USN_REASON_FILE_CREATE, 0),
+                   (12, 1, 103, 0, usn.USN_REASON_FILE_CREATE, 0)]),
+            (300, [(11, 10, 201, 0, usn.USN_REASON_FILE_DELETE, 0),
+                   (10, 1, 202, 0, usn.USN_REASON_FILE_DELETE, D)]),
+        ]
+        self.fail_second = fail_second
+        self.calls = Counter()
+        self.paths = {1: "C:/work", 12: "C:/work/keep.txt"}
+
+    def query(self):
+        return usn.JournalInfo(7, 0, 300, 1 << 20)
+
+    def read(self, start, journal_id):
+        for i, (nxt, recs) in enumerate(self.chunks):
+            prev = 100 if i == 0 else self.chunks[i - 1][0]
+            if start == prev:
+                if i == 1 and self.fail_second:
+                    raise usn.UsnContinuityLost("boom")
+                return nxt, list(recs)
+        return start, []
+
+    def path_for(self, fid):
+        self.calls[fid] += 1
+        return self.paths.get(fid)
+
+
+def _batch_feed(tmp_path, journal):
+    changed = []
+    handler = SimpleNamespace(
+        skip_directory=lambda path: False, skip_path=lambda path: False,
+        is_content_path=lambda path: path.endswith(".pptx"),
+        name_changed=lambda p: changed.append(p) or True,
+        other_dir_changed=lambda d: None,
+        on_created=lambda e: None, on_modified=lambda e: None,
+        on_moved=lambda e: None, on_deleted=lambda e: None,
+    )
+    feed = module.UsnFeed(handler, [], state_path=str(tmp_path / "state.json"))
+    vol = module._Volume(journal, "C:/")
+    vol.journal_id, vol.cursor = 7, 100
+    return feed, vol, changed
+
+
+def test_ids_deleted_later_in_same_poll_are_never_looked_up(tmp_path):
+    journal = BatchJournal()
+    feed, vol, changed = _batch_feed(tmp_path, journal)
+    feed._poll(vol)
+    assert journal.calls[10] == 0 and journal.calls[11] == 0
+    assert vol.lookups_skipped >= 1 and vol.cursor == 300
+    assert changed == ["C:/work/keep.txt"]           # 活着的新文件照常进热层
+    assert vol.gone == frozenset()
+
+
+def test_read_error_mid_poll_still_processes_earlier_chunks(tmp_path):
+    journal = BatchJournal(fail_second=True)
+    feed, vol, changed = _batch_feed(tmp_path, journal)
+    with pytest.raises(usn.UsnContinuityLost):
+        feed._poll(vol)
+    assert vol.cursor == 200 and changed == ["C:/work/keep.txt"]
