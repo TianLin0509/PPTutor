@@ -42,6 +42,10 @@ log = logging.getLogger(__name__)
 POLL_SEC = 3.0
 #: 单轮最多连读几块（每块 256 KB，约 4000 条）。读不完留到下一轮，后台线程不能霸占 GIL。
 MAX_CHUNKS_PER_POLL = 64
+#: 一次先读多少块再统一处理（用于收集「本批已删除」的编号）。不能一口气读满 64 块：
+#: 启动时补读离线期间的积压会让 Python 一次持有几十万条记录，堆涨上去就不还了
+#: （2026-12-09 实测私有内存 +80 MB）。8 块约 2 MB 原始数据。
+CHUNKS_PER_BATCH = 8
 SAVE_STATE_SEC = 30.0
 DIR_CACHE_MAX = 20_000
 FILE_CACHE_MAX = 20_000
@@ -359,31 +363,35 @@ class UsnFeed:
         # 先把本轮额度内的块全部读出来（只是 DeviceIoControl，64 块约几十毫秒），
         # 收集其中被删除的编号，再逐块处理：建完即删的临时目录/文件不再逐个反查。
         # 2026-12-09 本机实测：USN 线程 10 分钟反查 29.4 万次，17.1 万次查的是已删除的目录。
-        batch: list[tuple[int, list[usn.Record]]] = []
-        cursor = vol.cursor
         caught_up = False
-        read_error: BaseException | None = None
-        try:
-            for _ in range(MAX_CHUNKS_PER_POLL):
-                next_usn, records = journal.read(cursor, vol.journal_id)
-                if next_usn == cursor:
-                    caught_up = True
-                    break
-                batch.append((next_usn, records))
-                cursor = next_usn
-                if self._stop.is_set():
-                    break
-        except (usn.UsnContinuityLost, OSError) as exc:
-            # 与原来逐块读逐块处理一致：出错前已读到的块照常处理，再交给上层断档/退化逻辑
-            read_error = exc
-        vol.gone = frozenset(rec[FID] for _next, records in batch for rec in records
-                             if rec[REASON] & _DELETE)
-        try:
-            self._process_batch(vol, batch)
-        finally:
-            vol.gone = frozenset()
-        if read_error is not None:
-            raise read_error
+        chunks_left = MAX_CHUNKS_PER_POLL
+        while chunks_left > 0 and not caught_up and not self._stop.is_set():
+            batch: list[tuple[int, list[usn.Record]]] = []
+            cursor = vol.cursor
+            read_error: BaseException | None = None
+            try:
+                for _ in range(min(CHUNKS_PER_BATCH, chunks_left)):
+                    next_usn, records = journal.read(cursor, vol.journal_id)
+                    if next_usn == cursor:
+                        caught_up = True
+                        break
+                    batch.append((next_usn, records))
+                    cursor = next_usn
+                    if self._stop.is_set():
+                        break
+            except (usn.UsnContinuityLost, OSError) as exc:
+                # 与原来逐块读逐块处理一致：出错前已读到的块照常处理，再交给上层断档/退化逻辑
+                read_error = exc
+            chunks_left -= max(1, len(batch))
+            vol.gone = frozenset(rec[FID] for _next, records in batch for rec in records
+                                 if rec[REASON] & _DELETE)
+            try:
+                self._process_batch(vol, batch)
+            finally:
+                vol.gone = frozenset()
+            del batch
+            if read_error is not None:
+                raise read_error
         if caught_up:
             vol.caught_up_at = time.time()
             return
