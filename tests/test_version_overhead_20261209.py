@@ -92,11 +92,11 @@ def test_unchanged_save_skips_parsing(tmp_path, monkeypatch):
 def test_part_hash_cache_never_applies_to_another_file(tmp_path):
     a = _deck(tmp_path, "a.pptx", body="甲")
     b = _deck(tmp_path, "b.pptx", body="乙")
-    vault.file_hash(str(a))
-    assert vault._recall_part_hashes(str(a))
-    assert vault._recall_part_hashes(str(b)) is None
-    _edit(a, "甲", "甲乙丙")                       # 同一路径内容变了：大小/时间变 → 作废
-    assert vault._recall_part_hashes(str(a)) is None
+    with vault.stable_snapshot_source(str(a)) as stable_a:
+        vault.file_hash(stable_a)
+        assert vault._recall_part_hashes(stable_a)
+        assert vault._recall_part_hashes(str(b)) is None
+        assert vault._recall_part_hashes(str(a)) is None     # 原文件本身也不复用
 
 
 def test_fast_verify_rejects_missing_object_and_wrong_hash(tmp_path):
@@ -183,3 +183,132 @@ def test_new_objects_flush_in_parallel_and_failures_fall_back_to_full(tmp_path, 
     vid2 = vault.snapshot(conn, str(deck2))
     assert vid2 and vault.manifest_for(vault.doc_id_for(str(deck2)), vid2)["mode"] == "full"
     conn.close()
+
+
+# ---------------------------------------------------------------- 评审 P1 回归（Antigravity 2026-12-09）
+def _snapshot_edit_and_restore(tmp_path, conn, deck, tamper):
+    assert vault.snapshot(conn, str(deck))
+    did = vault.doc_id_for(str(deck))
+    tamper(did)
+    _edit(deck, "算力", "算力再改")
+    vid = vault.snapshot(conn, str(deck))
+    mode = vault.manifest_for(did, vid)["mode"]
+    out = tmp_path / f"restored-{vid}.pptx"
+    assert vault.rebuild_to(did, vid, str(out)), f"mode={mode} 的新版本恢复不出来"
+    return mode
+
+
+def test_p1_1_corrupt_raw_object_is_not_vouched_for_by_packed_copy(tmp_path):
+    deck = _deck(tmp_path)
+    conn = store.connect(vault.db_path())
+    store.init_db(conn)
+
+    def tamper(did):
+        # 让某个共享 xml 零件的「原始件」坏掉，同时池里还有它完好的压缩件
+        objects = vault._global_objects_dir()
+        packed = next(p for p in objects.iterdir() if p.name.endswith(vault._OBJECT_Z_SUFFIX))
+        raw = objects / packed.name[: -len(vault._OBJECT_Z_SUFFIX)]
+        raw.write_bytes(b"corrupt")
+        vault._VERIFIED_OBJECT_PATHS.clear()
+
+    _snapshot_edit_and_restore(tmp_path, conn, deck, tamper)
+    conn.close()
+
+
+def test_p1_2_object_corrupted_in_place_after_verification_is_caught(tmp_path):
+    deck = _deck(tmp_path, blob=os.urandom(8192))
+    conn = store.connect(vault.db_path())
+    store.init_db(conn)
+
+    def tamper(did):
+        manifest = vault.manifest_for(did, store.latest_version(conn, did)["version_id"])
+        media = vault._object_path(did, manifest["parts"]["ppt/media/image1.png"])
+        size = media.stat().st_size
+        media.write_bytes(b"\0" * size)          # 原地清零，大小不变；缓存不清
+
+    _snapshot_edit_and_restore(tmp_path, conn, deck, tamper)
+    conn.close()
+
+
+def test_p1_3_duplicate_part_names_fall_back_to_full(tmp_path):
+    deck = _deck(tmp_path)
+    with zipfile.ZipFile(deck, "a") as z:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            z.writestr("docProps/dup.xml", "<a/>")
+            z.writestr("docProps/dup.xml", "<b/>")
+    conn = store.connect(vault.db_path())
+    store.init_db(conn)
+    vid = vault.snapshot(conn, str(deck))
+    did = vault.doc_id_for(str(deck))
+    assert vault.manifest_for(did, vid)["mode"] == "full"
+    assert vault.audit_repository(conn, deep=False)["ok"]
+    conn.close()
+
+
+def test_p1_4_failed_quick_audit_is_not_throttled_and_survives_restart(tmp_path):
+    deck = _deck(tmp_path, blob=os.urandom(4096))
+    mgr = VersionManager(index_roots=[str(deck.parent)])
+    try:
+        vid = mgr.snapshot_now(str(deck), notify=False)
+        mgr.run_vault_maintenance()                          # 第一次：通过并开始节流
+        assert mgr._vault_maintenance_result["audit"]["ok"]
+        did = vault.doc_id_for(str(deck))
+        media = vault._object_path(did, vault.manifest_for(did, vid)["parts"]["ppt/media/image1.png"])
+        media.unlink()
+        vault._VERIFIED_OBJECT_PATHS.clear()
+        mgr._vault_quick_audit_interval_sec = 0
+        mgr.run_vault_maintenance()                          # 查出问题
+        assert not mgr._vault_maintenance_result["audit"]["ok"]
+        mgr._vault_quick_audit_interval_sec = 24 * 3600
+        mgr.run_vault_maintenance()                          # 有隔离版本：不节流，继续复检
+        assert not mgr._vault_maintenance_result["audit"].get("skipped")
+    finally:
+        mgr.stop()
+    mgr2 = VersionManager(index_roots=[str(deck.parent)])    # 模拟重启
+    try:
+        mgr2.run_vault_maintenance()
+        assert not mgr2._vault_maintenance_result["audit"].get("skipped")
+        assert not mgr2._vault_maintenance_result["audit"]["ok"]
+    finally:
+        mgr2.stop()
+
+
+def test_p1_4_healthy_skip_after_restart_reports_last_verdict(tmp_path):
+    deck = _deck(tmp_path)
+    mgr = VersionManager(index_roots=[str(deck.parent)])
+    try:
+        mgr.snapshot_now(str(deck), notify=False)
+        mgr.run_vault_maintenance()
+    finally:
+        mgr.stop()
+    mgr2 = VersionManager(index_roots=[str(deck.parent)])
+    try:
+        mgr2.run_vault_maintenance()
+        audit = mgr2._vault_maintenance_result["audit"]
+        assert audit.get("skipped") and audit.get("ok") and audit.get("versions_checked", 1)
+    finally:
+        mgr2.stop()
+
+
+def test_p1_5_same_size_settings_writes_never_return_stale_values(tmp_path):
+    a, b = str(tmp_path / "vaultA"), str(tmp_path / "vaultB")
+    try:
+        for _ in range(30):
+            config.set_version_vault_dir(a)
+            assert config.get_version_vault_dir() == a and vault.vault_dir() == tmp_path / "vaultA"
+            config.set_version_vault_dir(b)
+            assert config.get_version_vault_dir() == b and vault.vault_dir() == tmp_path / "vaultB"
+    finally:
+        config.set_version_vault_dir("")
+
+
+def test_p2_1_part_hashes_are_only_reused_for_stable_copies(tmp_path):
+    deck = _deck(tmp_path, body="甲")
+    vault.file_hash(str(deck))                      # 直接对用户文件算：不记
+    assert vault._recall_part_hashes(str(deck)) is None
+    with vault.stable_snapshot_source(str(deck)) as stable:
+        vault.file_hash(stable)
+        assert vault._recall_part_hashes(stable)
+    assert vault._recall_part_hashes(stable) is None

@@ -227,15 +227,29 @@ def _read_ui_settings_file(path: Path) -> dict | None:
 #: ui.json 解析结果缓存：(路径, 大小, 修改时间 ns) -> dict。版本库每存一个对象都要问一次
 #: 「版本库在哪」（=读一次 ui.json）：2026-12-09 实测一份 1430 个零件的新稿留底读了
 #: 5051 次、约 1 s。文件一被改写（大小或时间变了）就重新读；返回副本，调用方随便改。
-_UI_SETTINGS_CACHE: tuple[tuple[str, int, int], dict] | None = None
+_UI_SETTINGS_CACHE: tuple[tuple, dict] | None = None
+#: 本进程每写一次 ui.json 就加一（2026-12-09 评审：NTFS 上连续两次等长写入可能落在同一个
+#: 修改时间节拍上，光看大小+时间会读到旧设置）。键里再带文件编号，原子替换必然变。
+_UI_SETTINGS_GENERATION = 0
 
 
-def _ui_settings_cache_key(path) -> tuple[str, int, int] | None:
+def ui_settings_generation() -> int:
+    return _UI_SETTINGS_GENERATION
+
+
+def _invalidate_ui_settings_cache() -> None:
+    global _UI_SETTINGS_CACHE, _UI_SETTINGS_GENERATION
+    _UI_SETTINGS_GENERATION += 1
+    _UI_SETTINGS_CACHE = None
+
+
+def _ui_settings_cache_key(path) -> tuple | None:
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (str(path), int(st.st_size), int(st.st_mtime_ns))
+    return (str(path), int(st.st_size), int(st.st_mtime_ns),
+            int(getattr(st, "st_ino", 0) or 0), _UI_SETTINGS_GENERATION)
 
 
 def load_ui_settings() -> dict:
@@ -265,6 +279,7 @@ def load_ui_settings() -> dict:
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     """tmp + fsync + os.replace：要么是完整的旧内容，要么是完整的新内容。"""
+    _invalidate_ui_settings_cache()
     payload = json.dumps(data, ensure_ascii=False)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -279,7 +294,6 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         except OSError:
             pass
         raise
-
 
 def update_ui_settings(**changes) -> None:
     """合并写 ui.json：保留未涉及的键（改主题不清掉热键，反之亦然）。"""

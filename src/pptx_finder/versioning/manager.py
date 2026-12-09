@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 import shutil
@@ -1716,21 +1717,37 @@ class VersionManager:
                 last_audit = float(last_audit_raw or 0)
             except (TypeError, ValueError):
                 last_audit = 0.0
+            with self._lock:
+                # 库里还有被隔离的版本就每次都体检（不节流），直到它们恢复健康
+                unhealthy = int(self._conn.execute(
+                    "SELECT COUNT(*) FROM versions WHERE COALESCE(health,'ok')<>'ok'"
+                ).fetchone()[0])
+                saved_audit_raw = store.get_meta(self._conn, "vault_quick_audit_last_result", "")
+            try:
+                saved_audit = json.loads(saved_audit_raw) if saved_audit_raw else None
+            except ValueError:
+                saved_audit = None
             audit_due = (
                 heavy_due
+                or unhealthy > 0
+                or not isinstance(saved_audit, dict)
                 or self._vault_quick_audit_interval_sec <= 0
                 or now - last_audit >= self._vault_quick_audit_interval_sec
             )
             if audit_due:
                 audit = self.audit_repository(deep=False)
-                if not audit.get("error"):
+                if audit.get("ok"):
+                    # 只有体检通过才开始节流；查出问题下次启动继续复检
+                    summary = {k: v for k, v in audit.items()
+                               if isinstance(v, (bool, int, float, str))}
                     with self._lock:
                         store.set_meta(self._conn, "vault_quick_audit_last_success", str(now))
+                        store.set_meta(self._conn, "vault_quick_audit_last_result",
+                                       json.dumps(summary, ensure_ascii=False))
                         self._conn.commit()
             else:
-                # 沿用上次体检结论（诊断行不要把「今天已体检过」显示成体检失败）
-                previous_audit = (getattr(self, "_vault_maintenance_result", None) or {}).get("audit")
-                audit = dict(previous_audit or {})
+                # 沿用上次（已持久化的）通过结论：诊断行照常显示 ok 与版本数，只标注本次跳过
+                audit = dict(saved_audit)
                 audit.update(skipped=True, reason="interval", last_success=last_audit)
 
             # 锁外先把两件慢的只读活干完（原本它们都在锁内，生产库上合计约 10 秒，

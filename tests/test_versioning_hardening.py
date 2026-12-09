@@ -125,16 +125,21 @@ def test_unchanged_save_repairs_latest_version_with_missing_object(tmp_path):
 
 # ---------- 内存：模块级缓存必须有上限 ----------
 
-def test_verified_object_cache_is_bounded(monkeypatch):
-    """对象池有几万个文件（生产实测 48,775），这张表不设上限就是常驻内存只增不减。"""
+def test_verified_object_cache_is_bounded(monkeypatch, tmp_path):
+    """对象池有几万个文件（生产实测 48,775），这张表不设上限就是常驻内存只增不减。
+
+    2026-12-09 起缓存连同文件签名一起记，命中要求文件仍在且未被改动，所以这里用真文件。
+    """
     monkeypatch.setattr(vault, "_VERIFIED_OBJECT_CAP", 32)
     vault._VERIFIED_OBJECT_PATHS.clear()
     for i in range(500):
-        vault._verified_mark(f"C:/vault/_objects/{i:016x}")
+        obj = tmp_path / f"{i:016x}"
+        obj.write_bytes(b"x")
+        vault._verified_mark(str(obj))
     assert len(vault._VERIFIED_OBJECT_PATHS) == 32
     # LRU 语义：最近标记的还在，最老的已被淘汰
-    assert vault._verified_hit("C:/vault/_objects/00000000000001f3")
-    assert not vault._verified_hit("C:/vault/_objects/0000000000000000")
+    assert vault._verified_hit(str(tmp_path / "00000000000001f3"))
+    assert not vault._verified_hit(str(tmp_path / "0000000000000000"))
     vault._VERIFIED_OBJECT_PATHS.clear()
 
 
