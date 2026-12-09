@@ -8229,17 +8229,47 @@ class MainWindow(QMainWindow):
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
         task.start()
 
+    #: 全文索引映射全表核对的最长间隔。每次全表核对要把两张 FTS 表的内容表读一遍
+    #: （真库 350–500 MB 读盘）；启动时同步的快速核对 + 写入触发器已覆盖日常漂移，
+    #: 全表核对只在换版本后和每周一次兜底（2026-12-09 Antigravity 审计 Top2）。
+    _FTS_FULL_VERIFY_MAX_AGE_SEC = 7 * 24 * 3600
+    _META_FTS_FULL_VERIFY = "fts_full_verify_last"
+
+    def _fts_full_verify_due(self) -> bool:
+        try:
+            raw = db.meta_value(self._conn, self._META_FTS_FULL_VERIFY, "")
+        except Exception:  # noqa: BLE001 读不到就照常核对
+            return True
+        version, _sep, stamp = raw.partition("@")
+        try:
+            last = float(stamp)
+        except ValueError:
+            return True
+        return version != __version__ or not (0 <= time.time() - last < self._FTS_FULL_VERIFY_MAX_AGE_SEC)
+
+    def _note_fts_full_verified(self, payload) -> None:
+        if payload is None or self._closing:
+            return   # 核对抛错（BackgroundTask 交回 None）：下次启动再核
+        try:
+            db.set_meta(self._conn, self._META_FTS_FULL_VERIFY, f"{__version__}@{time.time():.0f}")
+            self._conn.commit()
+        except Exception:  # noqa: BLE001 记账失败只意味着下次多核一次
+            _log.debug("record fts full verify failed", exc_info=True)
+
     def _schedule_background_fts_verify(self) -> None:
         if self._closing:
             return
         conn_path = _sqlite_file_path(self._conn)
         if not conn_path:
             return
+        if not self._fts_full_verify_due():
+            return
         task = BackgroundTask(
-            lambda conn_path=conn_path: db.verify_fts_maps_full(conn_path),
+            lambda conn_path=conn_path: ("repaired" if db.verify_fts_maps_full(conn_path) else "ok"),
             "background-fts-map-verify",
         )
         self._bg_tasks.append(task)
+        task.done.connect(self._note_fts_full_verified)
         task.finished.connect(
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None
         )

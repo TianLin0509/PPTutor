@@ -218,9 +218,14 @@ class IndexWorker(QThread):
                     log.warning("compute_groups failed: %s", e)
             if should_maintain:
                 try:
-                    maintenance = db.maintain(conn)
+                    changes = update_count + int(summary.get("deleted", 0) or 0)
+                    full_optimize = db.fts_optimize_due(conn, changes)
+                    maintenance = db.maintain(conn, optimize=full_optimize)
                     if maintenance.get("error"):
                         log.warning("db maintenance incomplete: %s", maintenance["error"])
+                    elif full_optimize:
+                        db.set_meta(conn, db.META_FTS_OPTIMIZE_LAST, f"{time.time():.0f}")
+                        conn.commit()
                 except Exception as e:  # noqa: BLE001
                     log.warning("db maintenance failed: %s", e)
             # 完成信号必须排在所有写事务/维护之后。旧顺序会让 GUI 收到“完成”后

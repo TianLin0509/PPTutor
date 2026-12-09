@@ -436,6 +436,7 @@ class SearchWorker(QThread):
                         if self._release_conn_requested:
                             # 托盘闲置瘦身：只读连接连同页缓存一起还掉，下次搜索再懒开
                             self._release_conn_requested = False
+                            namestore.release_directory_lookup()
                             if own_conn is not None:
                                 own_conn.close()
                                 if conn is own_conn:
