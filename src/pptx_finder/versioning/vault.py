@@ -295,6 +295,10 @@ def _existing_object(objects: Path, object_hash: str) -> bool:
     升级前存下的原始件必须原地复用，绝不能被重写成压缩件——
     「存量零件一个不动」这条承诺就落在这里。
     """
+    batch = _PARALLEL_INSTALLS.get()
+    if batch is not None and (object_hash in batch.pending
+                              or object_hash + _OBJECT_Z_SUFFIX in batch.pending):
+        return True   # 本次留底里刚写过、正在刷盘的同一内容（同一稿子里重复的零件）
     return any(
         _object_is_valid(objects / name, object_hash)
         for name in (object_hash, object_hash + _OBJECT_Z_SUFFIX)
@@ -314,8 +318,99 @@ def _pack(data: bytes) -> bytes | None:
     return blob
 
 
+class _ParallelInstalls:
+    """一次留底里新写入的小对象：刷盘 + 原子改名并行做，退出前全部等齐。
+
+    一份新稿常有上千个 xml 零件，原来逐个「写 → fsync → 改名」串行，真机上一次 fsync
+    约 10 ms，1430 个零件的稿子首次留底光刷盘就 13 s（2026-12-09 实测）。刷盘本身会释放
+    GIL，多个文件并行刷能让磁盘队列合并。保证不变：每个对象仍是「完整写入并刷盘后才改名
+    成正式文件名」，本次留底的 manifest 要等这里全部完成（含失败即抛出）后才写。
+    """
+
+    _WORKERS = 8
+
+    def __init__(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._pool = ThreadPoolExecutor(max_workers=self._WORKERS,
+                                        thread_name_prefix="PptDoctor-VaultFsync")
+        self._jobs: list = []
+        self.pending: set[str] = set()     # 已提交、尚未改名的正式文件名
+
+    def submit(self, tmp: str, dest: Path, size: int) -> None:
+        previous_size = _object_size_before_install(dest)
+        self.pending.add(dest.name)
+        future = self._pool.submit(_fsync_and_replace, tmp, dest)
+        self._jobs.append((future, dest, previous_size, size))
+
+    def finish(self) -> None:
+        error: BaseException | None = None
+        jobs, self._jobs = self._jobs, []
+        try:
+            for future, dest, previous_size, size in jobs:
+                try:
+                    future.result()
+                except BaseException as exc:  # noqa: BLE001 全部等完再抛第一个
+                    error = error or exc
+                    continue
+                _note_object_install(previous_size, size)
+                _verified_mark(str(dest))
+        finally:
+            self._pool.shutdown(wait=True)
+            self.pending.clear()
+        if error is not None:
+            raise error
+
+
+_PARALLEL_INSTALLS: ContextVar = ContextVar("vault_parallel_installs", default=None)
+
+
+def _fsync_and_replace(tmp: str, dest: Path) -> None:
+    try:
+        with open(tmp, "rb+") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def _parallel_installs():
+    batch = _ParallelInstalls()
+    token = _PARALLEL_INSTALLS.set(batch)
+    try:
+        yield batch
+        batch.finish()
+    except BaseException:
+        try:
+            batch.finish()
+        except BaseException:  # noqa: BLE001 原异常优先
+            pass
+        raise
+    finally:
+        _PARALLEL_INSTALLS.reset(token)
+
+
 def _write_object_atomic(objects: Path, filename: str, data: bytes) -> None:
     """崩溃安全地落一个已内容寻址的小对象：临时文件 → fsync → 原子改名。"""
+    batch = _PARALLEL_INSTALLS.get()
+    if batch is not None:
+        fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        batch.submit(tmp, objects / filename, len(data))
+        return
     fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
     try:
         with os.fdopen(fd, "wb") as out:
@@ -793,7 +888,7 @@ def _dedup_store(doc_id: str, path: str) -> tuple[list[str], dict[str, str]]:
     parts: dict[str, str] = {}
     known = _recall_part_hashes(path) or {}
     objects = _global_objects_dir() if known else None
-    with zipfile.ZipFile(ext_path(path)) as zf:
+    with _parallel_installs(), zipfile.ZipFile(ext_path(path)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
