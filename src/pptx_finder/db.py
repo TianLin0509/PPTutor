@@ -944,7 +944,7 @@ def fts_optimize_due(conn: sqlite3.Connection, changes: int, *, now: float | Non
     except (TypeError, ValueError, sqlite3.DatabaseError):
         return True
     now = time.time() if now is None else now
-    return not (0 <= now - last < FTS_OPTIMIZE_MAX_AGE_SEC)
+    return not (-1 <= now - last < FTS_OPTIMIZE_MAX_AGE_SEC)   # 整秒记账，留 1 秒误差
 
 
 def maintain(

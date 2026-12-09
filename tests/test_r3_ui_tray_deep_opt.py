@@ -454,6 +454,8 @@ def test_reconcile_yields_after_recent_user_input(qtbot, tmp_path, monkeypatch):
         assert win._inventory_reconcile_inflight
         qtbot.waitUntil(lambda: not win._inventory_reconcile_inflight, timeout=5000)
     finally:
+        win._debounce.stop()        # 按键启动的搜索防抖不能在库关掉后才触发
+        win.close()
         conn.close()
 
 

@@ -224,7 +224,7 @@ class IndexWorker(QThread):
                     if maintenance.get("error"):
                         log.warning("db maintenance incomplete: %s", maintenance["error"])
                     elif full_optimize:
-                        db.set_meta(conn, db.META_FTS_OPTIMIZE_LAST, f"{time.time():.0f}")
+                        db.set_meta(conn, db.META_FTS_OPTIMIZE_LAST, str(int(time.time())))
                         conn.commit()
                 except Exception as e:  # noqa: BLE001
                     log.warning("db maintenance failed: %s", e)

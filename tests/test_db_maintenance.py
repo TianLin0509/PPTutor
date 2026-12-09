@@ -115,7 +115,7 @@ def test_light_maintenance_merges_instead_of_optimizing(tmp_path):
     light = _db.maintain(conn, optimize=False)
     assert light["fts_optimized"] == 0 and light.get("fts_merged") == 2 and not light["error"]
     assert _db.fts_optimize_due(conn, 0)                       # 从没 optimize 过
-    _db.set_meta(conn, _db.META_FTS_OPTIMIZE_LAST, f"{_time.time():.0f}")
+    _db.set_meta(conn, _db.META_FTS_OPTIMIZE_LAST, str(int(_time.time())))
     assert not _db.fts_optimize_due(conn, 10)
     assert _db.fts_optimize_due(conn, _db.FTS_OPTIMIZE_MIN_CHANGES)
     assert _db.fts_optimize_due(conn, 0, now=_time.time() + _db.FTS_OPTIMIZE_MAX_AGE_SEC + 1)

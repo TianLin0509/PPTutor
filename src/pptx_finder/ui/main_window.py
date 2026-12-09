@@ -3621,6 +3621,8 @@ class MainWindow(QMainWindow):
                 # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
                 # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
                 timer.start()
+        if not self._hot_write_timer.isActive():
+            self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)   # 待机设的长间隔不残留
         if len(self._hot_names) or self._hot_write_timer.isActive():
             # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引。
             # 热层非空就补一次：待机期间落盘沿用了旧值，这次按前台口径全量核实，
@@ -8245,13 +8247,14 @@ class MainWindow(QMainWindow):
             last = float(stamp)
         except ValueError:
             return True
-        return version != __version__ or not (0 <= time.time() - last < self._FTS_FULL_VERIFY_MAX_AGE_SEC)
+        # 下界留 1 秒：记账是整秒，读回时允许这点误差；更早的「未来时间」才算时钟回拨
+        return version != __version__ or not (-1 <= time.time() - last < self._FTS_FULL_VERIFY_MAX_AGE_SEC)
 
     def _note_fts_full_verified(self, payload) -> None:
         if payload is None or self._closing:
             return   # 核对抛错（BackgroundTask 交回 None）：下次启动再核
         try:
-            db.set_meta(self._conn, self._META_FTS_FULL_VERIFY, f"{__version__}@{time.time():.0f}")
+            db.set_meta(self._conn, self._META_FTS_FULL_VERIFY, f"{__version__}@{int(time.time())}")
             self._conn.commit()
         except Exception:  # noqa: BLE001 记账失败只意味着下次多核一次
             _log.debug("record fts full verify failed", exc_info=True)

@@ -275,17 +275,17 @@ def test_r4_delete_only_touches_names_still_in_hot_layer():
     from pptx_finder.hot_names import HotNames
 
     hot = HotNames()
-    assert hot.note_deleted("C:\old\folded.txt") == (False, False)   # 不在热层：忽略
+    assert hot.note_deleted(r"C:\old\folded.txt") == (False, False)   # 不在热层：忽略
     assert len(hot) == 0 and hot.unpublished_count() == 0
 
-    hot.note("C:\new\fresh.txt")                                     # 没落过盘 → 直接摘掉
-    assert hot.note_deleted("C:\new\fresh.txt") == (True, False)
+    hot.note(r"C:\new\fresh.txt")                                     # 没落过盘 → 直接摘掉
+    assert hot.note_deleted(r"C:\new\fresh.txt") == (True, False)
     assert len(hot) == 0 and hot.unpublished_count() == 0
 
-    hot.note("C:\new\on_disk.txt")                                   # 已落盘 → 复核但不进待推送
+    hot.note(r"C:\new\on_disk.txt")                                   # 已落盘 → 复核但不进待推送
     hot.mark_written(hot.snapshot())
     seq_before = hot.snapshot()[0][2]
-    assert hot.note_deleted("C:\new\on_disk.txt") == (False, True)
+    assert hot.note_deleted(r"C:\new\on_disk.txt") == (False, True)
     assert hot.unpublished_count() == 0
     (key, _path, seq, reuse), = hot.write_snapshot(reuse=True)
     assert seq > seq_before and reuse == 0                             # 下次落盘重新 stat

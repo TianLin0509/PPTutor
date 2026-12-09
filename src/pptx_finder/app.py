@@ -26,6 +26,7 @@ except Exception:  # noqa: BLE001
 
 from .config import (
     enabled_index_exts,
+    ext_path,
     get_autostart,
     get_document_search_enabled,
     get_hotkey,
@@ -558,7 +559,7 @@ class _FeatureRuntime:
         gone, back = [], []
         for path in deleted.values():
             try:
-                (back if os.path.lexists(path) else gone).append(path)
+                (back if os.path.lexists(ext_path(path)) else gone).append(path)
             except (OSError, ValueError):
                 back.append(path)
         if back and callable(emit):

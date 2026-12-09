@@ -1335,7 +1335,12 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
                     object_hash = str(raw_hash)
                     referenced.add(object_hash)
                     object_versions.setdefault(object_hash, set()).add(version_id)
-                    if object_hash not in shared:
+                    if object_hash in shared and not _object_size_plausible(
+                            shared[object_hash], object_hash):
+                        # 被截成 0 字节等：快检就隔离，不必等深度体检（评审 P2）
+                        missing_objects.add(object_hash)
+                        version_missing.append(object_hash)
+                    elif object_hash not in shared:
                         legacy = root / doc_id / "objects" / object_hash
                         if legacy.is_file():
                             object_paths.setdefault(object_hash, legacy)
