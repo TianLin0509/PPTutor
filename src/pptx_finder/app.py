@@ -517,7 +517,11 @@ class _FeatureRuntime:
             if self._stop_requested.is_set():
                 return
             key = os.path.normcase(path)
-            self._names_pending.pop(key, None)
+            if key in self._names_pending:
+                # 同一批里已经报过「改过」：以改过为准（落盘时会重新 stat，真删了自然撤下）。
+                # 流水账按文件编号首次出现的顺序派发，不是按发生时间：Office 安全保存里
+                # 「新文件改名就位」常排在「旧备份删除（缓存里还记着原路径）」前面（评审 P1）
+                return
             if key in self._names_deleted or len(self._names_deleted) < self._NAMES_PENDING_MAX:
                 self._names_deleted[key] = path   # 超限就丢：热层落盘与目录对账照样会撤下
             if self._names_thread is None:
@@ -549,7 +553,16 @@ class _FeatureRuntime:
         emit = getattr(self._bridge, "emit_names_changed", None)
         if batch and callable(emit):
             emit(batch)
-        gone = list(deleted.values())
+        # 发出前在本（批处理）线程核实一次：路径上现在有文件的（改名替换、删后重建）
+        # 绝不当删除处理，交给普通「改过」通道
+        gone, back = [], []
+        for path in deleted.values():
+            try:
+                (back if os.path.lexists(path) else gone).append(path)
+            except (OSError, ValueError):
+                back.append(path)
+        if back and callable(emit):
+            emit(back)
         emit_gone = getattr(self._bridge, "emit_names_deleted", None)
         if gone and callable(emit_gone):
             emit_gone(gone)

@@ -291,7 +291,9 @@ def test_r4_delete_only_touches_names_still_in_hot_layer():
     assert seq > seq_before and reuse == 0                             # 下次落盘重新 stat
 
 
-def test_r4_last_event_wins_within_a_batch():
+def test_r4_real_journal_order_never_drops_existing_file(tmp_path):
+    """真实流水账派发顺序（评审 P1）：改名就位的 changed(P) 在前、旧备份删除的
+    deleted(P) 在后。P 仍存在，绝不能当删除发出去。"""
     from pptx_finder import app as app_mod
 
     changed, deleted = [], []
@@ -317,12 +319,23 @@ def test_r4_last_event_wins_within_a_batch():
     runtime = app_mod._FeatureRuntime(_Win(), _Manager(), _Bridge())
     runtime._names_thread = object()
     try:
-        deck = "C:\Docs\汇报.pptx"
-        runtime._on_name_deleted(deck)          # PowerPoint 安全保存：先删旧
-        runtime._on_name_changed(deck)          # 再把新文件改名就位
-        runtime._on_name_changed("C:\Docs\tmp.txt")
-        runtime._on_name_deleted("C:\Docs\tmp.txt")
+        deck = tmp_path / "Book1.xlsx"
+        deck.write_bytes(b"x")
+        runtime._on_name_changed(str(deck))      # 新文件改名就位
+        runtime._on_name_deleted(str(deck))      # 旧备份删除，缓存里记的是原路径
         runtime._flush_names()
-        assert changed == [[deck]] and deleted == [["C:\Docs\tmp.txt"]]
+        assert changed == [[str(deck)]] and deleted == []
+
+        # 只报了删除、但路径上其实有文件（删后重建）：改走「改过」通道
+        changed.clear()
+        runtime._on_name_deleted(str(deck))
+        runtime._flush_names()
+        assert changed == [[str(deck)]] and deleted == []
+
+        # 真删了：才发删除
+        gone = tmp_path / "tmp.txt"
+        runtime._on_name_deleted(str(gone))
+        runtime._flush_names()
+        assert deleted == [[str(gone)]]
     finally:
         runtime._names_thread = None
