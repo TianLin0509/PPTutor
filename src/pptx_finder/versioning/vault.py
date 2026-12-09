@@ -1335,9 +1335,10 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
                     object_hash = str(raw_hash)
                     referenced.add(object_hash)
                     object_versions.setdefault(object_hash, set()).add(version_id)
-                    if object_hash in shared and not _object_size_plausible(
+                    if not deep and object_hash in shared and not _object_size_plausible(
                             shared[object_hash], object_hash):
-                        # 被截成 0 字节等：快检就隔离，不必等深度体检（评审 P2）
+                        # 被截成 0 字节等：快检就隔离，不必等深度体检（评审 P2）。
+                        # 深度体检照旧逐个算哈希、按「哈希不符」归类，口径不变
                         missing_objects.add(object_hash)
                         version_missing.append(object_hash)
                     elif object_hash not in shared:
