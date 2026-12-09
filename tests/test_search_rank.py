@@ -1,6 +1,8 @@
 """search 排序：文件名完全匹配优先 + scanner 排除 Temp/临时目录。"""
 from __future__ import annotations
 
+import os
+
 import fixtures_gen as fx
 
 from pptx_finder import db, indexer, scanner, search
@@ -93,16 +95,20 @@ def test_scanner_includes_company_documents_under_appdata_roaming(tmp_path):
 
 def test_scanner_reports_inaccessible_directories_instead_of_silently_skipping(monkeypatch, tmp_path):
     blocked = tmp_path / "blocked"
+    blocked.mkdir()
     seen = []
+    real_scandir = scanner.os.scandir
 
-    def fake_walk(root, topdown=True, onerror=None):
-        error = PermissionError("access denied")
-        error.filename = str(blocked)
-        assert onerror is not None
-        onerror(error)
-        yield str(root), [], []
+    # 2026-12-09 起扫描器自己用 scandir 遍历（为了复用目录项属性），这里改为让被拦目录
+    # 在列目录时抛出无权限，断言照旧：错误交给 scan_error_cb 而不是被静默吞掉。
+    def fake_scandir(path):
+        if os.path.normcase(str(path)) == os.path.normcase(str(blocked)):
+            error = PermissionError("access denied")
+            error.filename = str(blocked)
+            raise error
+        return real_scandir(path)
 
-    monkeypatch.setattr(scanner.os, "walk", fake_walk)
+    monkeypatch.setattr(scanner.os, "scandir", fake_scandir)
 
     list(iter_ppt_files([str(tmp_path)], scan_error_cb=seen.append))
 
