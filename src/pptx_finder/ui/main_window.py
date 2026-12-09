@@ -3621,6 +3621,8 @@ class MainWindow(QMainWindow):
                 # 一轮 20 万条的增量层重写会在后台线程里抢 GIL，实测把唤起首搜拖慢约 0.4 秒。
                 # 新文件由内存热层兜着可搜，目录级变化（删除/整目录改名）晚 15 秒并无可见差别。
                 timer.start()
+        if not self._hot_write_timer.isActive():
+            self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)   # 待机设的长间隔不残留
         if len(self._hot_names) or self._hot_write_timer.isActive():
             # 未落盘的热层同理：内存热层已能搜到，落盘稍后再做，免得唤起首搜撞上换索引。
             # 热层非空就补一次：待机期间落盘沿用了旧值，这次按前台口径全量核实，
@@ -4196,9 +4198,37 @@ class MainWindow(QMainWindow):
             self._hot_write_timer.setInterval(delay)
             self._hot_write_timer.start()
 
+    def note_names_deleted(self, paths) -> None:
+        """流水账确认被删的路径：只处理热层里还记着的，不当新文件记账（R4）。"""
+        if not self._index_all_files_enabled or self._closing:
+            return
+        note_deleted = getattr(self._hot_names, "note_deleted", None)
+        if not callable(note_deleted):
+            return
+        overlay_changed = False
+        recheck = False
+        for path in paths or ():
+            changed, needs_write = note_deleted(str(path))
+            overlay_changed = overlay_changed or changed
+            recheck = recheck or needs_write
+        if overlay_changed:
+            self._push_hot_overlay()          # 搜索线程立刻不再给出它
+        if recheck:
+            delay = self._HOT_METADATA_DEBOUNCE_MS
+            if self._tray_standby:
+                delay = max(delay, self._STANDBY_HOT_WRITE_MS)
+            if (not self._hot_write_timer.isActive()
+                    or self._hot_write_timer.remainingTime() > delay):
+                self._hot_write_timer.setInterval(delay)
+                self._hot_write_timer.start()
+
     def _write_hot_layer(self) -> None:
         if self._closing:
             return
+        if not self._tray_standby and not self._hot_write_timer.isActive():
+            # 定时器触发后把间隔还原成前台值：待机/唤起时设过的长间隔不能残留给之后
+            # 那些只调 start() 的地方（否则前台新文件落盘要等 3 分钟，评审 P3）
+            self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)
         if self._hot_write_inflight:
             self._hot_write_again = True
             return
@@ -8201,17 +8231,48 @@ class MainWindow(QMainWindow):
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
         task.start()
 
+    #: 全文索引映射全表核对的最长间隔。每次全表核对要把两张 FTS 表的内容表读一遍
+    #: （真库 350–500 MB 读盘）；启动时同步的快速核对 + 写入触发器已覆盖日常漂移，
+    #: 全表核对只在换版本后和每周一次兜底（2026-12-09 Antigravity 审计 Top2）。
+    _FTS_FULL_VERIFY_MAX_AGE_SEC = 7 * 24 * 3600
+    _META_FTS_FULL_VERIFY = "fts_full_verify_last"
+
+    def _fts_full_verify_due(self) -> bool:
+        try:
+            raw = db.meta_value(self._conn, self._META_FTS_FULL_VERIFY, "")
+        except Exception:  # noqa: BLE001 读不到就照常核对
+            return True
+        version, _sep, stamp = raw.partition("@")
+        try:
+            last = float(stamp)
+        except ValueError:
+            return True
+        # 下界留 1 秒：记账是整秒，读回时允许这点误差；更早的「未来时间」才算时钟回拨
+        return version != __version__ or not (-1 <= time.time() - last < self._FTS_FULL_VERIFY_MAX_AGE_SEC)
+
+    def _note_fts_full_verified(self, payload) -> None:
+        if payload is None or self._closing:
+            return   # 核对抛错（BackgroundTask 交回 None）：下次启动再核
+        try:
+            db.set_meta(self._conn, self._META_FTS_FULL_VERIFY, f"{__version__}@{int(time.time())}")
+            self._conn.commit()
+        except Exception:  # noqa: BLE001 记账失败只意味着下次多核一次
+            _log.debug("record fts full verify failed", exc_info=True)
+
     def _schedule_background_fts_verify(self) -> None:
         if self._closing:
             return
         conn_path = _sqlite_file_path(self._conn)
         if not conn_path:
             return
+        if not self._fts_full_verify_due():
+            return
         task = BackgroundTask(
-            lambda conn_path=conn_path: db.verify_fts_maps_full(conn_path),
+            lambda conn_path=conn_path: ("repaired" if db.verify_fts_maps_full(conn_path) else "ok"),
             "background-fts-map-verify",
         )
         self._bg_tasks.append(task)
+        task.done.connect(self._note_fts_full_verified)
         task.finished.connect(
             lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None
         )

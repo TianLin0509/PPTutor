@@ -258,10 +258,30 @@ def test_tray_standby_defers_disk_write_but_name_is_searchable_at_once(qtbot, tm
         assert fake.overlay == (str(f),)
         win._hot_write_timer.stop()
         win._write_hot_layer()               # 把「稍后」快进到现在
+        assert win._hot_write_timer.interval() == win._HOT_WRITE_DEBOUNCE_MS   # 长间隔不残留
         qtbot.waitUntil(lambda: namestore.current_data_path(namestore.HOT) is not None
                         and not win._hot_write_inflight, timeout=5000)
         qtbot.waitUntil(lambda: fake.overlay == (), timeout=3000)
         assert win._hot_names.unpublished_paths() == ()
+    finally:
+        win._search_worker = None
+        conn.close()
+
+
+def test_deleted_name_leaves_memory_layer_without_being_recorded_as_new(qtbot, tmp_path, monkeypatch):
+    """R4：流水账报删除时，只撤热层里还记着的条目，不把别的路径当新文件记进来。"""
+    win, conn = _window(qtbot, tmp_path, monkeypatch)
+    fake = _FakeWorker()
+    win._search_worker = fake
+    try:
+        f = tmp_path / "刚建就删.txt"
+        f.write_text("x", encoding="utf-8")
+        win.note_names_changed([str(f)])
+        assert fake.overlay == (str(f),)
+        f.unlink()
+        win.note_names_deleted([str(f), str(tmp_path / "早已并入增量层.txt")])
+        assert fake.overlay == ()
+        assert len(win._hot_names) == 0
     finally:
         win._search_worker = None
         conn.close()
@@ -434,6 +454,8 @@ def test_reconcile_yields_after_recent_user_input(qtbot, tmp_path, monkeypatch):
         assert win._inventory_reconcile_inflight
         qtbot.waitUntil(lambda: not win._inventory_reconcile_inflight, timeout=5000)
     finally:
+        win._debounce.stop()        # 按键启动的搜索防抖不能在库关掉后才触发
+        win.close()
         conn.close()
 
 

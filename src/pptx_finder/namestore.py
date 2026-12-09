@@ -80,6 +80,13 @@ _DIRECTORY_LOOKUP_MIN_RECORDS = 1_000_000
 _DIRECTORY_HASH_MASK = 0xFFFF
 _directory_lookup_lock = threading.Lock()
 _directory_lookup = None
+
+
+def release_directory_lookup() -> None:
+    """托盘待机瘦身：放掉全量层的目录查找表（真库约 21 MB），下次文件夹查询再按需重建。"""
+    global _directory_lookup
+    with _directory_lookup_lock:
+        _directory_lookup = None
 _FUZZY_SCAN_BYTES = 1024 * 1024
 SIZE_CAP = 0xFFFFFFFFFFFFFFFF
 FLAG_DIR = 1 << 0

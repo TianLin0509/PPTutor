@@ -155,6 +155,7 @@ class _Handler(FileSystemEventHandler):
         on_other_dir_changed=None,
         on_name_changed=None,
         on_gap=None,
+        on_name_deleted=None,
     ):
         self._on_saved = on_saved
         self._on_moved = on_moved
@@ -163,6 +164,7 @@ class _Handler(FileSystemEventHandler):
         self._allowed_exts_source = allowed_exts
         self._on_other_dir_changed = on_other_dir_changed
         self._on_name_changed = on_name_changed
+        self._on_name_deleted = on_name_deleted
         self._on_gap = on_gap
         self._policy = IndexPathPolicy(roots or (), exclude_roots=(data_dir(),))
         self._timers: dict[str, _PendingCall] = {}
@@ -233,6 +235,15 @@ class _Handler(FileSystemEventHandler):
             except Exception:  # noqa: BLE001 文件名层是尽力而为，绝不能拖垮 watcher
                 pass
         return False
+
+    def name_deleted(self, path: str) -> None:
+        """流水账确认某个最近见过的文件被删了：只让文件名热层复核它，不当新文件记账。"""
+        cb = self._on_name_deleted
+        if cb is not None:
+            try:
+                cb(path)
+            except Exception:  # noqa: BLE001 文件名层是尽力而为，绝不能拖垮 watcher
+                pass
 
     def accept_content_event(self, path: str) -> None:
         """USN already checked policy, content type and hot-name publication."""
@@ -471,10 +482,11 @@ class VaultWatcher:
 
     def __init__(self, roots, on_saved, on_moved=None, on_content_saved=None, on_removed=None,
                  allowed_exts=None, on_other_dir_changed=None, *, known_rows=None, on_gap=None,
-                 state_path=None, on_name_changed=None):
+                 state_path=None, on_name_changed=None, on_name_deleted=None):
         self._obs = None
         handler = _Handler(on_saved, on_moved, roots, on_content_saved, on_removed,
-                           allowed_exts, on_other_dir_changed, on_name_changed, on_gap)
+                           allowed_exts, on_other_dir_changed, on_name_changed, on_gap,
+                           on_name_deleted)
         self._handler = handler
         self._feed = None
         self._lock = threading.Lock()

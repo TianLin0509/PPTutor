@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 import zipfile
@@ -255,6 +256,72 @@ def _hash_object_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_LOCK_RETRY_DELAYS_SEC = (0.05, 0.15, 0.3)
+#: 内容为空的零件（xxh64 of b""）：合法对象就是 0 字节
+_EMPTY_OBJECT_HASH = "ef46db3751d8e999"
+#: 最小 gzip 流（10 字节头 + 8 字节尾）；比这还短的压缩件必然是坏的
+_MIN_PACKED_BYTES = 18
+
+
+def _replace_with_retry(src: str, dest) -> None:
+    """os.replace；杀软/索引器刚好短暂锁住目标时退避重试，几百毫秒内仍不行才报错。"""
+    for delay in (*_LOCK_RETRY_DELAYS_SEC, None):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _unlink_with_retry(path) -> None:
+    """删除一个库内文件：只读位（旧版 full 兜底件会带上）先清掉，短暂占用退避重试。"""
+    for delay in (*_LOCK_RETRY_DELAYS_SEC, None):
+        try:
+            os.unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _scan_global_objects() -> tuple[dict[str, Path], dict[str, list[Path]]]:
+    """列对象池：(恢复时实际读取的那一份, 每个哈希的全部形态)。
+
+    活跃件与 _object_path 同一优先级（原始件优先于 .z）。原来用 iterdir 建字典，
+    同一哈希两种形态并存时谁后列出谁赢——深度体检可能去验没人读的那份，GC 只删一份。
+    """
+    active: dict[str, Path] = {}
+    forms: dict[str, list[Path]] = {}
+    for path in _global_objects_dir().iterdir():
+        object_hash = _object_hash_of(path)
+        if not object_hash or not path.is_file():
+            continue
+        forms.setdefault(object_hash, []).append(path)
+        if not _is_packed(path) or object_hash not in active:
+            active[object_hash] = path
+    return active, forms
+
+
+def _object_size_plausible(path: Path, object_hash: str) -> bool:
+    """不读内容、只看大小就能判死的坏对象（被截成 0 字节等）。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if _is_packed(path):
+        return size >= _MIN_PACKED_BYTES
+    return size > 0 or object_hash == _EMPTY_OBJECT_HASH
+
+
 def _object_path(doc_id: str, object_hash: str) -> Path:
     """Resolve new global objects first, then the legacy per-document pool.
 
@@ -350,20 +417,35 @@ class _ParallelInstalls:
     """
 
     _WORKERS = 8
+    #: 在途（已交给线程、还没落盘）的对象上限：每个都在内存里拿着一份内容
+    _MAX_IN_FLIGHT = 16
 
     def __init__(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         self._pool = ThreadPoolExecutor(max_workers=self._WORKERS,
                                         thread_name_prefix="PptDoctor-VaultFsync")
+        self._slots = threading.BoundedSemaphore(self._MAX_IN_FLIGHT)
         self._jobs: list = []
         self.pending: set[str] = set()     # 已提交、尚未改名的正式文件名
 
-    def submit(self, tmp: str, dest: Path, size: int) -> None:
+    def submit(self, objects: Path, filename: str, data: bytes) -> None:
+        dest = objects / filename
         previous_size = _object_size_before_install(dest)
-        self.pending.add(dest.name)
-        future = self._pool.submit(_fsync_and_replace, tmp, dest)
-        self._jobs.append((future, dest, previous_size, size))
+        self.pending.add(filename)
+        self._slots.acquire()
+        try:
+            future = self._pool.submit(self._install, objects, dest, data)
+        except BaseException:
+            self._slots.release()
+            raise
+        self._jobs.append((future, dest, previous_size, len(data)))
+
+    def _install(self, objects: Path, dest: Path, data: bytes) -> None:
+        try:
+            _write_fsync_replace(objects, dest, data)
+        finally:
+            self._slots.release()
 
     def finish(self) -> None:
         error: BaseException | None = None
@@ -387,17 +469,26 @@ class _ParallelInstalls:
 _PARALLEL_INSTALLS: ContextVar = ContextVar("vault_parallel_installs", default=None)
 
 
-def _fsync_and_replace(tmp: str, dest: Path) -> None:
+def _write_fsync_replace(objects: Path, dest: Path, data: bytes) -> None:
+    """临时文件 → 写入 → fsync → 关闭 → 原子改名，全程同一个句柄。
+
+    原来写完先关、再由刷盘线程 open("rb+") 重开：杀软在两次打开之间加的只读锁
+    会让重开失败，整版退成 full 还留下 .object-* 暂存（Antigravity 12-09 复现）。
+    """
+    fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
     try:
-        with open(tmp, "rb+") as fh:
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        _replace_with_retry(tmp, dest)
+        tmp = ""
+    finally:
+        if tmp:
+            try:
+                _unlink_with_retry(tmp)
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -421,36 +512,13 @@ def _write_object_atomic(objects: Path, filename: str, data: bytes) -> None:
     """崩溃安全地落一个已内容寻址的小对象：临时文件 → fsync → 原子改名。"""
     batch = _PARALLEL_INSTALLS.get()
     if batch is not None:
-        fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
-        try:
-            with os.fdopen(fd, "wb") as out:
-                out.write(data)
-            batch.submit(tmp, objects / filename, len(data))
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        batch.submit(objects, filename, data)
         return
-    fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
-    try:
-        with os.fdopen(fd, "wb") as out:
-            out.write(data)
-            out.flush()
-            os.fsync(out.fileno())
-        dest = objects / filename
-        previous_size = _object_size_before_install(dest)
-        os.replace(tmp, dest)
-        _note_object_install(previous_size, len(data))
-        tmp = ""
-        _verified_mark(str(dest))
-    finally:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+    dest = objects / filename
+    previous_size = _object_size_before_install(dest)
+    _write_fsync_replace(objects, dest, data)
+    _note_object_install(previous_size, len(data))
+    _verified_mark(str(dest))
 
 
 def _install_small_object(objects: Path, data: bytes, *, packable: bool) -> str:
@@ -688,7 +756,11 @@ def _recovery_structure_available(doc_id: str, version_id: str | None) -> bool:
     manifest = manifest_for(doc_id, version_id)
     mode = manifest.get("mode")
     if mode == "full":
-        return version_file(doc_id, version_id).is_file()
+        full = version_file(doc_id, version_id)
+        try:
+            return full.is_file() and full.stat().st_size > 0
+        except OSError:
+            return False
     if mode != "dedup":
         return False
     names = manifest.get("names")
@@ -703,7 +775,8 @@ def _recovery_structure_available(doc_id: str, version_id: str | None) -> bool:
         object_hash = str(raw_hash)
         if not _OBJECT_HASH_RE.fullmatch(object_hash):
             return False
-        if not _object_path(doc_id, object_hash).is_file():
+        path = _object_path(doc_id, object_hash)
+        if not path.is_file() or not _object_size_plausible(path, object_hash):
             return False
     return True
 
@@ -779,6 +852,43 @@ def _new_vid() -> str:
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
+def _copy_source_shared(src: str, dst: str) -> None:
+    """把用户文件拷成临时副本，拷的过程中不挡 PowerPoint 保存。
+
+    shutil.copyfile 打开源文件时不带 FILE_SHARE_DELETE：大稿拷贝期间 PowerPoint
+    「写临时文件 → 改名覆盖原文件」的安全保存会因为改名失败而报错。这里在 Windows
+    上以「读/写/删除都共享」打开源文件；源文件被改名覆盖时句柄仍读旧内容，前后 stat
+    不一致会被下面的稳定性检查发现并重拷。
+    """
+    if os.name != "nt":
+        shutil.copyfile(src, dst)
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(src, 0x80000000,                    # GENERIC_READ
+                    0x1 | 0x2 | 0x4,                     # SHARE_READ | WRITE | DELETE
+                    None, 3,                             # OPEN_EXISTING
+                    0x80 | 0x08000000,                   # NORMAL | SEQUENTIAL_SCAN
+                    None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        err = ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(err), src, err)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    with os.fdopen(fd, "rb") as fsrc, open(dst, "wb") as fdst:
+        shutil.copyfileobj(fsrc, fdst, 1 << 20)
+
+
 @contextmanager
 def stable_snapshot_source(path: str):
     """Yield one immutable temporary copy of ``path``.
@@ -800,7 +910,7 @@ def stable_snapshot_source(path: str):
         os.close(fd)
         try:
             before = os.stat(ext_path(source))
-            shutil.copyfile(ext_path(source), ext_path(tmp))
+            _copy_source_shared(ext_path(source), ext_path(tmp))
             # 不再 fsync 这份临时副本（2026-12-09）：它只在本次留底期间被读、用完即删，
             # 断电后也会被启动清扫删掉；强制刷盘只会让每次保存多一次整份物理写盘。
             # 需要持久化的（对象、manifest、full 兜底件）各自在落库时刷盘。
@@ -1033,7 +1143,7 @@ def delete_version_artifacts(doc_id: str, version_id: str) -> None:
     """Remove non-shared files owned exclusively by a version DB row."""
     for path in (_manifest_path(doc_id, version_id), version_file(doc_id, version_id)):
         try:
-            path.unlink(missing_ok=True)
+            _unlink_with_retry(path)
         except OSError:
             pass
 
@@ -1075,13 +1185,7 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
     }
     referenced: set[str] = set()
     root = vault_dir()
-    shared_by_hash = {
-        object_hash: path
-        for path, object_hash in (
-            (p, _object_hash_of(p)) for p in _global_objects_dir().iterdir()
-        )
-        if object_hash and path.is_file()
-    }
+    shared_by_hash, shared_forms = _scan_global_objects()
 
     missing_branch_bases = conn.execute(
         """SELECT COUNT(*)
@@ -1153,8 +1257,10 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
                 if p.is_file() and p.name not in referenced
             )
     shared_objects = [
-        path for object_hash, path in shared_by_hash.items()
+        path
+        for object_hash, paths in shared_forms.items()
         if object_hash not in referenced
+        for path in paths
     ]
 
     def remove(paths: list[Path], counter: str) -> None:
@@ -1165,7 +1271,7 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
                 size = 0
             if not dry_run:
                 try:
-                    path.unlink()
+                    _unlink_with_retry(path)
                     _verified_forget(str(path))
                 except OSError:
                     result["errors"] = int(result["errors"]) + 1
@@ -1190,13 +1296,7 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
         "SELECT version_id, doc_id, content_hash FROM versions ORDER BY version_id"
     ).fetchall()
     root = vault_dir()
-    shared = {
-        object_hash: path
-        for path, object_hash in (
-            (p, _object_hash_of(p)) for p in _global_objects_dir().iterdir()
-        )
-        if object_hash and path.is_file()
-    }
+    shared, _forms = _scan_global_objects()
     object_paths = dict(shared)
     referenced: set[str] = set()
     object_versions: dict[str, set[str]] = {}
@@ -1235,7 +1335,13 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
                     object_hash = str(raw_hash)
                     referenced.add(object_hash)
                     object_versions.setdefault(object_hash, set()).add(version_id)
-                    if object_hash not in shared:
+                    if not deep and object_hash in shared and not _object_size_plausible(
+                            shared[object_hash], object_hash):
+                        # 被截成 0 字节等：快检就隔离，不必等深度体检（评审 P2）。
+                        # 深度体检照旧逐个算哈希、按「哈希不符」归类，口径不变
+                        missing_objects.add(object_hash)
+                        version_missing.append(object_hash)
+                    elif object_hash not in shared:
                         legacy = root / doc_id / "objects" / object_hash
                         if legacy.is_file():
                             object_paths.setdefault(object_hash, legacy)
@@ -1519,6 +1625,8 @@ def _snapshot_locked(
         with open(full_path, "rb+") as full_file:
             os.fsync(full_file.fileno())   # 兜底件是唯一一份完整恢复点，落库前刷盘
         shutil.copystat(ext_path(source_path), full_path)
+        # copystat 会把用户文件的只读位一起复制过来，以后清理/删版本就删不掉了
+        os.chmod(full_path, stat.S_IWRITE | stat.S_IREAD)
         names, parts = [], {}
 
     manifest_path = _manifest_path(did, vid)

@@ -495,9 +495,15 @@ class VersionManager:
         # Reclaim empty DB pages and checkpoint WAL before treating DB bytes
         # as fixed overhead. Otherwise a large but mostly empty DB would make
         # us delete healthy history that already fits after safe hygiene.
-        hygiene_before = vault.maintain_db(self._conn)
+        # 只有已经到线时才先做（FTS optimize + 条件 VACUUM + checkpoint）：原来每次启动、
+        # 每次改设置都无条件先跑一遍、收尾再跑一遍，库没超限时两遍都是白做
+        # （2026-12-09 Antigravity 审计 Top3）。
         state = self._measure_storage()
         limit = int(get_vault_max_mb()) * 1024**2
+        hygiene_before = {}
+        if limit and state['saved_bytes'] >= limit:
+            hygiene_before = vault.maintain_db(self._conn)
+            state = self._measure_storage()
         relevant = state['budget_relevant_bytes']
         # DB/WAL and retained migration material now consume capacity too.
         fixed = max(0, state['saved_bytes'] - relevant)
@@ -509,8 +515,10 @@ class VersionManager:
             result = vault.enforce_size_budget(self._conn, max_bytes=budget,
                                               measured_bytes=relevant,
                                               preserve_version_ids=preserve_version_ids)
-        hygiene = vault.maintain_db(self._conn)
-        if result.get('gc') is not None or result['evicted_versions']:
+        evicted_or_collected = result.get('gc') is not None or bool(result.get('evicted_versions'))
+        # 收尾卫生只在真删了版本/回收了对象时才有东西可收
+        hygiene = vault.maintain_db(self._conn) if evicted_or_collected else {}
+        if evicted_or_collected:
             # GC can partly succeed even when it reports an error. Re-read the
             # physical result before reporting capacity or accepting a capture.
             state = self._measure_storage()
@@ -1342,6 +1350,14 @@ class VersionManager:
 
     def _note_restore_error(self, reason: str) -> None:
         self._restore_last_error = str(reason or "")
+        if reason in (vault.REBUILD_ERR_CORRUPT, vault.REBUILD_ERR_MISSING):
+            # 恢复时才发现坏件/缺件：下次启动不按「今天已体检」跳过，立刻复检并隔离
+            try:
+                with self._lock:
+                    store.set_meta(self._conn, "vault_quick_audit_last_success", "0")
+                    self._conn.commit()
+            except Exception:  # noqa: BLE001 记账失败不影响把恢复错误报给用户
+                logging.getLogger(__name__).debug("reset quick-audit throttle failed", exc_info=True)
 
     def export(self, path: str, version_id: str, dest: str) -> bool:
         self._restore_last_error = ""

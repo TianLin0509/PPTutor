@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -179,7 +180,15 @@ def sqlite_safe_text(text: str | None) -> str:
     """Return text SQLite can UTF-8 encode, dropping invalid UTF-16 surrogates."""
     if not text:
         return ""
-    return "".join(ch for ch in str(text) if not 0xD800 <= ord(ch) <= 0xDFFF)
+    text = str(text)
+    if text.isascii():
+        return text                      # 不可能含代理项：免逐字符过滤
+    try:
+        text.encode("utf-8")
+        return text                      # 能编码就没有孤立代理项
+    except UnicodeEncodeError:
+        pass
+    return "".join(ch for ch in text if not 0xD800 <= ord(ch) <= 0xDFFF)
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
@@ -919,6 +928,25 @@ def _wal_bytes(conn: sqlite3.Connection) -> int:
     return 0
 
 
+#: 轻量维护时每张 FTS 表最多合并的叶子页数（约 2 MB 的工作量）
+FTS_LIGHT_MERGE_PAGES = 500
+#: 全量 optimize 的触发条件：一轮里变更的文件数、或距上次全量 optimize 的天数
+FTS_OPTIMIZE_MIN_CHANGES = 5000
+FTS_OPTIMIZE_MAX_AGE_SEC = 30 * 24 * 3600
+META_FTS_OPTIMIZE_LAST = "fts_optimize_last"
+
+
+def fts_optimize_due(conn: sqlite3.Connection, changes: int, *, now: float | None = None) -> bool:
+    if int(changes) >= FTS_OPTIMIZE_MIN_CHANGES:
+        return True
+    try:
+        last = float(meta_value(conn, META_FTS_OPTIMIZE_LAST, "0") or 0)
+    except (TypeError, ValueError, sqlite3.DatabaseError):
+        return True
+    now = time.time() if now is None else now
+    return not (-1 <= now - last < FTS_OPTIMIZE_MAX_AGE_SEC)   # 整秒记账，留 1 秒误差
+
+
 def maintain(
     conn: sqlite3.Connection,
     *,
@@ -926,8 +954,13 @@ def maintain(
     min_free_ratio: float = DEFAULT_VACUUM_MIN_FREE_RATIO,
     floor_bytes: int = DEFAULT_VACUUM_FLOOR_BYTES,
     wal_truncate_bytes: int = WAL_TRUNCATE_BYTES,
+    optimize: bool = True,
 ) -> dict:
     """Run bounded SQLite maintenance after indexing.
+
+    ``optimize=False``：FTS 只做一小步增量合并（'merge', FTS_LIGHT_MERGE_PAGES），不把
+    整个全文索引重写成一段。真库一次 optimize 读 2.6 GB、写 2.3 GB，还常常顺带触发
+    VACUUM；FTS5 写入时自带 automerge，段数本来就有上限，日常扫描后不需要全量重写。
 
     FTS optimize merges segment b-trees and keeps long-running local indexes from
     slowly degrading. A full VACUUM only runs when *both* the absolute and ratio
@@ -953,8 +986,13 @@ def maintain(
     try:
         for table in ("file_names_fts", "pages_fts"):
             try:
-                conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
-                result["fts_optimized"] += 1
+                if optimize:
+                    conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+                    result["fts_optimized"] += 1
+                else:
+                    conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)",
+                                 (FTS_LIGHT_MERGE_PAGES,))
+                    result["fts_merged"] = int(result.get("fts_merged", 0)) + 1
             except sqlite3.DatabaseError as exc:
                 log.debug("fts optimize skipped for %s: %s", table, exc)
         conn.commit()

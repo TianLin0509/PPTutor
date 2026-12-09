@@ -76,6 +76,32 @@ class HotNames:
             self.evicted += 1
         return not published
 
+    def note_deleted(self, path: str) -> tuple[bool, bool]:
+        """流水账报告这个路径被删了。返回 (内存待推送集合变了, 需要落盘复核)。
+
+        只处理热层里还记着的条目：已并入增量层（不在热层）的文件交给目录对账，
+        绝不能当「新文件」重新记一笔——那会挤掉真正的新文件、击穿待机合批
+        （Antigravity 12-09 R4）。没落过盘的直接摘掉；落过盘的推进序号，
+        下次落盘会重新 stat、发现不存在后从 HOT 文件撤下，但不进内存待推送。
+        """
+        if not path:
+            return False, False
+        key = os.path.normcase(path)
+        current = self._items.get(key)
+        if current is None:
+            return False, False
+        was_pending = key in self._pending
+        if not current[2]:
+            del self._items[key]
+            self._pending.pop(key, None)
+            self._written_seq.pop(key, None)
+            return was_pending, False
+        self._seq += 1
+        self._items[key] = (current[0], self._seq, True, False)
+        self._pending.pop(key, None)
+        self._written_seq.pop(key, None)
+        return was_pending, True
+
     def mark_written(self, snapshot, missing=()) -> bool:
         """Acknowledge names only after a successful background publication."""
         missing = set(missing)

@@ -157,14 +157,14 @@ def test_new_objects_flush_in_parallel_and_failures_fall_back_to_full(tmp_path, 
     conn = store.connect(vault.db_path())
     store.init_db(conn)
     threads = set()
-    real = vault._fsync_and_replace
+    real = vault._write_fsync_replace
 
-    def spy(tmp, dest):
+    def spy(objects, dest, data):
         import threading
         threads.add(threading.current_thread().name)
-        return real(tmp, dest)
+        return real(objects, dest, data)
 
-    monkeypatch.setattr(vault, "_fsync_and_replace", spy)
+    monkeypatch.setattr(vault, "_write_fsync_replace", spy)
     vid = vault.snapshot(conn, str(deck))
     assert vid and threads and all(t.startswith("PptDoctor-VaultFsync") for t in threads)
     did = vault.doc_id_for(str(deck))
@@ -175,11 +175,11 @@ def test_new_objects_flush_in_parallel_and_failures_fall_back_to_full(tmp_path, 
     # 刷盘失败：本次不留残缺的 dedup 版本，退回整份 full 兜底
     deck2 = _deck(tmp_path, "e.pptx", body="全新内容一", blob=os.urandom(2048))
 
-    def boom(tmp, dest):
-        real(tmp, dest)
+    def boom(objects, dest, data):
+        real(objects, dest, data)
         raise OSError("disk full")
 
-    monkeypatch.setattr(vault, "_fsync_and_replace", boom)
+    monkeypatch.setattr(vault, "_write_fsync_replace", boom)
     vid2 = vault.snapshot(conn, str(deck2))
     assert vid2 and vault.manifest_for(vault.doc_id_for(str(deck2)), vid2)["mode"] == "full"
     conn.close()

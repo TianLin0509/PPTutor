@@ -66,6 +66,11 @@ def normalize(text: str, *, case_sensitive: bool = False) -> str:
     """
     if not text:
         return ""
+    if text.isascii() and "\x00" not in text:
+        # 纯 ASCII：NFKC 与繁简转换都是恒等，casefold 等于 lower（OpenCC 遇 NUL 会截断，
+        # 含 NUL 的文本照旧走原路径，行为逐字不变）。全盘文件名索引
+        # 绝大多数名字走这里，省掉 OpenCC 一次调用（20 万名 0.9 s → 0.04 s）
+        return text if case_sensitive else text.lower()
     text = unicodedata.normalize("NFKC", text)
     text = _to_simplified(text)
     return text if case_sensitive else text.casefold()

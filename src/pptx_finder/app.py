@@ -26,6 +26,7 @@ except Exception:  # noqa: BLE001
 
 from .config import (
     enabled_index_exts,
+    ext_path,
     get_autostart,
     get_document_search_enabled,
     get_hotkey,
@@ -322,6 +323,9 @@ class _FeatureRuntime:
         self._names_lock = threading.Lock()
         # 按 normcase(路径) 去重、有界：同一文件反复保存只投递一次，churn 时内存不会无界涨
         self._names_pending: dict[str, str] = {}
+        # 同一批里被删的路径。一个路径只在两个集合之一，取最后一次事件：
+        # PowerPoint 安全保存是「删旧 → 新文件改名就位」，绝不能被一个更早的删除撤掉。
+        self._names_deleted: dict[str, str] = {}
         self._names_overflowed = False
         self._names_event = threading.Event()
         self._names_thread: threading.Thread | None = None
@@ -365,6 +369,7 @@ class _FeatureRuntime:
                 allowed_exts=self.allowed_exts,
                 on_other_dir_changed=self._on_other_dir_changed,
                 on_name_changed=self._on_name_changed,
+                on_name_deleted=self._on_name_deleted,
                 known_rows=self._known_rows,
                 on_gap=self._on_journal_gap,
             )
@@ -492,6 +497,7 @@ class _FeatureRuntime:
             if self._stop_requested.is_set():
                 return
             key = os.path.normcase(path)
+            self._names_deleted.pop(key, None)
             if key in self._names_pending or len(self._names_pending) < self._NAMES_PENDING_MAX:
                 self._names_pending[key] = path   # 保留最新的原路径写法
             elif not self._names_overflowed:
@@ -505,6 +511,25 @@ class _FeatureRuntime:
         if overflow_now:
             # 主窗按「断档」处理：补一次低开销对账，并留标记让冷却期满后补跑全量校准
             self._on_journal_gap("", "names_pending_overflow")
+
+    def _on_name_deleted(self, path: str) -> None:
+        """流水账线程报上来的删除：与新增同批投递，同一路径以最后一次事件为准。"""
+        with self._names_lock:
+            if self._stop_requested.is_set():
+                return
+            key = os.path.normcase(path)
+            if key in self._names_pending:
+                # 同一批里已经报过「改过」：以改过为准（落盘时会重新 stat，真删了自然撤下）。
+                # 流水账按文件编号首次出现的顺序派发，不是按发生时间：Office 安全保存里
+                # 「新文件改名就位」常排在「旧备份删除（缓存里还记着原路径）」前面（评审 P1）
+                return
+            if key in self._names_deleted or len(self._names_deleted) < self._NAMES_PENDING_MAX:
+                self._names_deleted[key] = path   # 超限就丢：热层落盘与目录对账照样会撤下
+            if self._names_thread is None:
+                self._names_thread = threading.Thread(
+                    target=self._names_loop, name="PptDoctor-NamesBatch", daemon=True)
+                self._names_thread.start()
+            self._names_event.set()
 
     def _names_loop(self) -> None:
         # 单一常驻批处理线程：Event 唤醒 + 可中断等待，不为每批新建 Timer 线程
@@ -520,12 +545,28 @@ class _FeatureRuntime:
     def _flush_names(self) -> None:
         with self._names_lock:
             pending, self._names_pending = self._names_pending, {}
+            deleted, self._names_deleted = self._names_deleted, {}
             self._names_overflowed = False
             self._names_event.clear()
+        if self._stop_requested.is_set():
+            return
         batch = list(pending.values())
         emit = getattr(self._bridge, "emit_names_changed", None)
-        if batch and callable(emit) and not self._stop_requested.is_set():
+        if batch and callable(emit):
             emit(batch)
+        # 发出前在本（批处理）线程核实一次：路径上现在有文件的（改名替换、删后重建）
+        # 绝不当删除处理，交给普通「改过」通道
+        gone, back = [], []
+        for path in deleted.values():
+            try:
+                (back if os.path.lexists(ext_path(path)) else gone).append(path)
+            except (OSError, ValueError):
+                back.append(path)
+        if back and callable(emit):
+            emit(back)
+        emit_gone = getattr(self._bridge, "emit_names_deleted", None)
+        if gone and callable(emit_gone):
+            emit_gone(gone)
 
     def _on_moved(self, old_path: str, new_path: str) -> None:
         if self.version_enabled:
@@ -638,6 +679,7 @@ class _FeatureRuntime:
             self._names_thread.join(timeout=1)
         with self._names_lock:
             self._names_pending.clear()
+            self._names_deleted.clear()
         with self._lifecycle_lock:
             watcher = self._watcher
             self._watcher = None
@@ -968,6 +1010,7 @@ def main() -> int:
     bridge.content_changed.connect(win.on_content_changed)
     bridge.inventory_dir_changed.connect(win.note_inventory_dir_dirty)
     bridge.names_changed.connect(win.note_names_changed)
+    bridge.names_deleted.connect(win.note_names_deleted)
     bridge.journal_gap.connect(win.on_journal_gap)
     bridge.runtime_error.connect(win._toast)
     feature_runtime = _FeatureRuntime(win, version_mgr, bridge)
