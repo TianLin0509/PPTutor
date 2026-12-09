@@ -316,13 +316,14 @@ def test_index_worker_finishes_only_after_maintenance(monkeypatch, tmp_path):
 
     monkeypatch.setattr("pptx_finder.ui.index_worker.db.connect", lambda _path: _Conn())
     monkeypatch.setattr("pptx_finder.ui.index_worker.db.init_db", lambda _conn: None)
+    monkeypatch.setattr("pptx_finder.ui.index_worker.db.fts_optimize_due", lambda *_a, **_k: False)
     monkeypatch.setattr(
         "pptx_finder.ui.index_worker.indexer.update_index",
         lambda _conn, _roots, **_kwargs: {"indexed": 50, "deleted": 0, "errors": 0},
     )
     monkeypatch.setattr(
         "pptx_finder.ui.index_worker.db.maintain",
-        lambda _conn: order.append("maintain") or {},
+        lambda _conn, **_kw: order.append("maintain") or {},
     )
     worker = IndexWorker(
         str(tmp_path / "index.db"),
