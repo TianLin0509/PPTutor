@@ -34,6 +34,12 @@ if __name__ == "__main__":
         from pptx_finder.updater import run_update_check
         raise SystemExit(run_update_check(sys.argv))
 
+    # 打包后「点击预览」真机自检（发版必过项）：
+    #   `PPT-Doctor.exe --preview-selftest <pptx> <report.json>`
+    if "--preview-selftest" in sys.argv:
+        from pptx_finder.preview_selftest import run_preview_selftest
+        raise SystemExit(run_preview_selftest(sys.argv))
+
     # Isolated PowerPoint renderer host. The GUI process starts this same exe
     # with a localhost IPC port so COM crashes do not bring down the main UI.
     if "--renderer-worker" in sys.argv:
