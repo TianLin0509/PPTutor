@@ -1728,7 +1728,10 @@ class VersionManager:
                         store.set_meta(self._conn, "vault_quick_audit_last_success", str(now))
                         self._conn.commit()
             else:
-                audit = {"skipped": True, "reason": "interval", "last_success": last_audit}
+                # 沿用上次体检结论（诊断行不要把「今天已体检过」显示成体检失败）
+                previous_audit = (getattr(self, "_vault_maintenance_result", None) or {}).get("audit")
+                audit = dict(previous_audit or {})
+                audit.update(skipped=True, reason="interval", last_success=last_audit)
 
             # 锁外先把两件慢的只读活干完（原本它们都在锁内，生产库上合计约 10 秒，
             # 期间 watcher 的留底快照全部排队）：
