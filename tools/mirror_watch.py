@@ -156,6 +156,21 @@ def sync_own_openx(st, latest):
         subprocess.run(["uv", "run", "--frozen", "--with", "paramiko", "python", "tools/openx_stage.py", latest],
                        cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, creationflags=FLAGS,
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=1800)
+    # 核心功能真机冒烟（2026-12-09 铁律）：绿区装上刚放到中转服务器的这一版安装包，
+    # 用真实 PowerPoint 点开预览（PowerPoint 未开 / 已开别的稿 / 只有残留进程三种状态），
+    # 不过就不发内源。冒烟通过的版本记在 state，重试同步时不重复跑。
+    if st.get("smoke_ok") != latest:
+        log(f"v{latest} 发内源前绿区真机预览冒烟")
+        with LOG.open("a", encoding="utf-8") as f:
+            smoke = subprocess.run(["uv", "run", "--frozen", "python", "tools/green_preview_smoke.py", latest],
+                                   cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, creationflags=FLAGS,
+                                   env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=3000)
+        if smoke.returncode:
+            log(f"v{latest} 真机预览冒烟没过，不发内源（详情见上方 JSON）")
+            return False, "绿区真机预览冒烟没过"
+        st["smoke_ok"] = latest
+        save_state(st)
+        log(f"v{latest} 真机预览冒烟通过")
     r = subprocess.run([sys.executable, "-X", "utf8", str(OPENX_SYNC), "--components", "--only", "ppt-doctor-update",
                         "--project-id", str(OPENX_PROJECT), "--doctor-version", latest, "--timeout", "3000"],
                        cwd=OPENX_SYNC.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=FLAGS,

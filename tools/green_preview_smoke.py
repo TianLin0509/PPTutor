@@ -1,0 +1,149 @@
+r"""发内源前的真机冒烟（2026-12-09 核心功能真机冒烟铁律）：在绿区装上「这次要发的」安装包，
+用真实 PowerPoint 跑点击预览自检，三种状态全过才放行：
+
+1. PowerPoint 没开（预览自己拉起 PowerPoint）；
+2. PowerPoint 已开着另一份稿（借用用户会话）；
+3. 只有一个无窗口、无自动化服务的残留 POWERPNT 进程（2026-12-09 公司电脑事故场景）。
+
+用法：python tools/green_preview_smoke.py <version>     退出码 0 = 通过
+安装包取备用服务器 openx-stage/ 上的 Base 包（tools/openx_stage.py 刚放上去的那一份）。
+只回小文本（JSON 摘要），不回传文件。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REMOTE = Path(r"C:\Users\lintian\.agents\skills\company-remote\remote_entry.py")
+GUARDIAN = Path(r"C:\Users\lintian\.agents\skills\company-guardian\scripts\guardian_client.py")
+STAGE_URL = "https://me.lt-stockpartner.tech/pptutor/openx-stage/PPT-Doctor-Setup-v{v}-Base.exe"
+FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+WORK = r"green-work\pptd-preview-smoke"
+CHUNK = 20000
+
+PS1 = r"""
+$ErrorActionPreference = 'Continue'
+$Dir = Join-Path $env:USERPROFILE '__WORK__'
+$Out = Join-Path $Dir 'result.json'
+$Exe = Join-Path $env:LOCALAPPDATA 'Programs\PPT-Doctor\PPT-Doctor.exe'
+$Setup = Join-Path $Dir 'setup.exe'
+$Deck = Join-Path $Dir 'deck.pptx'
+$res = [ordered]@{ version_expected = '__VER__'; done = $false }
+function Save { $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8 }
+function RunSelftest($name) {
+  $rep = Join-Path $Dir ($name + '.json')
+  Remove-Item $rep -EA SilentlyContinue
+  $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', $Deck, $rep) -PassThru -WindowStyle Hidden
+  if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -EA SilentlyContinue; $res[$name] = [ordered]@{ exit = -1; all_pass = $false; error = 'selftest timed out (old build without --preview-selftest opens the GUI)' }; Save; return }
+  $r = $null
+  if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
+  $res[$name] = [ordered]@{ exit = $p.ExitCode; all_pass = [bool]($r -and $r.all_pass); results = $(if ($r) { $r.results } else { $null }); error = $(if ($r) { $r.error } else { 'no report' }) }
+  Save
+}
+try {
+  Save
+  if (Get-Process POWERPNT -EA SilentlyContinue) { $res.error = 'PowerPoint already running on green; refusing'; Save; exit 1 }
+  Get-Process PPT-Doctor -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+  Invoke-WebRequest -Uri '__URL__' -OutFile $Setup -UseBasicParsing
+  $ip = Start-Process -FilePath $Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -PassThru -Wait
+  Start-Sleep 3
+  Get-Process PPT-Doctor -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+  $res.installer_exit = $ip.ExitCode
+  $res.version_installed = [string](Get-Item $Exe).VersionInfo.ProductVersion
+  Save
+  RunSelftest 'normal'
+  $stubDir = Join-Path $Dir 'stub'
+  New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
+  Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $stubDir 'POWERPNT.EXE') -Force
+  $stub = Start-Process -FilePath (Join-Path $stubDir 'POWERPNT.EXE') -ArgumentList '-n','600','127.0.0.1' -PassThru -WindowStyle Hidden
+  Start-Sleep 2
+  RunSelftest 'stale_stub'
+  Stop-Process -Id $stub.Id -Force -EA SilentlyContinue
+  Remove-Item $Setup -Force -EA SilentlyContinue
+} catch { $res.error = $_.Exception.Message }
+$res.done = $true
+Save
+"""
+
+
+def _remote(cmd: str, *, timeout: int = 240) -> str:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    r = subprocess.run([sys.executable, str(REMOTE), "run", cmd, "--ps", "--to", "green", "--text"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=timeout, creationflags=FLAGS, env=env)
+    out = r.stdout or ""
+    if "状态 done" not in out:
+        raise RuntimeError(f"green command failed: {out[-600:]}")
+    return out.split("输出：", 1)[-1]
+
+
+def _upload(data: bytes, name: str) -> None:
+    text = base64.b64encode(data).decode()
+    base = f"$d=Join-Path $env:USERPROFILE '{WORK}'; New-Item -ItemType Directory -Force -Path $d | Out-Null; "
+    tmp = f"(Join-Path $d '{name}.b64')"
+    for i in range(0, len(text), CHUNK):
+        part = text[i:i + CHUNK]
+        verb = "Set-Content" if i == 0 else "Add-Content"
+        _remote(base + f"{verb} -Path {tmp} -Value '{part}' -NoNewline -Encoding ASCII; 'ok'")
+    _remote(base + f"[IO.File]::WriteAllBytes((Join-Path $d '{name}'), "
+            f"[Convert]::FromBase64String((Get-Content {tmp} -Raw))); Remove-Item {tmp}; "
+            f"(Get-Item (Join-Path $d '{name}')).Length")
+
+
+def _fixture_deck() -> bytes:
+    sys.path.insert(0, str(ROOT / "tests"))
+    import fixtures_gen as fx  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "deck.pptx"
+        fx.make_pptx(path, [{"title": "预览冒烟 第一页", "body": "算力 模型 Preview smoke"},
+                            {"title": "第二页", "body": "第二页正文"}])
+        return path.read_bytes()
+
+
+def main(argv: list[str]) -> int:
+    version = argv[1].lstrip("v")
+    ps1 = (PS1.replace("__WORK__", WORK).replace("__VER__", version)
+           .replace("__URL__", STAGE_URL.format(v=version)))
+    assert ps1.isascii()
+    _upload(_fixture_deck(), "deck.pptx")
+    _upload(("\ufeff" + ps1).encode("utf-8"), "smoke.ps1")
+    _remote(f"Remove-Item (Join-Path $env:USERPROFILE '{WORK}\\result.json') -EA SilentlyContinue; 'ok'")
+    env = dict(os.environ, GUARDIAN_PEER="green", PYTHONIOENCODING="utf-8")
+    subprocess.run([sys.executable, str(GUARDIAN), "job",
+                    f'powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\\{WORK}\\smoke.ps1"',
+                    "--timeout", "1800"], capture_output=True, timeout=300, creationflags=FLAGS, env=env)
+    deadline = time.monotonic() + 1800
+    result: dict = {}
+    while time.monotonic() < deadline:
+        time.sleep(30)
+        try:
+            raw = _remote(f"Get-Content (Join-Path $env:USERPROFILE '{WORK}\\result.json') -Raw -Encoding UTF8")
+            m = re.search(r"\{.*\}", raw, re.S)
+            result = json.loads(m.group(0)) if m else {}
+        except Exception:  # noqa: BLE001 结果文件还没写出来或一次查询失败：继续等
+            continue
+        if result.get("done"):
+            break
+    ok = (bool(result.get("done")) and result.get("version_installed", "").startswith(version)
+          and all((result.get(k) or {}).get("all_pass") for k in ("normal", "stale_stub")))
+    summary = {"version": version, "pass": ok,
+               "installed": result.get("version_installed"), "error": result.get("error"),
+               "normal": (result.get("normal") or {}).get("all_pass"),
+               "stale_stub": (result.get("stale_stub") or {}).get("all_pass")}
+    print(json.dumps(summary, ensure_ascii=False))
+    if not ok:
+        print(json.dumps(result, ensure_ascii=False)[:3000])
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
