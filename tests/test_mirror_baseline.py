@@ -579,11 +579,30 @@ def test_watch_real_sync_records_openx_only_when_confirmed(tmp_path, monkeypatch
     monkeypatch.setattr(watch, "OPENX_SYNC", tool)
     cmds = []
     monkeypatch.setattr(watch.subprocess, "run", lambda cmd, **k: cmds.append(cmd) or
-                        SimpleNamespace(returncode=code, stdout=out))
+                        SimpleNamespace(returncode=0 if "tools/green_preview_smoke.py" in cmd else code,
+                                        stdout=out))
+    monkeypatch.setattr(watch, "save_state", lambda st: None)
     st = {"openx_own": "2.1.19"}
     assert watch.sync_own_openx(st, "2.1.20")[0] is ok
     assert st["openx_own"] == ("2.1.20" if ok else "2.1.19")
     assert cmds[-1][cmds[-1].index("--doctor-version") + 1] == "2.1.20"
+
+
+def test_watch_failed_preview_smoke_blocks_openx_publish(tmp_path, monkeypatch):
+    """2026-12-09 核心功能真机冒烟铁律：绿区真机预览冒烟不过，就不发内源。"""
+    watch, _, _ = watch_env(tmp_path, monkeypatch, {})
+    tool = tmp_path / "openx_sync.py"
+    tool.write_text("", "utf-8")
+    monkeypatch.setattr(watch, "OPENX_SYNC", tool)
+    cmds = []
+    monkeypatch.setattr(watch.subprocess, "run", lambda cmd, **k: cmds.append(cmd) or
+                        SimpleNamespace(returncode=1 if "tools/green_preview_smoke.py" in cmd else 0,
+                                        stdout='{"ok": true, "stage": "published", ' + _PUB + '}'))
+    monkeypatch.setattr(watch, "save_state", lambda st: None)
+    st = {"openx_own": "2.1.19"}
+    ok, why = watch.sync_own_openx(st, "2.1.20")
+    assert ok is False and "冒烟" in why and st["openx_own"] == "2.1.19"
+    assert not any(str(tool) in map(str, c) for c in cmds)       # 内源同步一次都没调
 
 
 def test_blocks_only_does_not_need_old_mirror_manifest(tmp_path, monkeypatch):
