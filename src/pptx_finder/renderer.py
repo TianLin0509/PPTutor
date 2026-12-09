@@ -73,6 +73,10 @@ class PowerPointSessionBusy(RuntimeError):
     """PowerPoint cannot be used without crossing the preview safety boundary."""
 
 
+class PowerPointServerUnavailable(PowerPointSessionBusy):
+    """有 POWERPNT 进程，但系统里没有可连接的 PowerPoint 自动化服务（GetActiveObject 失败）。"""
+
+
 class PowerPointHandoffBusy(RuntimeError):
     """A hidden preview PowerPoint process has not finished exiting yet."""
 
@@ -517,7 +521,7 @@ def _attach_borrowed_powerpoint():
         app = win32com.client.GetActiveObject("PowerPoint.Application")
     except Exception:
         _release_local_app_reference()
-        raise PowerPointSessionBusy("the active PowerPoint COM server is unavailable") from None
+        raise PowerPointServerUnavailable("the active PowerPoint COM server is unavailable") from None
 
     borrowed_pid = _pid_for_app(app)
     if borrowed_pid is None and len(existing_pids) == 1:
@@ -582,7 +586,19 @@ def _app_for_render(*, allow_borrowed_session: bool):
         )
     if existing_pids:
         if allow_borrowed_session:
-            return _attach_borrowed_powerpoint()
+            try:
+                return _attach_borrowed_powerpoint()
+            except PowerPointServerUnavailable:
+                # 2026-12-09 公司电脑实测：PowerPoint 主进程退出后留下一个无窗口、只占 2 MB 的
+                # POWERPNT 残留进程（命令行带 /ou 打开文件，挂了 5 天）。它不是自动化服务，借不到；
+                # 原逻辑又因为「有 POWERPNT 在跑」拒绝自启，于是每次点预览都失败。
+                # 这些进程都没有可见窗口时，就自启一个本程序专属的 PowerPoint：残留进程原样不碰，
+                # 新实例的归属照旧用「不在原有进程集合里 + 激活父进程」双重证明，证明不了就安全放弃。
+                if any(_pid_has_visible_window(pid) for pid in existing_pids):
+                    raise
+                log.info("only window-less PowerPoint processes without a COM server %s; "
+                         "starting an owned preview instance", sorted(existing_pids))
+                return _get_app(foreign_pids=existing_pids)
         raise PowerPointSessionBusy(
             "PowerPoint is already running; background renderer will not attach"
         )
@@ -598,7 +614,9 @@ def _app_for_render(*, allow_borrowed_session: bool):
         raise
 
 
-def _get_app():
+def _get_app(*, foreign_pids: set[int] | None = None):
+    """自启本程序专属的 PowerPoint。foreign_pids：已确认是无窗口、无自动化服务的残留进程，
+    允许它们存在（绝不连接、关闭或结束它们）；除此之外有任何 POWERPNT 在跑都拒绝。"""
     app = getattr(_state, "app", None)
     if app is not None:
         return app
@@ -607,7 +625,7 @@ def _get_app():
         raise PowerPointSessionBusy(
             "cannot audit PowerPoint process ownership; preview renderer disabled"
         )
-    if existing_pids:
+    if existing_pids and not (foreign_pids and existing_pids <= set(foreign_pids)):
         raise PowerPointSessionBusy(
             "PowerPoint is already running; refusing to attach the preview renderer"
         )

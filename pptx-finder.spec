@@ -19,7 +19,7 @@ datas = [
     ('assets/materials-core/thumbs.zip', 'assets/materials-core'),
 ]
 binaries = []
-hiddenimports = ["pptx_finder.imgtext_cli", "pptx_finder.imgtext", "pptx_finder.imgtext_ocr",
+hiddenimports = ["pptx_finder.preview_selftest", "pptx_finder.imgtext_cli", "pptx_finder.imgtext", "pptx_finder.imgtext_ocr",
                  "pptx_finder.hub_cli", "pptx_finder.imgtext_assist",
                  "pptx_finder.imgtext_assist_render", "pptx_finder.hub_library.report"]
 # OpenCC 繁简转换：必须打包它的 .ocd2/.json 词典 + opencc_clib .pyd，
