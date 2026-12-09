@@ -132,12 +132,36 @@ class InvalidSnapshotError(SnapshotSourceError):
     """The stable source is not a parseable PPTX recovery point."""
 
 
+#: vault_dir() 的结果缓存：(数据目录, 版本库位置修订号, ui.json 大小与修改时间) -> 路径。
+#: 存一个对象要问好几次「版本库在哪」，原来每次都读 ui.json 并 mkdir 两层（2026-12-09
+#: 实测一次启动维护问了 4356 次、约 1 s）。设置一改（文件变了或修订号变了）立即失效。
+_VAULT_DIR_CACHE: tuple[tuple, Path] | None = None
+
+
+def _vault_dir_key() -> tuple:
+    from ..config import data_dir_path, version_vault_revision
+
+    base = data_dir_path()
+    try:
+        st = os.stat(base / "ui.json")
+        ui = (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        ui = None
+    return (str(base), version_vault_revision(), ui)
+
+
 def vault_dir() -> Path:
+    global _VAULT_DIR_CACHE
     from ..config import get_version_vault_dir
 
+    key = _vault_dir_key()
+    cached = _VAULT_DIR_CACHE
+    if cached is not None and cached[0] == key and os.path.isdir(cached[1]):
+        return cached[1]
     override = get_version_vault_dir()
     p = Path(override) if override else data_dir() / "vault"
     p.mkdir(parents=True, exist_ok=True)
+    _VAULT_DIR_CACHE = (key, p)
     return p
 
 
@@ -652,8 +676,9 @@ def stable_snapshot_source(path: str):
         try:
             before = os.stat(ext_path(source))
             shutil.copyfile(ext_path(source), ext_path(tmp))
-            with open(ext_path(tmp), "rb+") as copied:
-                os.fsync(copied.fileno())
+            # 不再 fsync 这份临时副本（2026-12-09）：它只在本次留底期间被读、用完即删，
+            # 断电后也会被启动清扫删掉；强制刷盘只会让每次保存多一次整份物理写盘。
+            # 需要持久化的（对象、manifest、full 兜底件）各自在落库时刷盘。
             after = os.stat(ext_path(source))
             copied_stat = os.stat(ext_path(tmp))
             stable = (
@@ -1359,7 +1384,10 @@ def _snapshot_locked(
     except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
         mode = "full"
     if mode == "full":
-        shutil.copy2(ext_path(source_path), version_file(did, vid))
+        full_path = version_file(did, vid)
+        shutil.copy2(ext_path(source_path), full_path)
+        with open(ext_path(str(full_path)), "rb+") as full_file:
+            os.fsync(full_file.fileno())   # 兜底件是唯一一份完整恢复点，落库前刷盘
         names, parts = [], {}
 
     manifest_path = _manifest_path(did, vid)

@@ -50,13 +50,18 @@ def resource_path(*parts: str) -> Path:
     return Path(__file__).resolve().parents[2].joinpath(*parts)
 
 
-def data_dir() -> Path:
-    """应用数据目录。可用 PPTX_FINDER_DATA_DIR 覆盖（测试隔离用）。"""
+def data_dir_path() -> Path:
+    """应用数据目录的路径（不创建）。"""
     base = os.environ.get("PPTX_FINDER_DATA_DIR")
     if not base:
         local = os.environ.get("LOCALAPPDATA") or str(Path.home())
         base = os.path.join(local, APP_NAME)
-    p = Path(base)
+    return Path(base)
+
+
+def data_dir() -> Path:
+    """应用数据目录。可用 PPTX_FINDER_DATA_DIR 覆盖（测试隔离用）。"""
+    p = data_dir_path()
     p.mkdir(parents=True, exist_ok=True)
     return p
 

@@ -235,6 +235,8 @@ class VersionManager:
             and os.environ.get("PPTUTOR_VAULT_MAINTENANCE", "1").strip().lower()
             not in _FALSE_ENV
         )
+        self._vault_quick_audit_interval_sec = max(
+            0.0, _env_float("PPTUTOR_VAULT_QUICK_AUDIT_SEC", 24 * 3600.0))
         self._vault_heavy_maintenance_interval_sec = max(
             0.0,
             _env_float(
@@ -1705,7 +1707,28 @@ class VersionManager:
             # The integrity walk is read-only and can take noticeable time on
             # large vaults. Run it on a separate snapshot connection so normal
             # save events are never blocked behind diagnostics.
-            audit = self.audit_repository(deep=False)
+            # 快速体检要把每个版本的 manifest 读一遍、full 版逐个解析哈希（真库每次约 1.5 s
+            # CPU 加一轮读盘）。原来每次启动都做；改为每天最多一次，重维护到期时照做。
+            # 新版本在留底时已自检过，库的健康状态不会因为没体检而变差。
+            with self._lock:
+                last_audit_raw = store.get_meta(self._conn, "vault_quick_audit_last_success", "0")
+            try:
+                last_audit = float(last_audit_raw or 0)
+            except (TypeError, ValueError):
+                last_audit = 0.0
+            audit_due = (
+                heavy_due
+                or self._vault_quick_audit_interval_sec <= 0
+                or now - last_audit >= self._vault_quick_audit_interval_sec
+            )
+            if audit_due:
+                audit = self.audit_repository(deep=False)
+                if not audit.get("error"):
+                    with self._lock:
+                        store.set_meta(self._conn, "vault_quick_audit_last_success", str(now))
+                        self._conn.commit()
+            else:
+                audit = {"skipped": True, "reason": "interval", "last_success": last_audit}
 
             # 锁外先把两件慢的只读活干完（原本它们都在锁内，生产库上合计约 10 秒，
             # 期间 watcher 的留底快照全部排队）：
