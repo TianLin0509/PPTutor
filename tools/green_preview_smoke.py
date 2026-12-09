@@ -37,7 +37,12 @@ $Exe = Join-Path $env:LOCALAPPDATA 'Programs\PPT-Doctor\PPT-Doctor.exe'
 $Setup = Join-Path $Dir 'setup.exe'
 $Deck = Join-Path $Dir 'deck.pptx'
 $res = [ordered]@{ version_expected = '__VER__'; done = $false }
-function Save { $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8 }
+function Save {
+  $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8
+  $sum = [ordered]@{ done = $res.done; installed = $res.version_installed; error = $res.error }
+  foreach ($k in 'normal','stale_stub') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
+  $sum | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'summary.json') -Encoding UTF8
+}
 function RunSelftest($name) {
   $rep = Join-Path $Dir ($name + '.json')
   Remove-Item $rep -EA SilentlyContinue
@@ -116,32 +121,28 @@ def main(argv: list[str]) -> int:
     assert ps1.isascii()
     _upload(_fixture_deck(), "deck.pptx")
     _upload(("\ufeff" + ps1).encode("utf-8"), "smoke.ps1")
-    _remote(f"Remove-Item (Join-Path $env:USERPROFILE '{WORK}\\result.json') -EA SilentlyContinue; 'ok'")
+    _remote(f"Remove-Item (Join-Path $env:USERPROFILE '{WORK}\\result.json'),"
+            f"(Join-Path $env:USERPROFILE '{WORK}\\summary.json') -EA SilentlyContinue; 'ok'")
     env = dict(os.environ, GUARDIAN_PEER="green", PYTHONIOENCODING="utf-8")
     subprocess.run([sys.executable, str(GUARDIAN), "job",
                     f'powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\\{WORK}\\smoke.ps1"',
                     "--timeout", "1800"], capture_output=True, timeout=300, creationflags=FLAGS, env=env)
-    deadline = time.monotonic() + 1800
+    # 公司网络下载安装包 + 安装 + 三场景，实测约 12 分钟起；完整结果很长、远控回传会截断，只轮询小摘要
+    deadline = time.monotonic() + 3000
     result: dict = {}
     while time.monotonic() < deadline:
         time.sleep(30)
         try:
-            raw = _remote(f"Get-Content (Join-Path $env:USERPROFILE '{WORK}\\result.json') -Raw -Encoding UTF8")
+            raw = _remote(f"Get-Content (Join-Path $env:USERPROFILE '{WORK}\\summary.json') -Raw -Encoding UTF8")
             m = re.search(r"\{.*\}", raw, re.S)
             result = json.loads(m.group(0)) if m else {}
         except Exception:  # noqa: BLE001 结果文件还没写出来或一次查询失败：继续等
             continue
         if result.get("done"):
             break
-    ok = (bool(result.get("done")) and result.get("version_installed", "").startswith(version)
-          and all((result.get(k) or {}).get("all_pass") for k in ("normal", "stale_stub")))
-    summary = {"version": version, "pass": ok,
-               "installed": result.get("version_installed"), "error": result.get("error"),
-               "normal": (result.get("normal") or {}).get("all_pass"),
-               "stale_stub": (result.get("stale_stub") or {}).get("all_pass")}
-    print(json.dumps(summary, ensure_ascii=False))
-    if not ok:
-        print(json.dumps(result, ensure_ascii=False)[:3000])
+    ok = (bool(result.get("done")) and str(result.get("installed") or "").startswith(version)
+          and result.get("normal") is True and result.get("stale_stub") is True)
+    print(json.dumps({"version": version, "pass": ok, **result}, ensure_ascii=False))
     return 0 if ok else 1
 
 
