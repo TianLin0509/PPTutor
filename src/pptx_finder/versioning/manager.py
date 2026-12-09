@@ -1342,6 +1342,14 @@ class VersionManager:
 
     def _note_restore_error(self, reason: str) -> None:
         self._restore_last_error = str(reason or "")
+        if reason in (vault.REBUILD_ERR_CORRUPT, vault.REBUILD_ERR_MISSING):
+            # 恢复时才发现坏件/缺件：下次启动不按「今天已体检」跳过，立刻复检并隔离
+            try:
+                with self._lock:
+                    store.set_meta(self._conn, "vault_quick_audit_last_success", "0")
+                    self._conn.commit()
+            except Exception:  # noqa: BLE001 记账失败不影响把恢复错误报给用户
+                logging.getLogger(__name__).debug("reset quick-audit throttle failed", exc_info=True)
 
     def export(self, path: str, version_id: str, dest: str) -> bool:
         self._restore_last_error = ""

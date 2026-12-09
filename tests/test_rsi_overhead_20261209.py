@@ -149,8 +149,9 @@ class Journal:
 
 @pytest.fixture
 def churn(tmp_path):
-    changed, dirty, events = [], [], []
+    changed, dirty, events, deleted = [], [], [], []
     handler = SimpleNamespace(
+        name_deleted=deleted.append,
         skip_directory=lambda path: "excluded" in path,
         skip_path=lambda path: "excluded" in path,
         is_content_path=lambda path: path.endswith(".pptx"),
@@ -168,7 +169,7 @@ def churn(tmp_path):
     journal.paths[1] = str(work)
     vol = module._Volume(journal, str(tmp_path))
     return SimpleNamespace(feed=feed, vol=vol, journal=journal, changed=changed,
-                           dirty=dirty, events=events, work=work)
+                           dirty=dirty, events=events, work=work, deleted=deleted)
 
 
 def test_rename_between_hidden_dirs_skips_lookup(churn):
@@ -198,7 +199,8 @@ def test_delete_of_recent_path_notifies_name_layer(churn):
     c.feed._process_files(c.vol, {7: [usn.USN_REASON_FILE_CREATE, 1, 0]})
     c.changed.clear()
     c.feed._process_files(c.vol, {7: [usn.USN_REASON_FILE_DELETE, 1, 0]})
-    assert c.changed == [str(f)]
+    # R4：删除走专用链路，不再当「新文件」记进热层
+    assert c.changed == [] and c.deleted == [str(f)]
 
 
 # ---------------------------------------------------------------- 本轮已删除编号免反查

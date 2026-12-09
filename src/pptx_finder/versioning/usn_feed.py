@@ -522,6 +522,7 @@ class UsnFeed:
         arrivals: list[tuple[str, int, str]] = []   # (新路径, 编号, 旧目录)
         other_dirs: set[str] = set()
         name_changed = getattr(handler, "name_changed", None)
+        name_deleted = getattr(handler, "name_deleted", None)
         accept_content = getattr(handler, "accept_content_event", None)
         for fid, (reason, parent, old_parent) in files.items():
             if vol.pending_moves:
@@ -537,10 +538,11 @@ class UsnFeed:
                     other_dirs.add(parent_path)
                 known = known_cache.pop(fid, None)
                 gone_path = path_cache.pop(fid, None)
-                if gone_path is not None and name_changed is not None:
-                    # 最近见过的文件被删：让文件名热层下次落盘时重新核实它（会发现已不存在
-                    # 并撤下），不必等目录对账。热层待机落盘沿用旧值后，这是删除的快通道。
-                    name_changed(gone_path)
+                if gone_path is not None and name_deleted is not None:
+                    # 最近见过的文件被删：热层里还记着它的，下次落盘重新核实并撤下，
+                    # 不必等目录对账。不能走 name_changed——那会把早已并入增量层的
+                    # 旧文件当新文件重新记进热层（Antigravity 12-09 R4）。
+                    name_deleted(gone_path)
                 if known is not None:
                     check_dirs.add(os.path.dirname(known))
                 continue

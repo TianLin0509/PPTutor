@@ -4196,9 +4196,37 @@ class MainWindow(QMainWindow):
             self._hot_write_timer.setInterval(delay)
             self._hot_write_timer.start()
 
+    def note_names_deleted(self, paths) -> None:
+        """流水账确认被删的路径：只处理热层里还记着的，不当新文件记账（R4）。"""
+        if not self._index_all_files_enabled or self._closing:
+            return
+        note_deleted = getattr(self._hot_names, "note_deleted", None)
+        if not callable(note_deleted):
+            return
+        overlay_changed = False
+        recheck = False
+        for path in paths or ():
+            changed, needs_write = note_deleted(str(path))
+            overlay_changed = overlay_changed or changed
+            recheck = recheck or needs_write
+        if overlay_changed:
+            self._push_hot_overlay()          # 搜索线程立刻不再给出它
+        if recheck:
+            delay = self._HOT_METADATA_DEBOUNCE_MS
+            if self._tray_standby:
+                delay = max(delay, self._STANDBY_HOT_WRITE_MS)
+            if (not self._hot_write_timer.isActive()
+                    or self._hot_write_timer.remainingTime() > delay):
+                self._hot_write_timer.setInterval(delay)
+                self._hot_write_timer.start()
+
     def _write_hot_layer(self) -> None:
         if self._closing:
             return
+        if not self._tray_standby and not self._hot_write_timer.isActive():
+            # 定时器触发后把间隔还原成前台值：待机/唤起时设过的长间隔不能残留给之后
+            # 那些只调 start() 的地方（否则前台新文件落盘要等 3 分钟，评审 P3）
+            self._hot_write_timer.setInterval(self._HOT_WRITE_DEBOUNCE_MS)
         if self._hot_write_inflight:
             self._hot_write_again = True
             return
