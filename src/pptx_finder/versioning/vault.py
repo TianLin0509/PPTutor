@@ -566,6 +566,38 @@ def _recovery_structure_available(doc_id: str, version_id: str | None) -> bool:
     return True
 
 
+#: 最近一次 file_hash 算出的各 part 哈希：(规范路径, 大小, 修改时间 ns) -> {part: hash}。
+#: 留底时先对稳定副本算整包哈希、紧接着 _dedup_store 逐 part 入池——原来要把整个包
+#: 再解压一遍重算同样的哈希。这里只记一份（就是刚算的那个临时副本），路径或大小/时间
+#: 一变就作废，所以不会拿错文件的哈希。2026-12-09 实测 12 MB 稿编辑后留底省一整遍解压。
+_LAST_PART_HASHES: tuple[tuple[str, int, int], dict[str, str]] | None = None
+_LAST_PART_HASHES_LOCK = threading.Lock()
+
+
+def _part_hash_key(path: str) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(ext_path(path))
+    except OSError:
+        return None
+    return (os.path.normcase(os.path.abspath(path)), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _remember_part_hashes(path: str, parts: dict[str, str]) -> None:
+    global _LAST_PART_HASHES
+    key = _part_hash_key(path)
+    with _LAST_PART_HASHES_LOCK:
+        _LAST_PART_HASHES = (key, dict(parts)) if key is not None else None
+
+
+def _recall_part_hashes(path: str) -> dict[str, str] | None:
+    key = _part_hash_key(path)
+    with _LAST_PART_HASHES_LOCK:
+        cached = _LAST_PART_HASHES
+    if key is None or cached is None or cached[0] != key:
+        return None
+    return dict(cached[1])
+
+
 def file_hash(path: str) -> str:
     """Canonical PPTX content hash.
 
@@ -584,6 +616,7 @@ def file_hash(path: str) -> str:
                     for chunk in iter(lambda: f.read(1 << 20), b""):
                         part_hash.update(chunk)
                 parts[info.filename] = part_hash.hexdigest()
+            _remember_part_hashes(path, parts)
             return _package_content_hash_from_parts(parts)
     except (OSError, zipfile.BadZipFile):
         return f"file:{_raw_file_hash(path)}"
@@ -733,13 +766,18 @@ def _dedup_store(doc_id: str, path: str) -> tuple[list[str], dict[str, str]]:
     _doc_dir(doc_id)  # 保持每文档 manifest / full 目录结构与旧版本兼容
     names: list[str] = []
     parts: dict[str, str] = {}
+    known = _recall_part_hashes(path) or {}
+    objects = _global_objects_dir() if known else None
     with zipfile.ZipFile(ext_path(path)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
             name = info.filename
-            with zf.open(info) as source:
-                h = _install_object_stream(source, part_name=name)
+            h = known.get(name)
+            if not (h and _OBJECT_HASH_RE.fullmatch(h) and _existing_object(objects, h)):
+                # 新内容（或哈希未知）：照旧边流式写入边重算哈希，以写入时算出的为准
+                with zf.open(info) as source:
+                    h = _install_object_stream(source, part_name=name)
             names.append(name)
             parts[name] = h
     return names, parts
@@ -1142,8 +1180,12 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
     }
 
 
-def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
+def _verify(doc_id: str, names: list[str], parts: dict[str, str],
+            *, expected_hash: str | None = None) -> bool:
     """重组到临时文件并验证能正常解析（保真自检）。
+
+    留底时传入 expected_hash（源文件整包哈希）：走 _verify_objects 轻量核对，结论等价、
+    不再重组整包。不传时保持原来的重组自检（导出/体检等场景沿用）。
 
     用 ZIP_STORED 重组：这个临时包写完就删，唯一用途是证明「对象齐全、能重组回
     可解析的 OpenXML 包」——压缩方式不影响这个结论。而 file_hash 哈希的是
@@ -1151,6 +1193,8 @@ def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
     照样成立。50 MB 稿实测：这一步 1436 ms → 145 ms，整次留底 2.0 s → 0.7 s，
     直接决定用户按下 Ctrl+S 之后我们要抢走多少 CPU。
     """
+    if expected_hash is not None:
+        return _verify_objects(doc_id, names, parts, expected_hash)
     # 自检暂存改放版本库 _tmp（启动清扫覆盖，可随库迁出 C 盘），不再落裸 %TEMP%。
     tmp_root = vault_dir() / "_tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1168,6 +1212,35 @@ def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
         return False
     finally:
         _unlink_snapshot_tmp(tmp)
+
+
+def _verify_objects(doc_id: str, names: list[str], parts: dict[str, str],
+                    expected_hash: str) -> bool:
+    """留底保真自检（轻量版）：对象逐个在池里且内容哈希对得上 + 整包哈希等于源文件。
+
+    与 _verify（重组临时包再解析）结论等价：对象按「未压缩内容的 xxh64」寻址，
+    源文件已经解析成功；每个 part 的内容都与源文件逐 part 相同，重组出来的包与源文件
+    只差 ZIP 封装（file_hash 本就不看封装），能否解析不会变。省掉的是把整份稿子再写
+    一遍临时包、再解析、再哈希（12 MB 稿约 0.3 s 与 12 MB 写盘）。对象的有效性仍走
+    _existing_object：本次刚写入的已在写入时校验，旧对象未命中校验缓存时会重算哈希。
+    """
+    try:
+        if not names or set(names) != set(parts):
+            return False
+        if _package_content_hash_from_parts(parts) != expected_hash:
+            return False
+        objects = _global_objects_dir()
+        for name in names:
+            object_hash = str(parts[name])
+            if not _OBJECT_HASH_RE.fullmatch(object_hash):
+                return False
+            if not (_existing_object(objects, object_hash)
+                    or _object_is_valid(vault_dir() / doc_id / "objects" / object_hash,
+                                        object_hash)):
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _change_summary(conn, latest_vid: str, new_pages: list, new_pc: int, old_pc: int) -> str:
@@ -1241,10 +1314,6 @@ def _snapshot_locked(
     source_path = os.path.abspath(source_path)
     if not os.path.exists(source_path):
         raise SnapshotSourceError(source_path)
-    deck = parse_pptx(source_path)
-    if deck.status != "ok":
-        error = getattr(deck, "error", "") or "invalid PPTX"
-        raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
 
     chash = content_hash or _file_hash(source_path)
     did = doc_id or doc_id_for(path)
@@ -1271,6 +1340,13 @@ def _snapshot_locked(
         conn.commit()
         return None
 
+    # 内容没变时上面已经返回：解析只为真正要留的新版本付一次（2026-12-09 前每次保存都先
+    # 整份解析，哪怕最后判定「没变」直接丢掉；复杂稿一次解析 0.2~0.5 s）。
+    deck = parse_pptx(source_path)
+    if deck.status != "ok":
+        error = getattr(deck, "error", "") or "invalid PPTX"
+        raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
+
     vid = _new_vid()
     _doc_dir(did)
     mode = "dedup"
@@ -1278,7 +1354,7 @@ def _snapshot_locked(
     parts: dict[str, str] = {}
     try:
         names, parts = _dedup_store(did, source_path)
-        if not _verify(did, names, parts):
+        if not _verify(did, names, parts, expected_hash=chash):
             mode = "full"
     except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
         mode = "full"

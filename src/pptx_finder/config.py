@@ -1,6 +1,7 @@
 """路径、扫描排除规则、常量。"""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -218,10 +219,32 @@ def _read_ui_settings_file(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+#: ui.json 解析结果缓存：(路径, 大小, 修改时间 ns) -> dict。版本库每存一个对象都要问一次
+#: 「版本库在哪」（=读一次 ui.json）：2026-12-09 实测一份 1430 个零件的新稿留底读了
+#: 5051 次、约 1 s。文件一被改写（大小或时间变了）就重新读；返回副本，调用方随便改。
+_UI_SETTINGS_CACHE: tuple[tuple[str, int, int], dict] | None = None
+
+
+def _ui_settings_cache_key(path) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(path), int(st.st_size), int(st.st_mtime_ns))
+
+
 def load_ui_settings() -> dict:
     """读 ui.json；主文件损坏时回退 .bak；都读不出来才返回 {}。"""
-    data = _read_ui_settings_file(_ui_settings_path())
+    global _UI_SETTINGS_CACHE
+    main_path = _ui_settings_path()
+    key = _ui_settings_cache_key(main_path)
+    cached = _UI_SETTINGS_CACHE
+    if key is not None and cached is not None and cached[0] == key:
+        return copy.deepcopy(cached[1])
+    data = _read_ui_settings_file(main_path)
     if data is not None:
+        if key is not None and key == _ui_settings_cache_key(main_path):
+            _UI_SETTINGS_CACHE = (key, copy.deepcopy(data))
         return data
     backup = _read_ui_settings_file(_ui_settings_backup_path())
     if backup is not None:

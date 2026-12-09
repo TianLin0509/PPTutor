@@ -639,7 +639,13 @@ class VersionManager:
         candidates = list(store.find_versions_by_content_hash(self._conn, content_hash))
         if candidates or not str(content_hash or "").startswith("pkg:"):
             return candidates
-        rows = self._conn.execute("SELECT * FROM versions ORDER BY ts DESC").fetchall()
+        # 数据库里已记了规范内容哈希（pkg:）的版本，上面那条按哈希的查询已经比对过（不同就
+        # 不可能匹配）；只有没记哈希或还是旧格式哈希的老版本才需要读 manifest 现算。原来每份
+        # 新文档都要把全库几千个 manifest 读一遍（2026-12-09 真库 2175 个，约 1.1 s）。
+        rows = self._conn.execute(
+            "SELECT * FROM versions WHERE content_hash IS NULL OR content_hash='' "
+            "OR content_hash NOT LIKE 'pkg:%' ORDER BY ts DESC"
+        ).fetchall()
         matched = []
         for row in rows:
             if "health" in row.keys() and str(row["health"] or "ok") != "ok":
