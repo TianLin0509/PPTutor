@@ -1,6 +1,7 @@
 """路径、扫描排除规则、常量。"""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -49,13 +50,18 @@ def resource_path(*parts: str) -> Path:
     return Path(__file__).resolve().parents[2].joinpath(*parts)
 
 
-def data_dir() -> Path:
-    """应用数据目录。可用 PPTX_FINDER_DATA_DIR 覆盖（测试隔离用）。"""
+def data_dir_path() -> Path:
+    """应用数据目录的路径（不创建）。"""
     base = os.environ.get("PPTX_FINDER_DATA_DIR")
     if not base:
         local = os.environ.get("LOCALAPPDATA") or str(Path.home())
         base = os.path.join(local, APP_NAME)
-    p = Path(base)
+    return Path(base)
+
+
+def data_dir() -> Path:
+    """应用数据目录。可用 PPTX_FINDER_DATA_DIR 覆盖（测试隔离用）。"""
+    p = data_dir_path()
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -218,10 +224,46 @@ def _read_ui_settings_file(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+#: ui.json 解析结果缓存：(路径, 大小, 修改时间 ns) -> dict。版本库每存一个对象都要问一次
+#: 「版本库在哪」（=读一次 ui.json）：2026-12-09 实测一份 1430 个零件的新稿留底读了
+#: 5051 次、约 1 s。文件一被改写（大小或时间变了）就重新读；返回副本，调用方随便改。
+_UI_SETTINGS_CACHE: tuple[tuple, dict] | None = None
+#: 本进程每写一次 ui.json 就加一（2026-12-09 评审：NTFS 上连续两次等长写入可能落在同一个
+#: 修改时间节拍上，光看大小+时间会读到旧设置）。键里再带文件编号，原子替换必然变。
+_UI_SETTINGS_GENERATION = 0
+
+
+def ui_settings_generation() -> int:
+    return _UI_SETTINGS_GENERATION
+
+
+def _invalidate_ui_settings_cache() -> None:
+    global _UI_SETTINGS_CACHE, _UI_SETTINGS_GENERATION
+    _UI_SETTINGS_GENERATION += 1
+    _UI_SETTINGS_CACHE = None
+
+
+def _ui_settings_cache_key(path) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(path), int(st.st_size), int(st.st_mtime_ns),
+            int(getattr(st, "st_ino", 0) or 0), _UI_SETTINGS_GENERATION)
+
+
 def load_ui_settings() -> dict:
     """读 ui.json；主文件损坏时回退 .bak；都读不出来才返回 {}。"""
-    data = _read_ui_settings_file(_ui_settings_path())
+    global _UI_SETTINGS_CACHE
+    main_path = _ui_settings_path()
+    key = _ui_settings_cache_key(main_path)
+    cached = _UI_SETTINGS_CACHE
+    if key is not None and cached is not None and cached[0] == key:
+        return copy.deepcopy(cached[1])
+    data = _read_ui_settings_file(main_path)
     if data is not None:
+        if key is not None and key == _ui_settings_cache_key(main_path):
+            _UI_SETTINGS_CACHE = (key, copy.deepcopy(data))
         return data
     backup = _read_ui_settings_file(_ui_settings_backup_path())
     if backup is not None:
@@ -237,6 +279,7 @@ def load_ui_settings() -> dict:
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     """tmp + fsync + os.replace：要么是完整的旧内容，要么是完整的新内容。"""
+    _invalidate_ui_settings_cache()
     payload = json.dumps(data, ensure_ascii=False)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -251,7 +294,6 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         except OSError:
             pass
         raise
-
 
 def update_ui_settings(**changes) -> None:
     """合并写 ui.json：保留未涉及的键（改主题不清掉热键，反之亦然）。"""

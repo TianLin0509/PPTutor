@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 import shutil
@@ -235,6 +236,8 @@ class VersionManager:
             and os.environ.get("PPTUTOR_VAULT_MAINTENANCE", "1").strip().lower()
             not in _FALSE_ENV
         )
+        self._vault_quick_audit_interval_sec = max(
+            0.0, _env_float("PPTUTOR_VAULT_QUICK_AUDIT_SEC", 24 * 3600.0))
         self._vault_heavy_maintenance_interval_sec = max(
             0.0,
             _env_float(
@@ -639,7 +642,13 @@ class VersionManager:
         candidates = list(store.find_versions_by_content_hash(self._conn, content_hash))
         if candidates or not str(content_hash or "").startswith("pkg:"):
             return candidates
-        rows = self._conn.execute("SELECT * FROM versions ORDER BY ts DESC").fetchall()
+        # 数据库里已记了规范内容哈希（pkg:）的版本，上面那条按哈希的查询已经比对过（不同就
+        # 不可能匹配）；只有没记哈希或还是旧格式哈希的老版本才需要读 manifest 现算。原来每份
+        # 新文档都要把全库几千个 manifest 读一遍（2026-12-09 真库 2175 个，约 1.1 s）。
+        rows = self._conn.execute(
+            "SELECT * FROM versions WHERE content_hash IS NULL OR content_hash='' "
+            "OR content_hash NOT LIKE 'pkg:%' ORDER BY ts DESC"
+        ).fetchall()
         matched = []
         for row in rows:
             if "health" in row.keys() and str(row["health"] or "ok") != "ok":
@@ -1699,7 +1708,47 @@ class VersionManager:
             # The integrity walk is read-only and can take noticeable time on
             # large vaults. Run it on a separate snapshot connection so normal
             # save events are never blocked behind diagnostics.
-            audit = self.audit_repository(deep=False)
+            # 快速体检要把每个版本的 manifest 读一遍、full 版逐个解析哈希（真库每次约 1.5 s
+            # CPU 加一轮读盘）。原来每次启动都做；改为每天最多一次，重维护到期时照做。
+            # 新版本在留底时已自检过，库的健康状态不会因为没体检而变差。
+            with self._lock:
+                last_audit_raw = store.get_meta(self._conn, "vault_quick_audit_last_success", "0")
+            try:
+                last_audit = float(last_audit_raw or 0)
+            except (TypeError, ValueError):
+                last_audit = 0.0
+            with self._lock:
+                # 库里还有被隔离的版本就每次都体检（不节流），直到它们恢复健康
+                unhealthy = int(self._conn.execute(
+                    "SELECT COUNT(*) FROM versions WHERE COALESCE(health,'ok')<>'ok'"
+                ).fetchone()[0])
+                saved_audit_raw = store.get_meta(self._conn, "vault_quick_audit_last_result", "")
+            try:
+                saved_audit = json.loads(saved_audit_raw) if saved_audit_raw else None
+            except ValueError:
+                saved_audit = None
+            audit_due = (
+                heavy_due
+                or unhealthy > 0
+                or not isinstance(saved_audit, dict)
+                or self._vault_quick_audit_interval_sec <= 0
+                or now - last_audit >= self._vault_quick_audit_interval_sec
+            )
+            if audit_due:
+                audit = self.audit_repository(deep=False)
+                if audit.get("ok"):
+                    # 只有体检通过才开始节流；查出问题下次启动继续复检
+                    summary = {k: v for k, v in audit.items()
+                               if isinstance(v, (bool, int, float, str))}
+                    with self._lock:
+                        store.set_meta(self._conn, "vault_quick_audit_last_success", str(now))
+                        store.set_meta(self._conn, "vault_quick_audit_last_result",
+                                       json.dumps(summary, ensure_ascii=False))
+                        self._conn.commit()
+            else:
+                # 沿用上次（已持久化的）通过结论：诊断行照常显示 ok 与版本数，只标注本次跳过
+                audit = dict(saved_audit)
+                audit.update(skipped=True, reason="interval", last_success=last_audit)
 
             # 锁外先把两件慢的只读活干完（原本它们都在锁内，生产库上合计约 10 秒，
             # 期间 watcher 的留底快照全部排队）：

@@ -41,7 +41,7 @@ _GLOBAL_OBJECTS_DIRNAME = "_objects"
 # 常驻内存且永不释放。用 OrderedDict 当 LRU：超上限就淘汰最久未用的，
 # 淘汰只损失一次重新哈希，不影响正确性。
 _VERIFIED_OBJECT_CAP = 4096
-_VERIFIED_OBJECT_PATHS: OrderedDict[str, None] = OrderedDict()
+_VERIFIED_OBJECT_PATHS: OrderedDict[str, tuple | None] = OrderedDict()
 _VERIFIED_LOCK = threading.Lock()
 _VAULT_MIGRATION_LOCK = threading.RLock()
 _OBJECT_GROWTH = ContextVar('vault_object_growth', default=None)
@@ -66,10 +66,24 @@ _COMPRESS_MIN_GAIN = 0.75
 _COMPRESS_LEVEL = 6
 
 
+def _object_signature(key: str) -> tuple | None:
+    try:
+        st = os.stat(key)
+    except OSError:
+        return None
+    return (int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ino", 0) or 0))
+
+
 def _verified_mark(key: str) -> None:
+    """记下「这个对象文件此刻的内容已核对过」，连同它的大小/修改时间/文件编号。
+
+    2026-12-09 评审：原来只记路径，对象被杀软、同步软件原地改写或截断后，进程内
+    仍会一直当它是好的。带上文件签名后，只要文件被动过就会重新算哈希。
+    """
+    signature = _object_signature(key)
     with _VERIFIED_LOCK:
         _VERIFIED_OBJECT_PATHS.pop(key, None)
-        _VERIFIED_OBJECT_PATHS[key] = None
+        _VERIFIED_OBJECT_PATHS[key] = signature
         while len(_VERIFIED_OBJECT_PATHS) > _VERIFIED_OBJECT_CAP:
             _VERIFIED_OBJECT_PATHS.popitem(last=False)
 
@@ -78,8 +92,14 @@ def _verified_hit(key: str) -> bool:
     with _VERIFIED_LOCK:
         if key not in _VERIFIED_OBJECT_PATHS:
             return False
-        _VERIFIED_OBJECT_PATHS.move_to_end(key)
-        return True
+        recorded = _VERIFIED_OBJECT_PATHS[key]
+    if recorded is None or _object_signature(key) != recorded:
+        _verified_forget(key)
+        return False
+    with _VERIFIED_LOCK:
+        if key in _VERIFIED_OBJECT_PATHS:
+            _VERIFIED_OBJECT_PATHS.move_to_end(key)
+    return True
 
 
 def _verified_forget(key: str) -> None:
@@ -132,12 +152,36 @@ class InvalidSnapshotError(SnapshotSourceError):
     """The stable source is not a parseable PPTX recovery point."""
 
 
+#: vault_dir() 的结果缓存：(数据目录, 版本库位置修订号, ui.json 大小与修改时间) -> 路径。
+#: 存一个对象要问好几次「版本库在哪」，原来每次都读 ui.json 并 mkdir 两层（2026-12-09
+#: 实测一次启动维护问了 4356 次、约 1 s）。设置一改（文件变了或修订号变了）立即失效。
+_VAULT_DIR_CACHE: tuple[tuple, Path] | None = None
+
+
+def _vault_dir_key() -> tuple:
+    from ..config import data_dir_path, ui_settings_generation, version_vault_revision
+
+    base = data_dir_path()
+    try:
+        st = os.stat(base / "ui.json")
+        ui = (int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ino", 0) or 0))
+    except OSError:
+        ui = None
+    return (str(base), version_vault_revision(), ui_settings_generation(), ui)
+
+
 def vault_dir() -> Path:
+    global _VAULT_DIR_CACHE
     from ..config import get_version_vault_dir
 
+    key = _vault_dir_key()
+    cached = _VAULT_DIR_CACHE
+    if cached is not None and cached[0] == key and os.path.isdir(cached[1]):
+        return cached[1]
     override = get_version_vault_dir()
     p = Path(override) if override else data_dir() / "vault"
     p.mkdir(parents=True, exist_ok=True)
+    _VAULT_DIR_CACHE = (key, p)
     return p
 
 
@@ -271,10 +315,16 @@ def _existing_object(objects: Path, object_hash: str) -> bool:
     升级前存下的原始件必须原地复用，绝不能被重写成压缩件——
     「存量零件一个不动」这条承诺就落在这里。
     """
-    return any(
-        _object_is_valid(objects / name, object_hash)
-        for name in (object_hash, object_hash + _OBJECT_Z_SUFFIX)
-    )
+    batch = _PARALLEL_INSTALLS.get()
+    if batch is not None and (object_hash in batch.pending
+                              or object_hash + _OBJECT_Z_SUFFIX in batch.pending):
+        return True   # 本次留底里刚写过、正在刷盘的同一内容（同一稿子里重复的零件）
+    # 与 _object_path（恢复时实际读取的那一份）同一优先级：原始件只要存在就只认它——
+    # 坏掉的原始件不能被一份好的压缩件「代为证明」，否则恢复时读到的仍是坏件。
+    raw = objects / object_hash
+    if raw.exists():
+        return _object_is_valid(raw, object_hash)
+    return _object_is_valid(objects / (object_hash + _OBJECT_Z_SUFFIX), object_hash)
 
 
 def _pack(data: bytes) -> bytes | None:
@@ -290,8 +340,99 @@ def _pack(data: bytes) -> bytes | None:
     return blob
 
 
+class _ParallelInstalls:
+    """一次留底里新写入的小对象：刷盘 + 原子改名并行做，退出前全部等齐。
+
+    一份新稿常有上千个 xml 零件，原来逐个「写 → fsync → 改名」串行，真机上一次 fsync
+    约 10 ms，1430 个零件的稿子首次留底光刷盘就 13 s（2026-12-09 实测）。刷盘本身会释放
+    GIL，多个文件并行刷能让磁盘队列合并。保证不变：每个对象仍是「完整写入并刷盘后才改名
+    成正式文件名」，本次留底的 manifest 要等这里全部完成（含失败即抛出）后才写。
+    """
+
+    _WORKERS = 8
+
+    def __init__(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._pool = ThreadPoolExecutor(max_workers=self._WORKERS,
+                                        thread_name_prefix="PptDoctor-VaultFsync")
+        self._jobs: list = []
+        self.pending: set[str] = set()     # 已提交、尚未改名的正式文件名
+
+    def submit(self, tmp: str, dest: Path, size: int) -> None:
+        previous_size = _object_size_before_install(dest)
+        self.pending.add(dest.name)
+        future = self._pool.submit(_fsync_and_replace, tmp, dest)
+        self._jobs.append((future, dest, previous_size, size))
+
+    def finish(self) -> None:
+        error: BaseException | None = None
+        jobs, self._jobs = self._jobs, []
+        try:
+            for future, dest, previous_size, size in jobs:
+                try:
+                    future.result()
+                except BaseException as exc:  # noqa: BLE001 全部等完再抛第一个
+                    error = error or exc
+                    continue
+                _note_object_install(previous_size, size)
+                _verified_mark(str(dest))
+        finally:
+            self._pool.shutdown(wait=True)
+            self.pending.clear()
+        if error is not None:
+            raise error
+
+
+_PARALLEL_INSTALLS: ContextVar = ContextVar("vault_parallel_installs", default=None)
+
+
+def _fsync_and_replace(tmp: str, dest: Path) -> None:
+    try:
+        with open(tmp, "rb+") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def _parallel_installs():
+    batch = _ParallelInstalls()
+    token = _PARALLEL_INSTALLS.set(batch)
+    try:
+        yield batch
+        batch.finish()
+    except BaseException:
+        try:
+            batch.finish()
+        except BaseException:  # noqa: BLE001 原异常优先
+            pass
+        raise
+    finally:
+        _PARALLEL_INSTALLS.reset(token)
+
+
 def _write_object_atomic(objects: Path, filename: str, data: bytes) -> None:
     """崩溃安全地落一个已内容寻址的小对象：临时文件 → fsync → 原子改名。"""
+    batch = _PARALLEL_INSTALLS.get()
+    if batch is not None:
+        fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+            batch.submit(tmp, objects / filename, len(data))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return
     fd, tmp = tempfile.mkstemp(prefix=".object-", dir=objects)
     try:
         with os.fdopen(fd, "wb") as out:
@@ -322,7 +463,8 @@ def _install_small_object(objects: Path, data: bytes, *, packable: bool) -> str:
     object_hash = xxhash.xxh64(data).hexdigest()
     if _existing_object(objects, object_hash):
         return object_hash
-    blob = _pack(data) if packable else None
+    # 原始件存在但已损坏：直接用好内容覆盖它，不另写压缩件（否则坏原始件会一直挡在前面）
+    blob = _pack(data) if packable and not (objects / object_hash).exists() else None
     if blob is not None:
         # 安全闸：解压回来必须与原文逐字节相同才允许存成压缩件。校验在内存里做，
         # 与原始件路径「边写边算哈希」是同一级别的保证，不额外读一次盘。
@@ -566,6 +708,45 @@ def _recovery_structure_available(doc_id: str, version_id: str | None) -> bool:
     return True
 
 
+#: 最近一次 file_hash 算出的各 part 哈希：(规范路径, 大小, 修改时间 ns) -> {part: hash}。
+#: 留底时先对稳定副本算整包哈希、紧接着 _dedup_store 逐 part 入池——原来要把整个包
+#: 再解压一遍重算同样的哈希。这里只记一份（就是刚算的那个临时副本），路径或大小/时间
+#: 一变就作废，所以不会拿错文件的哈希。2026-12-09 实测 12 MB 稿编辑后留底省一整遍解压。
+_LAST_PART_HASHES: tuple[tuple[str, int, int], dict[str, str]] | None = None
+_LAST_PART_HASHES_LOCK = threading.Lock()
+#: 当前线程正在用的稳定副本路径（规范化）。只有它的 part 哈希才会被记住和复用：
+#: 稳定副本是 mkstemp 新建的唯一文件、之后不再被改写；直接拿用户原文件调用时一律不复用。
+_STABLE_SOURCE: ContextVar = ContextVar("vault_stable_source", default=None)
+
+
+def _part_hash_key(path: str) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(ext_path(path))
+    except OSError:
+        return None
+    return (os.path.normcase(os.path.abspath(path)), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _remember_part_hashes(path: str, parts: dict[str, str]) -> None:
+    global _LAST_PART_HASHES
+    if _STABLE_SOURCE.get() != os.path.normcase(os.path.abspath(path)):
+        return
+    key = _part_hash_key(path)
+    with _LAST_PART_HASHES_LOCK:
+        _LAST_PART_HASHES = (key, dict(parts)) if key is not None else None
+
+
+def _recall_part_hashes(path: str) -> dict[str, str] | None:
+    if _STABLE_SOURCE.get() != os.path.normcase(os.path.abspath(path)):
+        return None
+    key = _part_hash_key(path)
+    with _LAST_PART_HASHES_LOCK:
+        cached = _LAST_PART_HASHES
+    if key is None or cached is None or cached[0] != key:
+        return None
+    return dict(cached[1])
+
+
 def file_hash(path: str) -> str:
     """Canonical PPTX content hash.
 
@@ -584,8 +765,9 @@ def file_hash(path: str) -> str:
                     for chunk in iter(lambda: f.read(1 << 20), b""):
                         part_hash.update(chunk)
                 parts[info.filename] = part_hash.hexdigest()
+            _remember_part_hashes(path, parts)
             return _package_content_hash_from_parts(parts)
-    except (OSError, zipfile.BadZipFile):
+    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError):
         return f"file:{_raw_file_hash(path)}"
 
 
@@ -619,8 +801,9 @@ def stable_snapshot_source(path: str):
         try:
             before = os.stat(ext_path(source))
             shutil.copyfile(ext_path(source), ext_path(tmp))
-            with open(ext_path(tmp), "rb+") as copied:
-                os.fsync(copied.fileno())
+            # 不再 fsync 这份临时副本（2026-12-09）：它只在本次留底期间被读、用完即删，
+            # 断电后也会被启动清扫删掉；强制刷盘只会让每次保存多一次整份物理写盘。
+            # 需要持久化的（对象、manifest、full 兜底件）各自在落库时刷盘。
             after = os.stat(ext_path(source))
             copied_stat = os.stat(ext_path(tmp))
             stable = (
@@ -644,7 +827,11 @@ def stable_snapshot_source(path: str):
             raise last_error
         raise SnapshotSourceError(source) from last_error
     try:
-        yield prepared
+        _stable_token = _STABLE_SOURCE.set(os.path.normcase(os.path.abspath(prepared)))
+        try:
+            yield prepared
+        finally:
+            _STABLE_SOURCE.reset(_stable_token)
     finally:
         _unlink_snapshot_tmp(prepared)
 
@@ -733,13 +920,18 @@ def _dedup_store(doc_id: str, path: str) -> tuple[list[str], dict[str, str]]:
     _doc_dir(doc_id)  # 保持每文档 manifest / full 目录结构与旧版本兼容
     names: list[str] = []
     parts: dict[str, str] = {}
-    with zipfile.ZipFile(ext_path(path)) as zf:
+    known = _recall_part_hashes(path) or {}
+    objects = _global_objects_dir() if known else None
+    with _parallel_installs(), zipfile.ZipFile(ext_path(path)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
             name = info.filename
-            with zf.open(info) as source:
-                h = _install_object_stream(source, part_name=name)
+            h = known.get(name)
+            if not (h and _OBJECT_HASH_RE.fullmatch(h) and _existing_object(objects, h)):
+                # 新内容（或哈希未知）：照旧边流式写入边重算哈希，以写入时算出的为准
+                with zf.open(info) as source:
+                    h = _install_object_stream(source, part_name=name)
             names.append(name)
             parts[name] = h
     return names, parts
@@ -1142,8 +1334,12 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
     }
 
 
-def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
+def _verify(doc_id: str, names: list[str], parts: dict[str, str],
+            *, expected_hash: str | None = None) -> bool:
     """重组到临时文件并验证能正常解析（保真自检）。
+
+    留底时传入 expected_hash（源文件整包哈希）：走 _verify_objects 轻量核对，结论等价、
+    不再重组整包。不传时保持原来的重组自检（导出/体检等场景沿用）。
 
     用 ZIP_STORED 重组：这个临时包写完就删，唯一用途是证明「对象齐全、能重组回
     可解析的 OpenXML 包」——压缩方式不影响这个结论。而 file_hash 哈希的是
@@ -1151,6 +1347,8 @@ def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
     照样成立。50 MB 稿实测：这一步 1436 ms → 145 ms，整次留底 2.0 s → 0.7 s，
     直接决定用户按下 Ctrl+S 之后我们要抢走多少 CPU。
     """
+    if expected_hash is not None:
+        return _verify_objects(doc_id, names, parts, expected_hash)
     # 自检暂存改放版本库 _tmp（启动清扫覆盖，可随库迁出 C 盘），不再落裸 %TEMP%。
     tmp_root = vault_dir() / "_tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1168,6 +1366,36 @@ def _verify(doc_id: str, names: list[str], parts: dict[str, str]) -> bool:
         return False
     finally:
         _unlink_snapshot_tmp(tmp)
+
+
+def _verify_objects(doc_id: str, names: list[str], parts: dict[str, str],
+                    expected_hash: str) -> bool:
+    """留底保真自检（轻量版）：对象逐个在池里且内容哈希对得上 + 整包哈希等于源文件。
+
+    与 _verify（重组临时包再解析）在下述前提下结论一致：对象按「未压缩内容的 xxh64」寻址，
+    源文件已经解析成功；每个 part 的内容都与源文件逐 part 相同，重组出来的包与源文件
+    只差 ZIP 封装（file_hash 本就不看封装），能否解析不会变。省掉的是把整份稿子再写
+    一遍临时包、再解析、再哈希（12 MB 稿约 0.3 s 与 12 MB 写盘）。对象的有效性仍走
+    _object_is_valid：本次刚写入的已在写入时校验；旧对象的校验缓存带文件签名，文件
+    被改写/截断/替换都会重算哈希。边界：同大小、同修改时间的静默位翻转只有深度体检能发现
+    （恢复时仍按哈希校验，不会恢复出错内容）。
+    """
+    try:
+        if not names or len(names) != len(set(names)) or set(names) != set(parts):
+            return False
+        if _package_content_hash_from_parts(parts) != expected_hash:
+            return False
+        objects = _global_objects_dir()
+        for name in names:
+            object_hash = str(parts[name])
+            if not _OBJECT_HASH_RE.fullmatch(object_hash):
+                return False
+            # 按 _object_path 解析出恢复时真正会读的那一份再核对
+            if not _object_is_valid(_object_path(doc_id, object_hash), object_hash):
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _change_summary(conn, latest_vid: str, new_pages: list, new_pc: int, old_pc: int) -> str:
@@ -1241,10 +1469,6 @@ def _snapshot_locked(
     source_path = os.path.abspath(source_path)
     if not os.path.exists(source_path):
         raise SnapshotSourceError(source_path)
-    deck = parse_pptx(source_path)
-    if deck.status != "ok":
-        error = getattr(deck, "error", "") or "invalid PPTX"
-        raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
 
     chash = content_hash or _file_hash(source_path)
     did = doc_id or doc_id_for(path)
@@ -1271,6 +1495,13 @@ def _snapshot_locked(
         conn.commit()
         return None
 
+    # 内容没变时上面已经返回：解析只为真正要留的新版本付一次（2026-12-09 前每次保存都先
+    # 整份解析，哪怕最后判定「没变」直接丢掉；复杂稿一次解析 0.2~0.5 s）。
+    deck = parse_pptx(source_path)
+    if deck.status != "ok":
+        error = getattr(deck, "error", "") or "invalid PPTX"
+        raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
+
     vid = _new_vid()
     _doc_dir(did)
     mode = "dedup"
@@ -1278,12 +1509,16 @@ def _snapshot_locked(
     parts: dict[str, str] = {}
     try:
         names, parts = _dedup_store(did, source_path)
-        if not _verify(did, names, parts):
+        if not _verify(did, names, parts, expected_hash=chash):
             mode = "full"
     except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
         mode = "full"
     if mode == "full":
-        shutil.copy2(ext_path(source_path), version_file(did, vid))
+        full_path = ext_path(str(version_file(did, vid)))
+        shutil.copyfile(ext_path(source_path), full_path)
+        with open(full_path, "rb+") as full_file:
+            os.fsync(full_file.fileno())   # 兜底件是唯一一份完整恢复点，落库前刷盘
+        shutil.copystat(ext_path(source_path), full_path)
         names, parts = [], {}
 
     manifest_path = _manifest_path(did, vid)
