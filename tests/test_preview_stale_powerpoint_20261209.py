@@ -210,3 +210,40 @@ def test_open_navigation_gives_up_early_when_no_powerpoint_opened_the_file(monke
     t0 = __import__("time").monotonic()
     assert actions._goto_already_open_presentation(r"C:\x\deck.pptx", 2, timeout_sec=20) is False
     assert __import__("time").monotonic() - t0 < 3
+
+
+def test_borrow_falls_back_to_document_window_when_not_in_rot(monkeypatch):
+    """2026-12-11 绿区压测：PowerPoint 刚被打开、还没登记 ROT，GetActiveObject 失败；
+    从可见文档窗口取 Application 借用，而不是报 COM server unavailable。"""
+    import types
+
+    from pptx_finder import actions
+
+    class _App:
+        pass
+
+    user_app = _App()
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {7000})
+    monkeypatch.setattr(renderer, "_initialize_renderer_com", lambda: None)
+    monkeypatch.setattr(renderer, "_release_local_app_reference", lambda: None)
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: pid == 7000)
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: 7000 if app is user_app else None)
+
+    def _no_rot(_prog):
+        raise RuntimeError("MK_E_UNAVAILABLE")
+
+    import win32com.client
+    monkeypatch.setattr(win32com.client, "GetActiveObject", _no_rot)
+    import win32process
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (1, 7000 if hwnd == 99 else 1))
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: None)   # Application.HWND 取不到
+    monkeypatch.setattr(actions, "_document_windows_with_frame",
+                        lambda target: iter([(99, types.SimpleNamespace(Application=user_app))]))
+    assert renderer._attach_borrowed_powerpoint() is user_app
+    assert renderer._state.app_mode == "borrowed" and renderer._state.app_borrowed_pid == 7000
+
+    # 窗口取不到时照旧报 ServerUnavailable（交给上层决定自启或失败）
+    renderer._state.app = None
+    monkeypatch.setattr(actions, "_document_windows_with_frame", lambda target: iter(()))
+    with pytest.raises(renderer.PowerPointServerUnavailable):
+        renderer._attach_borrowed_powerpoint()

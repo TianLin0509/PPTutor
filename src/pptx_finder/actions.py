@@ -301,7 +301,13 @@ def presentation_open_state(path: str) -> bool | None:
                 pass
 
 
-def _document_windows_via_accessibility(target: str):
+def _document_windows_via_accessibility(target: str | None):
+    """逐个给出匹配 target 的 DocumentWindow（target=None 时给出全部）。"""
+    for _frame, window in _document_windows_with_frame(target):
+        yield window
+
+
+def _document_windows_with_frame(target: str | None):
     """不经 ROT，从「可见的」PowerPoint 文档窗口直接取 DocumentWindow 对象。
 
     Office 冷启动后要等主窗口失去一次焦点才登记到 ROT（微软 KB238610），所以由我们
@@ -369,8 +375,8 @@ def _document_windows_via_accessibility(target: str):
                 continue
             try:
                 window = win32com.client.Dispatch(obj)
-                if _normalized_path(window.Presentation.FullName) == target:
-                    yield window
+                if target is None or _normalized_path(window.Presentation.FullName) == target:
+                    yield frame, window
             except Exception:  # noqa: BLE001 窗口还没就绪或不是文档窗口
                 continue
             finally:

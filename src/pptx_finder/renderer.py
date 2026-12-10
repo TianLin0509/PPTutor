@@ -601,10 +601,13 @@ def _attach_borrowed_powerpoint():
     try:
         app = win32com.client.GetActiveObject("PowerPoint.Application")
     except Exception:
-        _release_local_app_reference()
-        raise PowerPointServerUnavailable("the active PowerPoint COM server is unavailable") from None
+        app = _visible_powerpoint_app_via_window(existing_pids)
+        if app is None:
+            _release_local_app_reference()
+            raise PowerPointServerUnavailable("the active PowerPoint COM server is unavailable") from None
 
-    borrowed_pid = _pid_for_app(app)
+    borrowed_pid = _pid_for_app(app) or getattr(_state, "app_window_pid", None)
+    _state.app_window_pid = None
     if borrowed_pid is None and len(existing_pids) == 1:
         borrowed_pid = next(iter(existing_pids))
     if borrowed_pid is None:
@@ -625,6 +628,26 @@ def _attach_borrowed_powerpoint():
     _state.app_owned_handle = None
     log.info("borrowing active PowerPoint for a hidden read-only snapshot: pid=%s", borrowed_pid)
     return app
+
+
+def _visible_powerpoint_app_via_window(existing_pids) -> object | None:
+    """GetActiveObject 拿不到时（PowerPoint 冷启动后还没失去过焦点、没登记 ROT，KB238610），
+    从用户可见的文档窗口取 Application（与「打开到当前页」同一条路）。只认进程表里有的 PID。
+    2026-12-11 绿区压测：上一份稿刚由 PowerPoint 打开、窗口仍在，点预览报 COM server unavailable。"""
+    try:
+        import win32process  # type: ignore
+
+        from .actions import _document_windows_with_frame
+
+        for frame, window in _document_windows_with_frame(None):
+            # Application.HWND 常取不到：PID 直接按主窗口（PPTFrameClass）句柄读
+            pid = int(win32process.GetWindowThreadProcessId(frame)[1])
+            if pid in existing_pids and _pid_has_visible_window(pid):
+                _state.app_window_pid = pid
+                return window.Application
+    except Exception as exc:  # noqa: BLE001
+        log.debug("window-based PowerPoint attach unavailable: %s", exc)
+    return None
 
 
 def _demote_owned_session_if_shared(app) -> bool:

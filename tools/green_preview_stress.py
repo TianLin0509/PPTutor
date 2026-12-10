@@ -36,10 +36,10 @@ $PptExe = 'C:\Program Files\Microsoft Office\Root\Office16\POWERPNT.EXE'
 $Rounds = __ROUNDS__
 $Decks = @((Join-Path $Dir 'deck.pptx'))
 foreach ($p in ('__DECKS__' -split ';')) { if ($p) { $x = [Environment]::ExpandEnvironmentVariables($p); if (Test-Path -LiteralPath $x) { $Decks += $x } } }
-$sum = [ordered]@{ done = $false; version_expected = '__VER__'; decks = $Decks.Count; runs = 0; fails = 0; rows = @() }
+$sum = [ordered]@{ done = $false; version_expected = '__VER__'; decks = $Decks.Count; runs = 0; fails = 0; lingered = 0; rows = @() }
 function Save {
   $sum | ConvertTo-Json -Depth 5 -Compress | Set-Content -Path (Join-Path $Dir 'summary.json') -Encoding UTF8
-  [ordered]@{ done = $sum.done; runs = $sum.runs; fails = $sum.fails; error = $sum.error; version_installed = $sum.version_installed; decks = $sum.decks; leftover_hidden_ppt = $sum.leftover_hidden_ppt } | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'progress.json') -Encoding UTF8
+  [ordered]@{ done = $sum.done; runs = $sum.runs; fails = $sum.fails; error = $sum.error; version_installed = $sum.version_installed; decks = $sum.decks; leftover_hidden_ppt = $sum.leftover_hidden_ppt; lingered = $sum.lingered } | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'progress.json') -Encoding UTF8
 }
 function StartStub {
   $sd = Join-Path $Dir 'stub'; New-Item -ItemType Directory -Force -Path $sd | Out-Null
@@ -63,10 +63,26 @@ function StartUserPpt {
   Start-Sleep 15
   return $p
 }
+function Settle($keep) {
+  # 上一轮自检 Quit 掉的 PowerPoint 要 40-60 秒才真正退出；等它走完再开下一轮，超时按测试机清场
+  $t = Get-Date; $extra = @()
+  while (((Get-Date) - $t).TotalSeconds -lt 90) {
+    $extra = @(Get-Process POWERPNT -EA SilentlyContinue | ? { $keep -notcontains $_.Id })
+    if ($extra.Count -eq 0) { return }
+    Start-Sleep 2
+  }
+  $sum.lingered += 1
+  $extra | Stop-Process -Force -EA SilentlyContinue; Start-Sleep 3
+}
+function ClearAll {
+  Get-Process POWERPNT -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+  $t = Get-Date; while ((Get-Process POWERPNT -EA SilentlyContinue) -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep 1 }
+}
 function RunOne($state, $deck, $round) {
   $rep = Join-Path $Dir 'one.json'; Remove-Item $rep -EA SilentlyContinue
+  Settle $script:keep
   $t0 = Get-Date
-  $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', $deck, $rep) -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', ('"' + $deck + '"'), ('"' + $rep + '"')) -PassThru -WindowStyle Hidden
   $exit = -1
   if ($p.WaitForExit(600000)) { $exit = $p.ExitCode } else { Stop-Process -Id $p.Id -Force -EA SilentlyContinue }
   $r = $null; if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
@@ -89,11 +105,16 @@ try {
     if ($state -eq 'dead_user') { $dead = StartDeadShell }
     if ($state -like '*stub*') { $stub = StartStub; if (-not $stub) { $sum.error = 'stub did not start' } }
     if ($state -like 'user*' -or $state -eq 'dead_user') { $user = StartUserPpt }
+    $script:keep = @(Get-Process POWERPNT -EA SilentlyContinue | % { $_.Id })
     for ($i = 1; $i -le $Rounds; $i++) { foreach ($d in $Decks) { RunOne $state $d $i } }
     if ($user) { Stop-Process -Id $user.Id -Force -EA SilentlyContinue; Start-Sleep 3 }
     if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
     if ($dead) { $dead.Dispose() }
+    # 预览专属实例应在自检收尾后退出：给 90 秒退出时间，仍在的无窗口 PowerPoint 才算残留
+    $t = Get-Date
+    while ((Get-Process POWERPNT -EA SilentlyContinue | ? { $_.MainWindowHandle -eq 0 -and $_.Path -like 'C:\Program Files*' }) -and ((Get-Date) - $t).TotalSeconds -lt 90) { Start-Sleep 2 }
     Get-Process POWERPNT -EA SilentlyContinue | ? { $_.MainWindowHandle -eq 0 -and $_.Path -like 'C:\Program Files*' } | % { $sum.leftover_hidden_ppt = $_.Id }
+    ClearAll
   }
 } catch { $sum.error = $_.Exception.Message }
 $sum.done = $true
@@ -147,7 +168,7 @@ def main(argv: list[str]) -> int:
     out = Path(os.environ.get("TEMP", ".")) / "pptd-green-stress-summary.json"
     out.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({k: result.get(k) for k in ("done", "version_installed", "decks", "runs", "fails",
-                                                  "error", "leftover_hidden_ppt")}, ensure_ascii=False))
+                                                  "error", "leftover_hidden_ppt", "lingered")}, ensure_ascii=False))
     print("full summary:", out)
     ok = result.get("done") and not result.get("fails") and result.get("runs") and not result.get("leftover_hidden_ppt")
     return 0 if ok else 1
