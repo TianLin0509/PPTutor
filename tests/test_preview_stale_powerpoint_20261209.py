@@ -188,3 +188,25 @@ def test_protected_view_helper_of_user_powerpoint_does_not_block_open(monkeypatc
     # 父进程是无窗口的 POWERPNT（不是用户会话）时照样等
     monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
     assert renderer._headless_powerpoint_pids_that_block_open(rows) == {6000, 6100}
+
+
+def test_open_navigation_gives_up_early_when_no_powerpoint_opened_the_file(monkeypatch):
+    # .pptx 关联到 WPS：系统打开后根本没有 POWERPNT，不应空等满 20 秒（评审 r2 P2-2）
+    import sys
+    import types
+
+    from pptx_finder import actions
+
+    fake_pythoncom = types.SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
+    def _no_app(_progid):
+        raise RuntimeError("no PowerPoint")
+    fake_client = types.SimpleNamespace(GetActiveObject=_no_app)
+    monkeypatch.setitem(sys.modules, "pythoncom", fake_pythoncom)
+    monkeypatch.setitem(sys.modules, "win32com", types.SimpleNamespace(client=fake_client))
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_client)
+    monkeypatch.setattr(actions, "_document_windows_via_accessibility", lambda target: iter(()))
+    monkeypatch.setattr(actions, "_any_powerpoint_process", lambda: False)
+    monkeypatch.setattr(actions, "_OPEN_NO_POWERPOINT_GIVEUP_SEC", 0.2)
+    t0 = __import__("time").monotonic()
+    assert actions._goto_already_open_presentation(r"C:\x\deck.pptx", 2, timeout_sec=20) is False
+    assert __import__("time").monotonic() - t0 < 3

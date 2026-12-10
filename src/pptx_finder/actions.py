@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 _OPEN_ATTACH_TIMEOUT_SEC = 20.0   # 冷启动 PowerPoint 打开大稿可能要十几秒
 _OPEN_ATTACH_POLL_SEC = 0.08
+_OPEN_NO_POWERPOINT_GIVEUP_SEC = 6.0   # 这么久还没有 POWERPNT 进程：文件被 WPS 等别的程序打开了
 
 # 盘符根：`C:\`。形状固定为三个字符，永远不含空格——下面正是靠这一点才敢不加引号。
 _DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:\\$")
@@ -388,6 +389,19 @@ def _release_raw_com_pointer(address: int) -> None:
         pass
 
 
+def _any_powerpoint_process() -> bool:
+    """本机是否有 POWERPNT 进程（含无窗口的）；查不到进程表时按「有」处理，宁可多等。"""
+    try:
+        from .renderer import _process_snapshot
+
+        rows = _process_snapshot()
+    except Exception:  # noqa: BLE001
+        return True
+    if rows is None:
+        return True
+    return any(name.lower() == "powerpnt.exe" for _pid, _parent, name in rows)
+
+
 def _goto_already_open_presentation(
     path: str,
     page_no: int,
@@ -403,7 +417,8 @@ def _goto_already_open_presentation(
     pythoncom = None
     initialized = False
     target = _normalized_path(path)
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    started = time.monotonic()
+    deadline = started + max(0.0, float(timeout_sec))
     try:
         import pythoncom as _pythoncom  # type: ignore
         import win32com.client  # type: ignore
@@ -441,6 +456,9 @@ def _goto_already_open_presentation(
             except Exception as exc:  # noqa: BLE001 document may still be loading
                 log.debug("attach-only PowerPoint navigation not ready: %s", exc)
             if time.monotonic() >= deadline:
+                return False
+            if time.monotonic() >= started + _OPEN_NO_POWERPOINT_GIVEUP_SEC and not _any_powerpoint_process():
+                # 系统把 .pptx 交给了 WPS 等别的程序：没有 POWERPNT 就别空等满 20 秒（评审 r2 P2-2）
                 return False
             time.sleep(_OPEN_ATTACH_POLL_SEC)
     except Exception as exc:  # noqa: BLE001 COM is optional; shell open already succeeded
