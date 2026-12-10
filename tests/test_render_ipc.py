@@ -531,11 +531,12 @@ def test_renderer_diagnostics_never_waits_for_an_active_request_lock():
 
 
 def test_external_open_waits_for_headless_powerpoint_to_exit(monkeypatch):
-    process_states = iter(({77}, {77}, set()))
+    live = [(900, 4, "svchost.exe"), (77, 900, "POWERPNT.EXE")]   # 父进程（COM 激活服务）在
+    process_states = iter((live, live, live[:1]))
     monkeypatch.setattr(
         renderer,
-        "_powerpoint_process_ids",
-        lambda: next(process_states, set()),
+        "_process_snapshot",
+        lambda: next(process_states, live[:1]),
     )
     monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda _pid: False)
 
@@ -543,7 +544,8 @@ def test_external_open_waits_for_headless_powerpoint_to_exit(monkeypatch):
 
 
 def test_external_open_refuses_a_persistent_headless_powerpoint(monkeypatch):
-    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {77})
+    monkeypatch.setattr(renderer, "_process_snapshot",
+                        lambda: [(900, 4, "svchost.exe"), (77, 900, "POWERPNT.EXE")])
     monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda _pid: False)
 
     assert renderer.wait_for_external_open_ready(timeout_sec=0.0) is False

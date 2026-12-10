@@ -57,3 +57,28 @@ def test_get_app_only_tolerates_the_listed_foreign_processes(monkeypatch):
     monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {2448, 31337})
     with pytest.raises(renderer.PowerPointSessionBusy, match="already running"):
         renderer._get_app(foreign_pids={2448})
+
+
+def test_open_handoff_ignores_orphaned_windowless_leftover(monkeypatch):
+    """2026-12-10 公司电脑：父进程已退出的无窗口 POWERPNT 残留，不能让「打开到当前页」永远等。"""
+    rows = [(4, 0, "System"), (900, 4, "svchost.exe"),
+            (2448, 26172, "POWERPNT.EXE")]                    # 父进程 26172 已不在
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()
+    monkeypatch.setattr(renderer, "_process_snapshot", lambda: rows)
+    assert renderer.wait_for_external_open_ready(timeout_sec=0.1) is True
+
+
+def test_open_handoff_still_waits_for_live_headless_preview_instance(monkeypatch):
+    rows = [(4, 0, "System"), (900, 4, "svchost.exe"),
+            (5000, 900, "POWERPNT.EXE")]                      # COM 激活服务拉起、父进程在：预览实例
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == {5000}
+    monkeypatch.setattr(renderer, "_process_snapshot", lambda: rows)
+    assert renderer.wait_for_external_open_ready(timeout_sec=0.1) is False
+
+
+def test_open_handoff_visible_user_powerpoint_is_fine(monkeypatch):
+    rows = [(4, 0, "System"), (700, 4, "explorer.exe"), (6000, 700, "POWERPNT.EXE")]
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: True)
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()

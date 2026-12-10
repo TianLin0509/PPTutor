@@ -432,6 +432,27 @@ def _pid_has_visible_window(pid: int) -> bool:
         return True
 
 
+def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
+    """会让「用户打开文件」误落进无窗口会话的 POWERPNT 进程。
+
+    有可见窗口的是用户自己的 PowerPoint，放心交给系统打开。无窗口的分两种：
+    - 父进程还在（预览自启的实例由 COM 激活服务拉起，父进程常驻）：可能被系统复用，必须等它退出；
+    - 父进程已经不在：PowerPoint 主进程退出后留下的残留（2026-12-10 公司电脑：pid 2448，
+      父进程 26172 早已退出，无窗口、0 MB、杀不掉）。它不接受新的打开请求，等它退出只会永远等下去。
+    """
+    alive = {pid for pid, _parent, _name in rows}
+    blocking: set[int] = set()
+    for pid, parent, name in rows:
+        if pid <= 0 or name.lower() != "powerpnt.exe":
+            continue
+        if _pid_has_visible_window(pid):
+            continue
+        if parent > 0 and parent not in alive:
+            continue
+        blocking.add(pid)
+    return blocking
+
+
 def wait_for_external_open_ready(timeout_sec: float = 3.0) -> bool:
     """Wait until Windows cannot reuse a headless PowerPoint preview process.
 
@@ -440,8 +461,8 @@ def wait_for_external_open_ready(timeout_sec: float = 3.0) -> bool:
     """
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     while True:
-        pids = _powerpoint_process_ids()
-        if pids is not None and all(_pid_has_visible_window(pid) for pid in pids):
+        rows = _process_snapshot()
+        if rows is not None and not _headless_powerpoint_pids_that_block_open(rows):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:

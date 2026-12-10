@@ -11,7 +11,7 @@ from .config import PPT_EXTS
 
 log = logging.getLogger(__name__)
 
-_OPEN_ATTACH_TIMEOUT_SEC = 4.0
+_OPEN_ATTACH_TIMEOUT_SEC = 20.0   # 冷启动 PowerPoint 打开大稿可能要十几秒
 _OPEN_ATTACH_POLL_SEC = 0.08
 
 # 盘符根：`C:\`。形状固定为三个字符，永远不含空格——下面正是靠这一点才敢不加引号。
@@ -283,6 +283,71 @@ def presentation_open_state(path: str) -> bool | None:
                 pass
 
 
+def _document_windows_via_accessibility(target: str):
+    """不经 ROT，从「可见的」PowerPoint 文档窗口直接取 DocumentWindow 对象。
+
+    Office 冷启动后要等主窗口失去一次焦点才登记到 ROT（微软 KB238610），所以由我们
+    刚用系统方式打开的 PowerPoint，GetActiveObject 一直取不到，跳页永远失败（2026-12-10
+    田哥实测：没开任何 PPT 时点「打开到当前页」只打开不跳页）。这里按窗口类名找
+    PPTFrameClass → mdiClass，用 AccessibleObjectFromWindow(OBJID_NATIVEOM) 拿对象模型。
+    只看可见窗口：预览用的无窗口自动化实例不会被碰到。
+    """
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    import pythoncom  # type: ignore
+    import win32com.client  # type: ignore
+    import win32gui  # type: ignore
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                    ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    u = uuid.UUID("{00020400-0000-0000-C000-000000000046}")   # IID_IDispatch
+    iid = _GUID(u.time_low, u.time_mid, u.time_hi_version)
+    for i, b in enumerate(u.bytes[8:]):
+        iid.Data4[i] = b
+    oleacc = ctypes.WinDLL("oleacc")
+    frames: list[int] = []
+
+    def _top(hwnd, _extra):
+        try:
+            if win32gui.IsWindowVisible(hwnd) and win32gui.GetClassName(hwnd) == "PPTFrameClass":
+                frames.append(hwnd)
+        except Exception:  # noqa: BLE001
+            pass
+
+    win32gui.EnumWindows(_top, None)
+    for frame in frames:
+        children: list[int] = []
+
+        def _child(hwnd, _extra):
+            try:
+                if win32gui.GetClassName(hwnd) == "mdiClass":
+                    children.append(hwnd)
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            win32gui.EnumChildWindows(frame, _child, None)
+        except Exception:  # noqa: BLE001
+            continue
+        for hwnd in children:
+            ptr = ctypes.c_void_p()
+            hr = oleacc.AccessibleObjectFromWindow(wintypes.HWND(hwnd), ctypes.c_long(-16),
+                                                   ctypes.byref(iid), ctypes.byref(ptr))
+            if hr != 0 or not ptr.value:
+                continue
+            try:
+                window = win32com.client.Dispatch(
+                    pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch))
+                if _normalized_path(window.Presentation.FullName) == target:
+                    yield window
+            except Exception:  # noqa: BLE001 窗口还没就绪或不是文档窗口
+                continue
+
+
 def _goto_already_open_presentation(
     path: str,
     page_no: int,
@@ -307,6 +372,15 @@ def _goto_already_open_presentation(
         pythoncom.CoInitialize()
         initialized = True
         while True:
+            try:
+                for window in _document_windows_via_accessibility(target):
+                    if not 1 <= int(page_no) <= int(window.Presentation.Slides.Count):
+                        return False
+                    window.Activate()
+                    window.View.GotoSlide(int(page_no))
+                    return True
+            except Exception as exc:  # noqa: BLE001 窗口可能还在加载
+                log.debug("window-based PowerPoint navigation not ready: %s", exc)
             try:
                 app = win32com.client.GetActiveObject("PowerPoint.Application")
                 presentations = app.Presentations
