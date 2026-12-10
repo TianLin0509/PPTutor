@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 _OPEN_ATTACH_TIMEOUT_SEC = 20.0   # 冷启动 PowerPoint 打开大稿可能要十几秒
 _OPEN_ATTACH_POLL_SEC = 0.08
+_OPEN_NO_POWERPOINT_GIVEUP_SEC = 6.0   # 这么久还没有 POWERPNT 进程：文件被 WPS 等别的程序打开了
 
 # 盘符根：`C:\`。形状固定为三个字符，永远不含空格——下面正是靠这一点才敢不加引号。
 _DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:\\$")
@@ -197,9 +198,26 @@ def open_folder(path: str) -> bool:
     return False
 
 
+def _long_path(path: str) -> str:
+    """把 8.3 短名（如 L00807~1 这种用户目录）展开成长路径；PowerPoint 报的 FullName 永远是长路径。
+
+    2026-12-10 绿区实测：用户名 9 个字符时系统 TEMP 是短名形式，同一份文件两边写法不同，
+    「打开到当前页」找不到已打开的文档、跳页失败。文件不存在或展开失败时原样返回。"""
+    if os.name != "nt" or "~" not in path:
+        return path
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(str(path), buf, len(buf))
+        return buf.value if 0 < n < len(buf) else path
+    except Exception:  # noqa: BLE001
+        return path
+
+
 def _normalized_path(path: object) -> str:
     try:
-        return os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
+        return os.path.normcase(os.path.abspath(os.path.normpath(_long_path(str(path)))))
     except (OSError, TypeError, ValueError):
         return ""
 
@@ -340,12 +358,48 @@ def _document_windows_via_accessibility(target: str):
             if hr != 0 or not ptr.value:
                 continue
             try:
-                window = win32com.client.Dispatch(
-                    pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch))
+                # ObjectFromAddress 会自己 AddRef；AccessibleObjectFromWindow 交来的那一份引用
+                # 必须立刻还掉，否则用户关掉 PowerPoint 后进程因外部引用不退（评审 r2）
+                obj = pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch)
+            except Exception:  # noqa: BLE001
+                obj = None
+            finally:
+                _release_raw_com_pointer(ptr.value)
+            if obj is None:
+                continue
+            try:
+                window = win32com.client.Dispatch(obj)
                 if _normalized_path(window.Presentation.FullName) == target:
                     yield window
             except Exception:  # noqa: BLE001 窗口还没就绪或不是文档窗口
                 continue
+            finally:
+                obj = window = None
+
+
+def _release_raw_com_pointer(address: int) -> None:
+    """对裸 COM 接口指针调一次 IUnknown::Release（vtable 第 3 项）。"""
+    import ctypes
+
+    try:
+        vtbl = ctypes.cast(address, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        release(address)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _any_powerpoint_process() -> bool:
+    """本机是否有 POWERPNT 进程（含无窗口的）；查不到进程表时按「有」处理，宁可多等。"""
+    try:
+        from .renderer import _process_snapshot
+
+        rows = _process_snapshot()
+    except Exception:  # noqa: BLE001
+        return True
+    if rows is None:
+        return True
+    return any(name.lower() == "powerpnt.exe" for _pid, _parent, name in rows)
 
 
 def _goto_already_open_presentation(
@@ -356,14 +410,16 @@ def _goto_already_open_presentation(
 ) -> bool:
     """Best-effort navigation in a document already opened by Windows.
 
-    This deliberately uses ``GetActiveObject`` only.  It must never call
+    Attaches via the visible document window (AccessibleObjectFromWindow) or
+    ``GetActiveObject`` only.  It must never call
     ``Dispatch*`` or ``Presentations.Open``: doing so can expose the hidden,
     low-DPI preview automation session as the user's normal PowerPoint window.
     """
     pythoncom = None
     initialized = False
     target = _normalized_path(path)
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    started = time.monotonic()
+    deadline = started + max(0.0, float(timeout_sec))
     try:
         import pythoncom as _pythoncom  # type: ignore
         import win32com.client  # type: ignore
@@ -401,6 +457,9 @@ def _goto_already_open_presentation(
             except Exception as exc:  # noqa: BLE001 document may still be loading
                 log.debug("attach-only PowerPoint navigation not ready: %s", exc)
             if time.monotonic() >= deadline:
+                return False
+            if time.monotonic() >= started + _OPEN_NO_POWERPOINT_GIVEUP_SEC and not _any_powerpoint_process():
+                # 系统把 .pptx 交给了 WPS 等别的程序：没有 POWERPNT 就别空等满 20 秒（评审 r2 P2-2）
                 return False
             time.sleep(_OPEN_ATTACH_POLL_SEC)
     except Exception as exc:  # noqa: BLE001 COM is optional; shell open already succeeded

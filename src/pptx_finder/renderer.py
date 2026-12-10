@@ -234,8 +234,13 @@ def _process_snapshot() -> list[tuple[int, int, str]] | None:
                 return [] if ctypes.get_last_error() == 18 else None
             rows = []
             while True:
-                rows.append((int(entry.th32ProcessID),
-                             int(entry.th32ParentProcessID or 0), str(entry.szExeFile)))
+                # 0 个线程＝进程已经死了、只剩内核里的空壳（别的进程还攥着它的句柄）。
+                # 2026-12-10 公司电脑：POWERPNT pid 2448 threads=0 handles=0 挂了 6 天。
+                # 11-28 起改用本快照后它被当成「在跑的 PowerPoint」，借用会话从 1 个变 2 个、
+                # 认不出该借哪个，预览一直失败；旧的逐进程枚举读不到它的模块，天然跳过。
+                if int(entry.cntThreads or 0) > 0:
+                    rows.append((int(entry.th32ProcessID),
+                                 int(entry.th32ParentProcessID or 0), str(entry.szExeFile)))
                 ctypes.set_last_error(0)
                 if not process_next(snapshot, ctypes.byref(entry)):
                     # Do not turn a failed partial audit into "PowerPoint absent".
@@ -432,6 +437,53 @@ def _pid_has_visible_window(pid: int) -> bool:
         return True
 
 
+def _process_command_line(pid: int) -> str | None:
+    """读进程命令行（NtQueryInformationProcess / ProcessCommandLineInformation）；读不到返回 None。"""
+    if os.name != "nt" or int(pid or 0) <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            size = ctypes.c_ulong(0)
+            ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))
+            if not size.value:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            status = ntdll.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(size))
+            if status != 0:
+                return None
+
+            class _UnicodeString(ctypes.Structure):
+                _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                            ("Buffer", ctypes.c_void_p)]
+
+            us = _UnicodeString.from_buffer(buf)
+            if not us.Buffer or not us.Length:
+                return ""
+            return ctypes.wstring_at(us.Buffer, us.Length // 2)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _looks_com_activated(pid: int) -> bool:
+    """COM 拉起的 PowerPoint 命令行一定带 -Embedding 或 /automation；读不到命令行按「是」处理（保守）。"""
+    cmd = _process_command_line(pid)
+    if cmd is None:
+        return True
+    low = cmd.lower()
+    return "-embedding" in low or "/embedding" in low or "/automation" in low
+
+
 def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
     """会让「用户打开文件」误落进无窗口会话的 POWERPNT 进程。
 
@@ -441,13 +493,21 @@ def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
       父进程 26172 早已退出，无窗口、0 MB、杀不掉）。它不接受新的打开请求，等它退出只会永远等下去。
     """
     alive = {pid for pid, _parent, _name in rows}
+    ppt_pids = {pid for pid, _parent, name in rows if name.lower() == "powerpnt.exe"}
     blocking: set[int] = set()
     for pid, parent, name in rows:
         if pid <= 0 or name.lower() != "powerpnt.exe":
             continue
         if _pid_has_visible_window(pid):
             continue
-        if parent > 0 and parent not in alive:
+        if parent > 0 and parent not in alive and not _looks_com_activated(pid):
+            # 父进程已不在、而且不是 COM 拉起的（命令行没有 -Embedding / /automation）：
+            # 是用户打开文件后留下的残留。COM 拉起的无窗口实例（包括渲染子进程崩溃后
+            # 留下的预览实例）即使父进程没了也照样等，防止用户文件落进看不见的会话（评审 r1 P2-1）。
+            continue
+        if parent in ppt_pids and _pid_has_visible_window(parent):
+            # 父进程是用户那个有窗口的 PowerPoint：受保护视图的辅助进程
+            # （PPT16PVProcessClass，/Embedding），它跟着用户会话走，不接新的打开请求（评审 r3）
             continue
         blocking.add(pid)
     return blocking
@@ -547,6 +607,11 @@ def _attach_borrowed_powerpoint():
     borrowed_pid = _pid_for_app(app)
     if borrowed_pid is None and len(existing_pids) == 1:
         borrowed_pid = next(iter(existing_pids))
+    if borrowed_pid is None:
+        # 拿不到 HWND 时：用户自己的 PowerPoint 一定有可见窗口；恰好一个有窗口的就是它
+        visible = [pid for pid in existing_pids if _pid_has_visible_window(pid)]
+        if len(visible) == 1:
+            borrowed_pid = visible[0]
     if borrowed_pid is None or borrowed_pid not in existing_pids:
         _state.app = app
         _state.app_mode = "borrowed"
@@ -661,6 +726,15 @@ def _get_app(*, foreign_pids: set[int] | None = None):
     _state.app = app
     _state.app_mode = "owned"
     _state.app_borrowed_pid = None
+    if foreign_pids:
+        # 残留进程旁自启：DispatchEx 若实际连到了某个已有进程（HWND 指回旧 PID），绝不靠
+        # 「轮询新出现的 POWERPNT」兜底认领——那一刻别的程序也可能刚拉起一个（评审 r1 P2-2）
+        direct = _pid_for_app(app)
+        if direct is not None and direct in existing_pids:
+            _state.app_owned_pid = None
+            _release_local_app_reference()
+            raise PowerPointSessionBusy(
+                "DispatchEx attached to an existing PowerPoint; refusing ownership")
     owned_pid = _discover_owned_powerpoint_pid(app, existing_pids=existing_pids)
     if owned_pid is None or owned_pid in existing_pids:
         _state.app_owned_pid = None
