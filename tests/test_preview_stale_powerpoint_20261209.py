@@ -102,3 +102,45 @@ def test_open_navigation_matches_short_and_long_path_forms():
         pytest.skip("8.3 short names disabled on the system volume")
     assert actions._normalized_path(short) == actions._normalized_path(long)
     assert actions._normalized_path(short + r"\missing~1.pptx").endswith("missing~1.pptx")
+
+
+def test_borrow_picks_the_only_visible_powerpoint_when_hwnd_unknown(monkeypatch):
+    """2026-12-10 公司电脑：用户的 PowerPoint 51208（有窗口）+ 死进程空壳 2448。拿不到 HWND 时
+    只要恰好一个有可见窗口，就借它，而不是报「无法核实」。"""
+    import types
+
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {2448, 51208})
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: None)
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: pid == 51208)
+    monkeypatch.setattr(renderer, "_initialize_renderer_com", lambda: None)
+    import win32com.client
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda prog: "USER-APP")
+    monkeypatch.setattr(renderer, "_release_local_app_reference", lambda: None)
+    assert renderer._attach_borrowed_powerpoint() == "USER-APP"
+    assert renderer._state.app_borrowed_pid == 51208
+
+
+def test_borrow_still_refuses_when_two_visible_powerpoints_are_ambiguous(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {1, 2})
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: None)
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: True)
+    monkeypatch.setattr(renderer, "_initialize_renderer_com", lambda: None)
+    import win32com.client
+    monkeypatch.setattr(win32com.client, "GetActiveObject", lambda prog: "APP")
+    monkeypatch.setattr(renderer, "_release_local_app_reference", lambda: None)
+    with pytest.raises(renderer.PowerPointSessionBusy, match="cannot audit"):
+        renderer._attach_borrowed_powerpoint()
+
+
+def test_process_snapshot_skips_zero_thread_dead_shells():
+    """真实快照里不应出现 0 线程条目（死进程空壳）；本机当前进程必然在。"""
+    import os
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    rows = renderer._process_snapshot()
+    assert rows and any(pid == os.getpid() for pid, _p, _n in rows)

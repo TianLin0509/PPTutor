@@ -234,8 +234,13 @@ def _process_snapshot() -> list[tuple[int, int, str]] | None:
                 return [] if ctypes.get_last_error() == 18 else None
             rows = []
             while True:
-                rows.append((int(entry.th32ProcessID),
-                             int(entry.th32ParentProcessID or 0), str(entry.szExeFile)))
+                # 0 个线程＝进程已经死了、只剩内核里的空壳（别的进程还攥着它的句柄）。
+                # 2026-12-10 公司电脑：POWERPNT pid 2448 threads=0 handles=0 挂了 6 天。
+                # 11-28 起改用本快照后它被当成「在跑的 PowerPoint」，借用会话从 1 个变 2 个、
+                # 认不出该借哪个，预览一直失败；旧的逐进程枚举读不到它的模块，天然跳过。
+                if int(entry.cntThreads or 0) > 0:
+                    rows.append((int(entry.th32ProcessID),
+                                 int(entry.th32ParentProcessID or 0), str(entry.szExeFile)))
                 ctypes.set_last_error(0)
                 if not process_next(snapshot, ctypes.byref(entry)):
                     # Do not turn a failed partial audit into "PowerPoint absent".
@@ -547,6 +552,11 @@ def _attach_borrowed_powerpoint():
     borrowed_pid = _pid_for_app(app)
     if borrowed_pid is None and len(existing_pids) == 1:
         borrowed_pid = next(iter(existing_pids))
+    if borrowed_pid is None:
+        # 拿不到 HWND 时：用户自己的 PowerPoint 一定有可见窗口；恰好一个有窗口的就是它
+        visible = [pid for pid in existing_pids if _pid_has_visible_window(pid)]
+        if len(visible) == 1:
+            borrowed_pid = visible[0]
     if borrowed_pid is None or borrowed_pid not in existing_pids:
         _state.app = app
         _state.app_mode = "borrowed"
