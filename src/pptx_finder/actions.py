@@ -410,7 +410,8 @@ def _goto_already_open_presentation(
 ) -> bool:
     """Best-effort navigation in a document already opened by Windows.
 
-    This deliberately uses ``GetActiveObject`` only.  It must never call
+    Attaches via the visible document window (AccessibleObjectFromWindow) or
+    ``GetActiveObject`` only.  It must never call
     ``Dispatch*`` or ``Presentations.Open``: doing so can expose the hidden,
     low-DPI preview automation session as the user's normal PowerPoint window.
     """

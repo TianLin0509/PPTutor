@@ -2,7 +2,7 @@ r"""绿区真机压测（2026-12-10 田哥要求）：装上待测安装包，�
 反复跑「点预览（2 页）+ 打开并跳到第 2 页」，统计通过率和耗时。只回小文本摘要。
 
 状态：cold（PowerPoint 没开）/ user（用户 PowerPoint 开着另一份稿）/ stub（只有父进程已退出的无窗口残留）/
-user_stub（用户 PowerPoint + 残留同时在）。每种状态 × 每份稿 × ROUNDS 轮，每轮调一次
+user_stub（用户 PowerPoint + 残留同时在）/ dead_user（0 线程死空壳 + 用户 PowerPoint，公司电脑 12-10 实况）。每种状态 × 每份稿 × ROUNDS 轮，每轮调一次
 `PPT-Doctor.exe --preview-selftest <稿> <报告>`。
 
 用法：python tools/green_preview_stress.py <version> [--rounds 3] [--decks <绿区路径;...>]
@@ -49,6 +49,14 @@ function StartStub {
   [void]$m.WaitForExit(30000); Start-Sleep 2
   return (Get-Process POWERPNT -EA SilentlyContinue | ? { $_.Path -like ($sd + '*') } | Select -First 1)
 }
+function StartDeadShell {
+  # 公司电脑 12-10 实况：POWERPNT 进程已死（0 线程）但句柄未释放，进程表里还在
+  $sd = Join-Path $Dir 'stub'; New-Item -ItemType Directory -Force -Path $sd | Out-Null
+  Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $sd 'POWERPNT.EXE') -Force
+  $p = Start-Process -FilePath (Join-Path $sd 'POWERPNT.EXE') -ArgumentList '-n','3600','127.0.0.1' -WindowStyle Hidden -PassThru
+  Start-Sleep 1; $null = $p.Handle; $p.Kill(); Start-Sleep 1
+  return $p
+}
 function StartUserPpt {
   $other = Join-Path $Dir 'user-other.pptx'; Copy-Item (Join-Path $Dir 'deck.pptx') $other -Force
   $p = Start-Process -FilePath $PptExe -ArgumentList ('"' + $other + '"') -PassThru
@@ -76,13 +84,15 @@ try {
   Save
   if (Get-Process POWERPNT -EA SilentlyContinue) { $sum.error = 'PowerPoint already running on green; refusing'; $sum.done = $true; Save; exit 1 }
   $sum.version_installed = [string](Get-Item $Exe).VersionInfo.ProductVersion
-  foreach ($state in 'cold','user','stub','user_stub') {
-    $user = $null; $stub = $null
+  foreach ($state in 'cold','user','stub','user_stub','dead_user') {
+    $user = $null; $stub = $null; $dead = $null
+    if ($state -eq 'dead_user') { $dead = StartDeadShell }
     if ($state -like '*stub*') { $stub = StartStub; if (-not $stub) { $sum.error = 'stub did not start' } }
-    if ($state -like 'user*') { $user = StartUserPpt }
+    if ($state -like 'user*' -or $state -eq 'dead_user') { $user = StartUserPpt }
     for ($i = 1; $i -le $Rounds; $i++) { foreach ($d in $Decks) { RunOne $state $d $i } }
     if ($user) { Stop-Process -Id $user.Id -Force -EA SilentlyContinue; Start-Sleep 3 }
     if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
+    if ($dead) { $dead.Dispose() }
     Get-Process POWERPNT -EA SilentlyContinue | ? { $_.MainWindowHandle -eq 0 -and $_.Path -like 'C:\Program Files*' } | % { $sum.leftover_hidden_ppt = $_.Id }
   }
 } catch { $sum.error = $_.Exception.Message }
@@ -123,7 +133,7 @@ def main(argv: list[str]) -> int:
             break
     # 逐行明细分状态取回（整份一次回传可能被截断）
     rows = []
-    for state in ("cold", "user", "stub", "user_stub"):
+    for state in ("cold", "user", "stub", "user_stub", "dead_user"):
         try:
             raw = smoke._remote(
                 f"(Get-Content (Join-Path $env:USERPROFILE '{WORK}\\summary.json') -Raw -Encoding UTF8 | "
@@ -139,7 +149,8 @@ def main(argv: list[str]) -> int:
     print(json.dumps({k: result.get(k) for k in ("done", "version_installed", "decks", "runs", "fails",
                                                   "error", "leftover_hidden_ppt")}, ensure_ascii=False))
     print("full summary:", out)
-    return 0 if result.get("done") and not result.get("fails") and result.get("runs") else 1
+    ok = result.get("done") and not result.get("fails") and result.get("runs") and not result.get("leftover_hidden_ppt")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

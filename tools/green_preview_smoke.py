@@ -148,7 +148,7 @@ def main(argv: list[str]) -> int:
             continue
         if result.get("done"):
             break
-    ok = (bool(result.get("done")) and str(result.get("installed") or "").startswith(version)
+    ok = (bool(result.get("done")) and str(result.get("installed") or "").split(".")[:len(version.split("."))] == version.split(".")
           and result.get("normal") is True and result.get("stale_stub") is True)
     print(json.dumps({"version": version, "pass": ok, **result}, ensure_ascii=False))
     return 0 if ok else 1
