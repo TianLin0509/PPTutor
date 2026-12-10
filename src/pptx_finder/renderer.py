@@ -437,6 +437,53 @@ def _pid_has_visible_window(pid: int) -> bool:
         return True
 
 
+def _process_command_line(pid: int) -> str | None:
+    """读进程命令行（NtQueryInformationProcess / ProcessCommandLineInformation）；读不到返回 None。"""
+    if os.name != "nt" or int(pid or 0) <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            size = ctypes.c_ulong(0)
+            ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))
+            if not size.value:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            status = ntdll.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(size))
+            if status != 0:
+                return None
+
+            class _UnicodeString(ctypes.Structure):
+                _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                            ("Buffer", ctypes.c_void_p)]
+
+            us = _UnicodeString.from_buffer(buf)
+            if not us.Buffer or not us.Length:
+                return ""
+            return ctypes.wstring_at(us.Buffer, us.Length // 2)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _looks_com_activated(pid: int) -> bool:
+    """COM 拉起的 PowerPoint 命令行一定带 -Embedding 或 /automation；读不到命令行按「是」处理（保守）。"""
+    cmd = _process_command_line(pid)
+    if cmd is None:
+        return True
+    low = cmd.lower()
+    return "-embedding" in low or "/embedding" in low or "/automation" in low
+
+
 def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
     """会让「用户打开文件」误落进无窗口会话的 POWERPNT 进程。
 
@@ -452,7 +499,10 @@ def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
             continue
         if _pid_has_visible_window(pid):
             continue
-        if parent > 0 and parent not in alive:
+        if parent > 0 and parent not in alive and not _looks_com_activated(pid):
+            # 父进程已不在、而且不是 COM 拉起的（命令行没有 -Embedding / /automation）：
+            # 是用户打开文件后留下的残留。COM 拉起的无窗口实例（包括渲染子进程崩溃后
+            # 留下的预览实例）即使父进程没了也照样等，防止用户文件落进看不见的会话（评审 r1 P2-1）。
             continue
         blocking.add(pid)
     return blocking
@@ -671,6 +721,15 @@ def _get_app(*, foreign_pids: set[int] | None = None):
     _state.app = app
     _state.app_mode = "owned"
     _state.app_borrowed_pid = None
+    if foreign_pids:
+        # 残留进程旁自启：DispatchEx 若实际连到了某个已有进程（HWND 指回旧 PID），绝不靠
+        # 「轮询新出现的 POWERPNT」兜底认领——那一刻别的程序也可能刚拉起一个（评审 r1 P2-2）
+        direct = _pid_for_app(app)
+        if direct is not None and direct in existing_pids:
+            _state.app_owned_pid = None
+            _release_local_app_reference()
+            raise PowerPointSessionBusy(
+                "DispatchEx attached to an existing PowerPoint; refusing ownership")
     owned_pid = _discover_owned_powerpoint_pid(app, existing_pids=existing_pids)
     if owned_pid is None or owned_pid in existing_pids:
         _state.app_owned_pid = None

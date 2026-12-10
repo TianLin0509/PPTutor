@@ -64,6 +64,8 @@ def test_open_handoff_ignores_orphaned_windowless_leftover(monkeypatch):
     rows = [(4, 0, "System"), (900, 4, "svchost.exe"),
             (2448, 26172, "POWERPNT.EXE")]                    # 父进程 26172 已不在
     monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
+    monkeypatch.setattr(renderer, "_process_command_line",
+                        lambda pid: '"POWERPNT.EXE" "C:\Desktop\a.pptx" /ou ""')
     assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()
     monkeypatch.setattr(renderer, "_process_snapshot", lambda: rows)
     assert renderer.wait_for_external_open_ready(timeout_sec=0.1) is True
@@ -144,3 +146,34 @@ def test_process_snapshot_skips_zero_thread_dead_shells():
         pytest.skip("Windows only")
     rows = renderer._process_snapshot()
     assert rows and any(pid == os.getpid() for pid, _p, _n in rows)
+
+
+def test_orphaned_but_com_activated_preview_instance_still_blocks_open(monkeypatch):
+    """评审 r1 P2-1：渲染子进程崩溃后留下的预览实例（父进程没了，但命令行带 -Embedding）仍要等。"""
+    rows = [(4, 0, "System"), (5000, 31337, "POWERPNT.EXE")]
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
+    monkeypatch.setattr(renderer, "_process_command_line",
+                        lambda pid: '"POWERPNT.EXE" /AUTOMATION -Embedding')
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == {5000}
+    monkeypatch.setattr(renderer, "_process_command_line", lambda pid: None)   # 读不到：保守等待
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == {5000}
+    monkeypatch.setattr(renderer, "_process_command_line",
+                        lambda pid: '"POWERPNT.EXE" "C:\\a.pptx" /ou ""')     # 用户打开留下的残留
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()
+
+
+def test_foreign_path_refuses_when_dispatch_attaches_to_existing_process(monkeypatch):
+    """评审 r1 P2-2：残留进程旁自启时，DispatchEx 若连到已有进程，绝不靠轮询认领。"""
+    import win32com.client
+
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {2448})
+    monkeypatch.setattr(renderer, "_initialize_renderer_com", lambda: None)
+    monkeypatch.setattr(win32com.client, "DispatchEx", lambda prog: "APP")
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: 2448)
+    monkeypatch.setattr(renderer, "_release_local_app_reference", lambda: None)
+    called = []
+    monkeypatch.setattr(renderer, "_discover_owned_powerpoint_pid",
+                        lambda *a, **k: called.append(1) or 7777)
+    with pytest.raises(renderer.PowerPointSessionBusy, match="attached to an existing"):
+        renderer._get_app(foreign_pids={2448})
+    assert called == []
