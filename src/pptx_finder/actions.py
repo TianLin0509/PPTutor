@@ -357,12 +357,35 @@ def _document_windows_via_accessibility(target: str):
             if hr != 0 or not ptr.value:
                 continue
             try:
-                window = win32com.client.Dispatch(
-                    pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch))
+                # ObjectFromAddress 会自己 AddRef；AccessibleObjectFromWindow 交来的那一份引用
+                # 必须立刻还掉，否则用户关掉 PowerPoint 后进程因外部引用不退（评审 r2）
+                obj = pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch)
+            except Exception:  # noqa: BLE001
+                obj = None
+            finally:
+                _release_raw_com_pointer(ptr.value)
+            if obj is None:
+                continue
+            try:
+                window = win32com.client.Dispatch(obj)
                 if _normalized_path(window.Presentation.FullName) == target:
                     yield window
             except Exception:  # noqa: BLE001 窗口还没就绪或不是文档窗口
                 continue
+            finally:
+                obj = window = None
+
+
+def _release_raw_com_pointer(address: int) -> None:
+    """对裸 COM 接口指针调一次 IUnknown::Release（vtable 第 3 项）。"""
+    import ctypes
+
+    try:
+        vtbl = ctypes.cast(address, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        release(address)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _goto_already_open_presentation(
