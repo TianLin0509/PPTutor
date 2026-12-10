@@ -68,10 +68,12 @@ try {
   $stubDir = Join-Path $Dir 'stub'
   New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
   Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $stubDir 'POWERPNT.EXE') -Force
-  $stub = Start-Process -FilePath (Join-Path $stubDir 'POWERPNT.EXE') -ArgumentList '-n','600','127.0.0.1' -PassThru -WindowStyle Hidden
+  # stub is started through a cmd that exits at once: like the real leftover, its parent process is gone
+  Start-Process -FilePath cmd.exe -ArgumentList '/c','start','""','/b',(Join-Path $stubDir 'POWERPNT.EXE'),'-n','600','127.0.0.1' -WindowStyle Hidden -Wait
   Start-Sleep 2
+  $stub = Get-Process POWERPNT -EA SilentlyContinue | ? { $_.Path -like ($stubDir + '*') } | Select -First 1
   RunSelftest 'stale_stub'
-  Stop-Process -Id $stub.Id -Force -EA SilentlyContinue
+  if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
   Remove-Item $Setup -Force -EA SilentlyContinue
 } catch { $res.error = $_.Exception.Message }
 $res.done = $true

@@ -64,6 +64,61 @@ def _render_pages(renderer, deck: str, tag: str) -> list[dict]:
     return rows
 
 
+def _open_at_page_check(renderer, deck: str, page: int = 2) -> dict:
+    """「打开并跳到当前页」：与界面同一条路——先交接预览会话、等系统可安全打开，再由
+    Windows 打开原文件并只读附着跳页。只关闭本自检打开的那份副本；PowerPoint 是本自检
+    拉起的（打开前不存在）且里面已没有其他文档时才退出。"""
+    from . import actions
+
+    t0 = time.monotonic()
+    row = {"scenario": "open_at_page", "page": page, "ok": False, "sec": 0.0,
+           "png_bytes": 0, "category": "", "error": ""}
+    try:
+        renderer.shutdown()
+        before = renderer._powerpoint_process_ids() or set()
+        if not renderer.wait_for_external_open_ready(timeout_sec=10.0):
+            row["error"] = "handoff_busy: a headless PowerPoint blocks shell-open"
+            return row
+        opened, jumped = actions.open_at_page(deck, page)
+        row["ok"] = bool(opened and jumped)
+        if not row["ok"]:
+            row["error"] = f"opened={opened} jumped={jumped}"
+        _close_opened_copy(deck, before)
+    except Exception as exc:  # noqa: BLE001
+        row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    row["sec"] = round(time.monotonic() - t0, 2)
+    return row
+
+
+def _close_opened_copy(deck: str, before: set[int]) -> None:
+    """只关本自检打开的那份副本；PowerPoint 是本自检拉起的、且已没有其他文档时才退出。
+    冷启动的 PowerPoint 不在 ROT 里，从文档窗口取对象（与跳页同一条路）。"""
+    import pythoncom
+
+    from . import actions, renderer
+
+    pythoncom.CoInitialize()
+    try:
+        target = actions._normalized_path(deck)
+        for window in list(actions._document_windows_via_accessibility(target)):
+            app = window.Application
+            pres = window.Presentation
+            pres.Saved = True
+            pres.Close()
+            time.sleep(1)
+            pid = renderer._pid_for_app(app)
+            if int(app.Presentations.Count) == 0 and pid is not None and pid not in before:
+                app.Quit()
+            break
+    except Exception:  # noqa: BLE001 收尾尽力而为
+        pass
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _run(deck_src: str) -> dict:
     work = Path(tempfile.mkdtemp(prefix="pptd-preview-selftest-"))
     os.environ["PPTX_FINDER_DATA_DIR"] = str(work / "data")
@@ -107,6 +162,10 @@ def _run(deck_src: str) -> dict:
                     pass
         else:
             results += _render_pages(renderer, str(deck), "borrowed-user-session")
+        # 打开并跳页（用户双击结果 / 「打开到当前页」）：用另一份副本，避免和上面的预览快照混淆
+        deck3 = work / ("deck-open" + Path(deck_src).suffix)
+        shutil.copy2(deck_src, deck3)
+        results.append(_open_at_page_check(renderer, str(deck3)))
     finally:
         try:
             renderer.shutdown()
