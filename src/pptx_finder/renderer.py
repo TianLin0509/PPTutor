@@ -493,6 +493,7 @@ def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
       父进程 26172 早已退出，无窗口、0 MB、杀不掉）。它不接受新的打开请求，等它退出只会永远等下去。
     """
     alive = {pid for pid, _parent, _name in rows}
+    ppt_pids = {pid for pid, _parent, name in rows if name.lower() == "powerpnt.exe"}
     blocking: set[int] = set()
     for pid, parent, name in rows:
         if pid <= 0 or name.lower() != "powerpnt.exe":
@@ -503,6 +504,10 @@ def _headless_powerpoint_pids_that_block_open(rows) -> set[int]:
             # 父进程已不在、而且不是 COM 拉起的（命令行没有 -Embedding / /automation）：
             # 是用户打开文件后留下的残留。COM 拉起的无窗口实例（包括渲染子进程崩溃后
             # 留下的预览实例）即使父进程没了也照样等，防止用户文件落进看不见的会话（评审 r1 P2-1）。
+            continue
+        if parent in ppt_pids and _pid_has_visible_window(parent):
+            # 父进程是用户那个有窗口的 PowerPoint：受保护视图的辅助进程
+            # （PPT16PVProcessClass，/Embedding），它跟着用户会话走，不接新的打开请求（评审 r3）
             continue
         blocking.add(pid)
     return blocking

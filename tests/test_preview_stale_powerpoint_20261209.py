@@ -177,3 +177,14 @@ def test_foreign_path_refuses_when_dispatch_attaches_to_existing_process(monkeyp
     with pytest.raises(renderer.PowerPointSessionBusy, match="attached to an existing"):
         renderer._get_app(foreign_pids={2448})
     assert called == []
+
+
+def test_protected_view_helper_of_user_powerpoint_does_not_block_open(monkeypatch):
+    # 用户 PowerPoint 6000 开着一份受保护视图的稿 → 无窗口子进程 6100（/Embedding，父=6000）
+    rows = [(4, 0, "System"), (700, 4, "explorer.exe"), (6000, 700, "POWERPNT.EXE"),
+            (6100, 6000, "POWERPNT.EXE")]
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: pid == 6000)
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()
+    # 父进程是无窗口的 POWERPNT（不是用户会话）时照样等
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: False)
+    assert renderer._headless_powerpoint_pids_that_block_open(rows) == {6000, 6100}
