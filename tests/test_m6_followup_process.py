@@ -159,6 +159,7 @@ def _kernel(monkeypatch, *, fail=False):
         pid, parent, exe = rows[state.pos]
         ptr._obj.th32ProcessID = pid
         ptr._obj.th32ParentProcessID = parent
+        ptr._obj.cntThreads = 3          # 活进程至少 1 个线程（0 线程的死空壳会被快照过滤）
         ptr._obj.szExeFile = exe
         return True
     def first(handle, ptr):
