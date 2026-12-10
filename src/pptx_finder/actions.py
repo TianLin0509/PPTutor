@@ -197,9 +197,26 @@ def open_folder(path: str) -> bool:
     return False
 
 
+def _long_path(path: str) -> str:
+    """把 8.3 短名（如 L00807~1 这种用户目录）展开成长路径；PowerPoint 报的 FullName 永远是长路径。
+
+    2026-12-10 绿区实测：用户名 9 个字符时系统 TEMP 是短名形式，同一份文件两边写法不同，
+    「打开到当前页」找不到已打开的文档、跳页失败。文件不存在或展开失败时原样返回。"""
+    if os.name != "nt" or "~" not in path:
+        return path
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(str(path), buf, len(buf))
+        return buf.value if 0 < n < len(buf) else path
+    except Exception:  # noqa: BLE001
+        return path
+
+
 def _normalized_path(path: object) -> str:
     try:
-        return os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
+        return os.path.normcase(os.path.abspath(os.path.normpath(_long_path(str(path)))))
     except (OSError, TypeError, ValueError):
         return ""
 

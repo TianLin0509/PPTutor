@@ -82,3 +82,23 @@ def test_open_handoff_visible_user_powerpoint_is_fine(monkeypatch):
     rows = [(4, 0, "System"), (700, 4, "explorer.exe"), (6000, 700, "POWERPNT.EXE")]
     monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: True)
     assert renderer._headless_powerpoint_pids_that_block_open(rows) == set()
+
+
+def test_open_navigation_matches_short_and_long_path_forms():
+    """2026-12-10 绿区：TEMP 是 8.3 短名，PowerPoint 报长路径，两边必须归一成同一个。"""
+    import ctypes
+    import os
+    import sys
+
+    from pptx_finder import actions
+
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    long = os.environ.get("ProgramFiles", r"C:\Program Files")
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(long, buf, len(buf))
+    short = buf.value if n else long
+    if "~" not in short:
+        pytest.skip("8.3 short names disabled on the system volume")
+    assert actions._normalized_path(short) == actions._normalized_path(long)
+    assert actions._normalized_path(short + r"\missing~1.pptx").endswith("missing~1.pptx")

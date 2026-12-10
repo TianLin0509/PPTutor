@@ -68,11 +68,17 @@ try {
   $stubDir = Join-Path $Dir 'stub'
   New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
   Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $stubDir 'POWERPNT.EXE') -Force
-  # stub is started through a cmd that exits at once: like the real leftover, its parent process is gone
-  Start-Process -FilePath cmd.exe -ArgumentList '/c','start','""','/b',(Join-Path $stubDir 'POWERPNT.EXE'),'-n','600','127.0.0.1' -WindowStyle Hidden -Wait
+  # stub is started by an intermediate powershell that exits at once, so (like the real leftover)
+  # its parent is gone. Wait only for that intermediate process: Start-Process -Wait would also
+  # wait for the whole child tree, i.e. for the stub itself to finish.
+  $inner = "Start-Process -FilePath '" + (Join-Path $stubDir 'POWERPNT.EXE') + "' -ArgumentList '-n','900','127.0.0.1' -WindowStyle Hidden"
+  $mid = Start-Process powershell -ArgumentList '-NoProfile','-Command',$inner -WindowStyle Hidden -PassThru
+  [void]$mid.WaitForExit(30000)
   Start-Sleep 2
   $stub = Get-Process POWERPNT -EA SilentlyContinue | ? { $_.Path -like ($stubDir + '*') } | Select -First 1
+  $res.stub_running = [bool]$stub
   RunSelftest 'stale_stub'
+  if (-not $stub) { $res.stale_stub.all_pass = $false; $res.stale_stub.error = 'leftover stub did not start' }
   if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
   Remove-Item $Setup -Force -EA SilentlyContinue
 } catch { $res.error = $_.Exception.Message }
