@@ -71,48 +71,76 @@ def _open_at_page_check(renderer, deck: str, page: int = 2) -> dict:
            "png_bytes": 0, "category": "", "error": ""}
     try:
         renderer.shutdown()
-        before = renderer._powerpoint_process_ids() or set()
         if not renderer.wait_for_external_open_ready(timeout_sec=10.0):
             row["error"] = "handoff_busy: a headless PowerPoint blocks shell-open"
             return row
+        before = renderer._powerpoint_process_ids()
+        if before is None:
+            raise RuntimeError("无法核对已有 PowerPoint 进程，未打开测试副本")
         opened, jumped = actions.open_at_page(deck, page)
         row["ok"] = bool(opened and jumped)
         if not row["ok"]:
             row["error"] = f"opened={opened} jumped={jumped}"
         _close_opened_copy(deck, before)
     except Exception as exc:  # noqa: BLE001
+        row["ok"] = False
         row["error"] = f"{type(exc).__name__}: {exc}"[:300]
     row["sec"] = round(time.monotonic() - t0, 2)
     return row
 
 
 def _close_opened_copy(deck: str, before: set[int]) -> None:
-    """只关本自检打开的那份副本；PowerPoint 是本自检拉起的、且已没有其他文档时才退出。
-    冷启动的 PowerPoint 不在 ROT 里，从文档窗口取对象（与跳页同一条路）。"""
+    """新开的独立测试窗口点关闭，借用的 PowerPoint 仅关测试副本。"""
     import pythoncom
+    import win32con
+    import win32gui
+    import win32process
 
-    from . import actions, renderer
+    from . import actions
 
     pythoncom.CoInitialize()
     try:
         target = actions._normalized_path(deck)
-        for window in list(actions._document_windows_via_accessibility(target)):
-            app = window.Application
+        if not target:
+            raise RuntimeError("无法确认测试副本路径，保留当前窗口")
+        for frame, window in actions._document_windows_with_frame(target):
             pres = window.Presentation
+            if actions._normalized_path(pres.FullName) != target:
+                continue
+            # 先关闭 Presentation 再查询 Application.HWND 可能只剩空壳，丢失原文档窗口。
+            # 在测试稿仍打开时用原生窗口核对进程。即便独占也不退出整个 Application。
+            pid = win32process.GetWindowThreadProcessId(frame)[1]
+            app = window.Application
+            own_frame = (
+                pid > 0 and pid not in before
+                and int(app.Presentations.Count) == 1 and int(app.Windows.Count) == 1
+                and int(app.ProtectedViewWindows.Count) == 0
+            )
+            if not own_frame:
+                pres.Saved = True
+                pres.Close()
+                return
+            if (actions._normalized_path(window.Presentation.FullName) != target
+                    or win32process.GetWindowThreadProcessId(frame)[1] != pid):
+                raise RuntimeError("测试窗口已经变化，保留当前窗口")
             pres.Saved = True
-            pres.Close()
-            time.sleep(1)
-            pid = renderer._pid_for_app(app)
-            if int(app.Presentations.Count) == 0 and pid is not None and pid not in before:
-                app.Quit()
+            win32gui.PostMessage(frame, win32con.WM_CLOSE, 0, 0)
+            # 释放自动化对象并结束窗口枚举，避免自检自己持有等待退出的 Office。
+            del app, pres, window
             break
-    except Exception:  # noqa: BLE001 收尾尽力而为
-        pass
+        else:
+            raise RuntimeError("未定位到打开的测试副本，未关闭任何窗口")
     finally:
         try:
             pythoncom.CoUninitialize()
         except Exception:  # noqa: BLE001
             pass
+
+    deadline = time.monotonic() + 10
+    while win32gui.IsWindow(frame):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("测试窗口尚未关闭，已保留现场")
+        time.sleep(0.1)
 
 
 def _run(deck_src: str) -> dict:
