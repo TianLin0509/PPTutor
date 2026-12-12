@@ -749,6 +749,9 @@ class MaterialTabWidget(QWidget):
         self.empty_primary = QPushButton("")
         self.empty_primary.setObjectName("mtPrimary")
         self.empty_secondary = QPushButton("")
+        self._empty_actions = {}
+        self.empty_primary.clicked.connect(self._run_empty_action)
+        self.empty_secondary.clicked.connect(self._run_empty_action)
         self.empty_primary.hide()
         self.empty_secondary.hide()
         self.empty_secondary.setObjectName("mtSecondary")
@@ -1272,18 +1275,20 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             self._show_empty("没有符合条件的素材", f"换个词，或点「全部」看所有 {len(self._all)} 个素材。",
                              ("清空搜索，看全部", self._clear_filters), None)
 
+    def _run_empty_action(self):
+        action = self._empty_actions.get(self.sender())
+        if action is not None:
+            action()
+
     def _show_empty(self, title, tip, primary, secondary):
         self.empty_title.setText(title)
         self.empty_tip.setText(tip)
+        self._empty_actions.clear()
         for button, spec in ((self.empty_primary, primary), (self.empty_secondary, secondary)):
-            try:
-                button.clicked.disconnect()
-            except (RuntimeError, TypeError):
-                pass
             button.setVisible(spec is not None)
             if spec is not None:
                 button.setText(spec[0])
-                button.clicked.connect(spec[1])
+                self._empty_actions[button] = spec[1]
         self.stack.setCurrentWidget(self.empty)
 
     def _clear_filters(self):

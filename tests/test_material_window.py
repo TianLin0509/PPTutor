@@ -362,6 +362,22 @@ def test_material_window_shell_hosts_tab_without_native_children(qtbot, core, tm
 
 
 # ---------- m1 第二轮评审：嵌入主窗的问题 ----------
+def test_empty_buttons_only_switch_their_own_actions(qtbot, core, tmp_path):
+    tab, _ = _tab(qtbot, tmp_path)
+    calls = []
+    observed = []
+    try:
+        tab.empty_primary.clicked.connect(lambda: observed.append(True))
+        tab._show_empty("收藏", "", ("旧动作", lambda: calls.append("old")), None)
+        tab._show_empty("正在读取", "", None, None)
+        tab._show_empty("筛选", "", ("清空", lambda: calls.append("clear")), None)
+        tab.empty_primary.click()
+        assert calls == ["clear"]
+        assert observed == [True]
+    finally:
+        tab.shutdown()
+
+
 def test_loading_state_hides_both_empty_buttons(qtbot, core, tmp_path):
     """MF-3：加载中只显示「正在读取素材…」，两个空态按钮都不可见。"""
     tab = MaterialTabWidget(component_center=_Center(), library=MaterialLibrary(tmp_path / "lib"))
