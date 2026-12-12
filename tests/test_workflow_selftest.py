@@ -1,6 +1,9 @@
 """The installed smoke route itself must run end to end with deterministic frames in CI."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import fixtures_gen as fx
 from PySide6.QtCore import QTimer
@@ -34,6 +37,69 @@ def test_packaged_workflow_route_without_office(qtbot, tmp_path, monkeypatch):
     data = json.loads(report.read_text(encoding="utf8"))
     assert code == 0 and data["all_pass"], data
     assert data["results"][0]["recovered"] and calls[:2] == [1, 2]
+
+
+@pytest.mark.parametrize(("before", "documents", "protected", "expected"), [
+    (set(), 1, 0, ["frame"]),
+    ({42}, 1, 0, ["copy"]),
+    (set(), 2, 0, ["copy"]),
+    (set(), 1, 1, ["copy"]),
+])
+def test_selftest_closes_only_the_proven_test_frame(
+    tmp_path, monkeypatch, before, documents, protected, expected,
+):
+    import sys
+    from pptx_finder import actions
+
+    calls = []
+    deck = str(tmp_path / "deck-open.pptx")
+    pres = SimpleNamespace(FullName=deck, Saved=True, Close=lambda: calls.append("copy"))
+    app = SimpleNamespace(Presentations=SimpleNamespace(Count=documents),
+                          Windows=SimpleNamespace(Count=documents),
+                          ProtectedViewWindows=SimpleNamespace(Count=protected))
+    win = SimpleNamespace(Presentation=pres, Application=app)
+    monkeypatch.setattr(actions, "_document_windows_with_frame", lambda path: [(11, win)])
+    monkeypatch.setattr(actions, "_document_windows_via_accessibility", lambda path: [win])
+    monkeypatch.setitem(sys.modules, "pythoncom", SimpleNamespace(
+        CoInitialize=lambda: None, CoUninitialize=lambda: None))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda hwnd: (1, 42)))
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_CLOSE=16))
+
+    def close(hwnd, msg, wparam, lparam):
+        assert (hwnd, msg, wparam, lparam) == (11, 16, 0, 0)
+        calls.append("frame")
+
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        PostMessage=close, IsWindow=lambda hwnd: not calls))
+    preview_selftest._close_opened_copy(deck, before)
+    assert calls == expected
+
+
+def test_open_check_cannot_assume_unknown_processes_are_its_own(monkeypatch, tmp_path):
+    from pptx_finder import actions
+
+    opened = []
+    renderer = SimpleNamespace(shutdown=lambda: None, _powerpoint_process_ids=lambda: None,
+                               wait_for_external_open_ready=lambda **kwargs: True)
+    monkeypatch.setattr(actions, "open_at_page", lambda *a: opened.append(a) or (True, True))
+    monkeypatch.setattr(preview_selftest, "_close_opened_copy", lambda *args: None)
+    outcome = preview_selftest._open_at_page_check(renderer, str(tmp_path / "deck-open.pptx"))
+    assert not outcome["ok"] and outcome["error"] and not opened
+
+
+def test_selftest_reports_incomplete_cleanup_even_when_jump_succeeded(monkeypatch, tmp_path):
+    from pptx_finder import actions
+
+    def cannot_close(*args):
+        raise RuntimeError("window changed")
+
+    renderer = SimpleNamespace(shutdown=lambda: None, _powerpoint_process_ids=lambda: set(),
+                               wait_for_external_open_ready=lambda **kwargs: True)
+    monkeypatch.setattr(actions, "open_at_page", lambda *a: (True, True))
+    monkeypatch.setattr(preview_selftest, "_close_opened_copy", cannot_close)
+    outcome = preview_selftest._open_at_page_check(renderer, str(tmp_path / "deck-open.pptx"))
+    assert not outcome["ok"] and "window changed" in outcome["error"]
 
 
 def test_stress_requires_every_requested_deck_state_and_round(monkeypatch):
