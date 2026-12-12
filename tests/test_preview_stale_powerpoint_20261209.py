@@ -247,3 +247,25 @@ def test_borrow_falls_back_to_document_window_when_not_in_rot(monkeypatch):
     monkeypatch.setattr(actions, "_document_windows_with_frame", lambda target: iter(()))
     with pytest.raises(renderer.PowerPointServerUnavailable):
         renderer._attach_borrowed_powerpoint()
+
+
+def test_borrow_skips_a_disappearing_frame_without_leaking_its_pid(monkeypatch):
+    import types
+    import win32process
+    from pptx_finder import actions
+
+    class Closing:
+        @property
+        def Application(self):
+            raise RuntimeError("document closing")
+
+    app = object()
+    monkeypatch.setattr(renderer._state, "app_window_pid", 77, raising=False)
+    monkeypatch.setattr(renderer, "_pid_has_visible_window", lambda pid: True)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda frame: (1, frame))
+    windows = [(101, Closing()), (102, types.SimpleNamespace(Application=app))]
+    monkeypatch.setattr(actions, "_document_windows_with_frame", lambda _: iter(windows))
+    assert renderer._visible_powerpoint_app_via_window({101, 102}) is app
+    assert renderer._state.app_window_pid == 102
+    assert renderer._visible_powerpoint_app_via_window({101}) is None
+    assert renderer._state.app_window_pid is None
