@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 try:
@@ -40,11 +41,20 @@ def _text(path: str) -> str:
     return "".join(pg.raw_text for pg in parse_pptx(path).pages)
 
 
+def _parts(path: Path) -> list[tuple[str, bytes]]:
+    # Vault rebuilds the ZIP directory and timestamps. Compare every member,
+    # including media, notes and relationships, not just the extracted text.
+    with zipfile.ZipFile(path) as deck:
+        return sorted((info.filename, deck.read(info)) for info in deck.infolist())
+
+
 def main() -> int:
     work = Path(_tmp) / "work"
     work.mkdir(parents=True)
     p = work / "算力方案.pptx"
     fx.make_pptx(p, [{"body": "封面 算力方案"}, {"body": "第二页 量子计算 章节"}])
+    first_bytes = p.read_bytes()
+    first_parts = _parts(p)
 
     mgr = VersionManager()
     mgr.catch_up_root(str(work))  # 补录现存文件建首版
@@ -72,18 +82,22 @@ def main() -> int:
     v_first = vers[-1]["version_id"]
 
     # 恢复最早版本
-    mgr.restore_to(str(p), v_first)
-    check("恢复首版 → 内容回到最初", "算力方案" in _text(str(p)) and "终稿" not in _text(str(p)))
+    restored = mgr.restore_to(str(p), v_first)
+    if not restored:
+        print("恢复被拒绝", mgr.last_restore_error())
+    check("恢复首版 → 首版独有正文回到原稿", restored and "量子计算" in _text(str(p)))
+    check("恢复首版 → 全部包内文件逐字节一致", _parts(p) == first_parts)
+    print("ZIP 容器完全相同", p.read_bytes() == first_bytes, "包内文件数", len(first_parts))
 
-    # 跨版本搜：现在文件里早没有“量子计算”了，但历史版本搜得到
-    hits = mgr.search_history("量子计算")
-    check("跨版本搜到已删除的『量子计算』", any(h["doc_id"] == did for h in hits))
+    # 跨版本搜首版已没有的第二版内容
+    hits = mgr.search_history("经典计算")
+    check("跨版本搜到已删除的『经典计算』", any(h["doc_id"] == did for h in hits))
 
     # 误删找回
     p.unlink()
     check("原文件删除被识别", mgr.scan_deleted() >= 1)
-    mgr.recover(did)
-    check("从版本库找回文件（重建成功）", p.exists() and len(_text(str(p))) > 0)
+    recovered = mgr.recover(did)
+    check("从版本库找回文件（重建成功）", recovered and p.exists() and len(_text(str(p))) > 0)
 
     ok = sum(1 for _, c in results if c)
     print(f"\n=== E2E 版本管理: {ok}/{len(results)} 通过 ===")
