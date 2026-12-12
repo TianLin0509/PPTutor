@@ -193,6 +193,8 @@ class VersionManager:
         self._on_snapshot = on_snapshot
         self._on_content_saved = on_content_saved
         self._reconcile_stop = threading.Event()
+        # 仅记录补查时经稳定副本确认与健康版本相同的稿件，版本号与原始字节都要匹配。
+        self._reconciled_digests: dict[str, tuple[str, bytes]] = {}
         self._reconcile_thread: threading.Thread | None = None
         self._reconcile_interval_sec = max(
             0.0,
@@ -275,6 +277,7 @@ class VersionManager:
         *,
         preserve_version_ids: set[str] | None = None,
         explicit_output_roots: tuple[str, ...] | list[str] | None = None,
+        _reconciling: bool = False,
     ) -> str | None:
         if not _is_pptx(path):
             return None
@@ -340,6 +343,13 @@ class VersionManager:
                                 doc_id,
                                 preserve_version_ids=preserve_version_ids,
                             )
+                    if _reconciling and not vid and base_version is not None:
+                        digest = vault.reconcile_digest(snapshot_source)
+                        if digest is not None:
+                            with self._lock:
+                                if len(self._reconciled_digests) >= 4096:
+                                    self._reconciled_digests.pop(next(iter(self._reconciled_digests)))
+                                self._reconciled_digests[doc_id] = (base_version["version_id"], digest)
             self._snapshot_last_error = ""
         except vault.SnapshotSourceError as exc:
             self._snapshot_failures += 1
@@ -761,14 +771,25 @@ class VersionManager:
                 checked += 1
                 with self._lock:
                     latest = self._effective_latest_version_on_conn(self._conn, doc["doc_id"])
+                    cached = self._reconciled_digests.get(doc["doc_id"])
                 try:
                     mtime = os.path.getmtime(path)
                 except OSError:
                     continue
                 if latest is not None and mtime <= float(latest["ts"] or 0) + 0.5:
                     continue
+                if (cached and latest is not None and cached[0] == latest["version_id"]
+                        and ("health" not in latest.keys() or (latest["health"] or "ok") == "ok")
+                        and vault.reconcile_digest(path) == cached[1]):
+                    # 版本结构缺失时依然走原有修复流程。文件时间、大小相同也必须比字节。
+                    with self._lock, vault._VAULT_MIGRATION_LOCK:
+                        current = self._effective_latest_version_on_conn(self._conn, doc["doc_id"])
+                        if (current is not None and current["version_id"] == cached[0]
+                                and ("health" not in current.keys() or (current["health"] or "ok") == "ok")
+                                and vault._recovery_structure_available(current["doc_id"], cached[0])):
+                            continue
                 try:
-                    if self.snapshot_now(path, notify=notify):
+                    if self.snapshot_now(path, notify=notify, _reconciling=True):
                         created += 1
                 except vault.SnapshotSourceError as exc:
                     cycle_error = f"{type(exc).__name__}: {exc}"

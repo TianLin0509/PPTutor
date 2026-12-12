@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import hashlib
 import sqlite3
 import stat
 import tempfile
@@ -863,6 +864,14 @@ def _copy_source_shared(src: str, dst: str) -> None:
     if os.name != "nt":
         shutil.copyfile(src, dst)
         return
+    with _open_source_shared(src) as fsrc, open(dst, "wb") as fdst:
+        shutil.copyfileobj(fsrc, fdst, 1 << 20)
+
+
+def _open_source_shared(src: str):
+    """允许 PowerPoint 在读取期间通过改名完成保存。"""
+    if os.name != "nt":
+        return open(src, "rb")
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -885,8 +894,23 @@ def _copy_source_shared(src: str, dst: str) -> None:
     except OSError:
         kernel32.CloseHandle(wintypes.HANDLE(handle))
         raise
-    with os.fdopen(fd, "rb") as fsrc, open(dst, "wb") as fdst:
-        shutil.copyfileobj(fsrc, fdst, 1 << 20)
+    return os.fdopen(fd, "rb")
+
+
+def reconcile_digest(path: str) -> bytes | None:
+    """只用于补查重复文件。读不到、读取中换稿时都要回到稳定副本流程。"""
+    path = ext_path(path)
+    try:
+        with _open_source_shared(path) as source:
+            before = os.fstat(source.fileno())
+            digest = hashlib.file_digest(source, "sha256").digest()
+            after = os.stat(path)
+            if (os.path.samestat(before, after) and before.st_size == after.st_size
+                    and before.st_mtime_ns == after.st_mtime_ns):
+                return digest
+    except OSError:
+        pass
+    return None
 
 
 @contextmanager

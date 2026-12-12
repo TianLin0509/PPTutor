@@ -89,6 +89,62 @@ def test_unchanged_save_skips_parsing(tmp_path, monkeypatch):
     conn.close()
 
 
+def test_reconcile_metadata_only_churn_stops_copying_but_still_recovers_changes(tmp_path, monkeypatch):
+    import time
+
+    p = _deck(tmp_path)
+    conn = store.connect(tmp_path / "touch.db")
+    mgr = VersionManager(conn)
+    first = mgr.snapshot_now(str(p))
+    assert first
+    touch = time.time() + 60
+    os.utime(p, (touch, touch))
+    copied = []
+    real_copy = vault._copy_source_shared
+
+    def copy(src, dst):
+        copied.append(src)
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(vault, "_copy_source_shared", copy)
+    try:
+        for _ in range(4):
+            assert mgr.reconcile_known_docs(scan_new_files=False) == 0
+        assert len(copied) == 1
+        # A save event must still take the normal stable snapshot path.
+        assert not mgr.snapshot_now(str(p))
+        assert len(copied) == 2
+        _edit(p, "模型", "数据")
+        os.utime(p, (touch, touch))
+        assert mgr.reconcile_known_docs(scan_new_files=False) == 1
+        assert len(mgr.list_versions(str(p))) == 2
+        assert len(copied) == 3
+    finally:
+        conn.close()
+
+
+def test_reconcile_does_not_reuse_digest_when_recovery_point_disappears(tmp_path):
+    import time
+
+    p = _deck(tmp_path)
+    conn = store.connect(tmp_path / "repair.db")
+    mgr = VersionManager(conn)
+    try:
+        version_id = mgr.snapshot_now(str(p))
+        touch = time.time() + 60
+        os.utime(p, (touch, touch))
+        assert not mgr.reconcile_known_docs(scan_new_files=False)
+        doc_id = store.get_doc_by_path(conn, str(p))["doc_id"]
+        assert doc_id in mgr._reconciled_digests
+        vault._manifest_path(doc_id, version_id).unlink()
+        assert mgr.reconcile_known_docs(scan_new_files=False) == 1
+        latest = store.latest_version(conn, doc_id)
+        assert latest["version_id"] != version_id
+        assert vault._recovery_structure_available(doc_id, latest["version_id"])
+    finally:
+        conn.close()
+
+
 def test_part_hash_cache_never_applies_to_another_file(tmp_path):
     a = _deck(tmp_path, "a.pptx", body="甲")
     b = _deck(tmp_path, "b.pptx", body="乙")
