@@ -77,12 +77,14 @@ class IndexWorker(QThread):
                 time.monotonic() + self._interaction_pause_sec,
             )
 
-    def _yield_to_foreground(self) -> None:
+    def _yield_to_foreground(self, conn=None) -> None:
         while not self._stop.is_set():
             with self._activity_lock:
                 remaining = self._pause_until - time.monotonic()
             if remaining <= 0:
                 return
+            if conn is not None and conn.in_transaction:
+                conn.commit()  # 前台交互期间暂停扫描，也要让出实时入库所需的写锁。
             self._stop.wait(min(0.05, remaining))
 
     def run(self) -> None:
@@ -164,7 +166,7 @@ class IndexWorker(QThread):
                     # 应用内所有建库都使用隔离的低 CPU/I/O 优先级进程；前台交互发生
                     # 时停止继续扩充队列，已经在跑的最多只有两个 worker。
                     index_kwargs["isolated_worker"] = True
-                    index_kwargs["throttle_cb"] = self._yield_to_foreground
+                    index_kwargs["throttle_cb"] = lambda: self._yield_to_foreground(conn)
                     index_kwargs["max_pending_factor"] = 1
                 summary = indexer.update_index(conn, self._roots, **index_kwargs)
                 if self._feature_signature:

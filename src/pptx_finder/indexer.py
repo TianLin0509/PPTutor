@@ -207,12 +207,12 @@ def _index_one(path: str, compute_content_hash: bool = True) -> dict[str, Any]:
     return res
 
 
-def _register_pending(conn: sqlite3.Connection, path: Path, st: os.stat_result) -> None:
+def _register_pending(conn: sqlite3.Connection, path: Path, st: os.stat_result) -> float:
     """阶段 1：仅登记文件名（status=pending，不解析内容），文件名立即可搜。
 
     增量重解析采用 stale-while-revalidate：旧页继续可搜，解析成功后再原子替换。
     """
-    _mark_skipped(
+    return _mark_skipped(
         conn, path, "pending", "", size=st.st_size, mtime=st.st_mtime,
     )
 
@@ -542,7 +542,7 @@ def _mark_skipped(
     size: int | None = None,
     mtime: float | None = None,
     retryable: bool = False,
-) -> None:
+) -> float:
     """Persist a non-success state without destroying last-known-good pages.
 
     Parser errors get a bounded retry schedule. After three failures with the
@@ -583,6 +583,7 @@ def _mark_skipped(
         status=status, error=error, indexed_at=now,
         parse_failures=failures, retry_after=retry_after,
     )
+    return now
 
 
 def _mark_index_failure(conn: sqlite3.Connection, path: Path, exc: Exception) -> str:
@@ -772,14 +773,14 @@ def update_index(
     max_workers = workers or min(os.cpu_count() or 4, 8)
     ex = None
     summary["executor"] = "inline" if inline else "unused"
-    futs: dict[Any, Path] = {}
+    futs: dict[Any, tuple[Path, float]] = {}
     started: dict[Any, float] = {}  # future → 投递时刻，用于单文件超时判定
     total = 0  # 需解析的 .pptx 数（随扫描增长）
     done = 0
     scan_done = False  # 扫描是否结束（total 是否已是最终值）→ 决定进度报忙碌态还是真实百分比
     # 非 pptx 文档：先按类型排队，PPT 全部处理完后再按稳定顺序整类补建。
-    deferred_by_ext: dict[str, list[Path]] = {ext: [] for ext in DEFERRED_CONTENT_EXTS}
-    deferred_other: list[Path] = []
+    deferred_by_ext: dict[str, list[tuple[Path, float]]] = {ext: [] for ext in DEFERRED_CONTENT_EXTS}
+    deferred_other: list[tuple[Path, float]] = []
     inventory_rows: list[tuple] = []  # 任意文件盘点待入库批次（非内容扩展名）
 
     def flush_inventory() -> None:
@@ -813,9 +814,21 @@ def update_index(
         if done % COMMIT_EVERY == 0:
             conn.commit()
 
+    def still_pending(p: Path, registered: float) -> bool:
+        # 解析期间允许实时线程提交同名新稿或删除。检查和写回要在同一写事务中完成。
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        return conn.execute(
+            "SELECT 1 FROM files WHERE path=? AND status='pending' AND indexed_at=?",
+            (str(p), registered),
+        ).fetchone() is not None
+
     def write_done(fut) -> None:
-        p = futs.pop(fut)
+        p, registered = futs.pop(fut)
         started.pop(fut, None)
+        if not still_pending(p, registered):
+            _emit(p)
+            return
         try:
             _write_result(conn, fut.result())
             summary["indexed"] += 1
@@ -825,7 +838,7 @@ def update_index(
             summary["errors"] += 1
         _emit(p)
 
-    def submit(p: Path) -> None:
+    def submit(p: Path, registered: float) -> None:
         nonlocal ex
         if ex is None:
             tokenize("预热")  # Load the OpenCC dictionary before concurrent parser calls.
@@ -837,7 +850,7 @@ def update_index(
             if compute_content_hash
             else ex.submit(_index_one, str(p), False)
         )
-        futs[f] = p
+        futs[f] = (p, registered)
         started[f] = time.monotonic()
 
     def reap_timeouts() -> None:
@@ -846,9 +859,12 @@ def update_index(
         now = time.monotonic()
         for f in [f for f in list(futs)
                   if not f.done() and now - started.get(f, now) > PARSE_TIMEOUT_S]:
-            p = futs.pop(f)
+            p, registered = futs.pop(f)
             started.pop(f, None)
             f.cancel()  # 排队中的能取消；运行中的取消无效，但我们不再等它
+            if not still_pending(p, registered):
+                _emit(p)
+                continue
             try:
                 _mark_skipped(conn, p, "timeout", "解析超时已跳过")
             except Exception as e:  # noqa: BLE001
@@ -863,20 +879,20 @@ def update_index(
             write_done(f)
         reap_timeouts()
 
-    def backpressure() -> None:
-        """积压超过容量则阻塞收割直到降回容量内（1s 轮询 + 超时清理，绝不永久阻塞）。"""
-        pending_limit = max(1, max_workers * max(1, int(max_pending_factor)))
+    def drain(pending_limit: int = 1) -> None:
+        """队列达到上限时收割。短解析继续合批，长等待先让出 SQLite 写锁。"""
         while len(futs) >= pending_limit and not stopped():
             yield_to_foreground()
+            if conn.in_transaction:
+                ready, _ = wait(list(futs), timeout=0.05, return_when=FIRST_COMPLETED)
+                if ready:
+                    harvest_ready()
+                    continue
+                conn.commit()
             wait(list(futs), timeout=1.0, return_when=FIRST_COMPLETED)
             harvest_ready()
 
-    def drain() -> None:
-        """收尾：收割到队列空（1s 轮询 + 超时清理，绝不卡在坏文件上）。"""
-        while futs and not stopped():
-            yield_to_foreground()
-            wait(list(futs), timeout=1.0, return_when=FIRST_COMPLETED)
-            harvest_ready()
+    pending_limit = max(1, max_workers * max(1, int(max_pending_factor)))
 
     try:
         # ---- 阶段 1：流式扫描 + 即时登记文件名（并行路径同时投递解析）----
@@ -950,12 +966,11 @@ def update_index(
                 # 非 pptx 文档（docx/xlsx/txt/pdf）：先登记文件名（可搜），
                 # 内容解析推迟到 pptx 全部完成后再补建（PPT 优先）。
                 if ext in CONTENT_EXTS:
-                    if not inline:
-                        _register_pending(conn, p, st)
+                    registered = _register_pending(conn, p, st) if not inline else 0.0
                     if ext in deferred_by_ext:
-                        deferred_by_ext[ext].append(p)
+                        deferred_by_ext[ext].append((p, registered))
                     else:
-                        deferred_other.append(p)
+                        deferred_other.append((p, registered))
                 continue
             # .pptx —— 最高优先，立即处理（逻辑不变）
             total += 1
@@ -977,10 +992,10 @@ def update_index(
                 if done % COMMIT_EVERY == 0:
                     conn.commit()
             else:
-                _register_pending(conn, p, st)  # 先登记文件名（秒级可搜）
-                submit(p)
+                registered = _register_pending(conn, p, st)
+                submit(p, registered)
                 harvest_ready()   # 非阻塞收割已完成 + 清理超时
-                backpressure()    # 积压则阻塞收割到容量内（带超时保护）
+                drain(pending_limit)
         conn.commit()
         flush_inventory()  # 扫描循环收尾：剩余盘点批次落盘（随后 commit 一起提交）
         scan_done = True  # 扫描结束：total 已是最终值，收尾解析的进度走真实百分比
@@ -1020,7 +1035,7 @@ def update_index(
         conn.commit()
 
         # ---- 阶段 3：PPT 全部就绪后，再后台补建其它文档类型（docx/xlsx/txt/pdf）----
-        for p in deferred:
+        for p, registered in deferred:
             if stopped():
                 break
             sp = str(p)
@@ -1045,9 +1060,9 @@ def update_index(
                 if done % COMMIT_EVERY == 0:
                     conn.commit()
             else:
-                submit(p)
+                submit(p, registered)
                 harvest_ready()
-                backpressure()
+                drain(pending_limit)
         if not inline:
             drain()
         conn.commit()
