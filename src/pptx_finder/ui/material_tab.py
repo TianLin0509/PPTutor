@@ -1425,7 +1425,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         self.det_cat.setText(mat.category_group(e.category) if e.source != "mine" else "我的收藏")
         self.det_pill.setText(mat.short_category(cat))
         self.det_pill.setVisible(not self._warn_on)
-        if e.source in ("team", "builtin"):
+        if e.source in ("team", "builtin", "phase2"):
             version = getattr(e.reader, "version", "") or ""
             self.det_source.setText(f"{SOURCE_LABEL[e.source]} v{version}（只读）" if version
                                     else f"{SOURCE_LABEL[e.source]}（只读）")
@@ -1495,7 +1495,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         elif self._personal_bytes > PERSONAL_SOFT_LIMIT:
             self._notice(f"我的收藏已占 {self._personal_bytes / 1048576:.0f} MB，超过 200 MB 建议值：可以把不用的移出"
                          "（移出的在素材库回收区，可找回）。不会自动删除，也不影响继续收藏。", warn=True, bar=False)
-        self._refresh_phase2(busy or phase == "error")
+        self._refresh_phase2(busy)
         self.pill.setText(pill)
         summary = pill if reader is not None else "团队素材未获取"
         self.statusTextChanged.emit(summary)

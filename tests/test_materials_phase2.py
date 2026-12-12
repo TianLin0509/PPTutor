@@ -135,6 +135,7 @@ def test_tab(qtbot, tmp_path, monkeypatch):
     assert len({e.key for e in tab._view}) == len(tab._view)
     tab.src_buttons["phase2"].click()
     assert [e.item.page for e in tab._view] == [2, 3, 1]
+    assert tab.det_source.text() == "第二期 v1.0.0（只读）"
     assert tm.verify_pack_dir(tab._phase2_reader.folder) == 3
     center._apply(SECOND, dict(latest="1.0.1"))
     assert button.text() == "更新第二期（v1.0.1）" and button.isEnabled()
