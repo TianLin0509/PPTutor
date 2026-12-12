@@ -293,6 +293,38 @@ def test_pending_quit_prevents_restore_dialog_and_export_picker(window, monkeypa
         window._storage_quit_pending = False
 
 
+def test_close_waits_for_registered_work_only(window):
+    # A stale disabled-action flag alone is not a running QThread. Rejecting
+    # this close would skip shutdown and leave queued details targeting dead widgets.
+    window._active_heavy_op = "open"
+    try:
+        assert window.close()
+        assert window._closing
+    finally:
+        window._active_heavy_op = None
+
+
+def test_late_details_cannot_paint_a_destroyed_window(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from shiboken6 import isValid
+
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "data"))
+    conn = _index(tmp_path)
+    try:
+        win = MainWindow(conn=conn, render_worker=DeferredRender(),
+                         thumb_worker=StubThumb(), do_index=False)
+        win.search_box.setText("第一页封面")
+        win._do_search()
+        current, token = win._cur, win._detail_update_token
+        assert current is not None
+        win.deleteLater()
+        QCoreApplication.sendPostedEvents(win, QEvent.DeferredDelete)
+        assert not isValid(win)
+        win._on_detail_payload(token, current.path, current.file_id, {"result": current})
+    finally:
+        conn.close()
+
+
 def test_installer_handoff_waits_for_active_file_work(window, monkeypatch):
     from PySide6.QtWidgets import QPushButton
     from pptx_finder.ui import update_ui

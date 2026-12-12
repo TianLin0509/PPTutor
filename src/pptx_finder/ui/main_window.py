@@ -1446,6 +1446,17 @@ class MainWindow(QMainWindow):
         self._settings_dialogs: list = []
         self._active_heavy_op: str | None = None
         self._closing = False  # 关窗中：后台任务回调不再碰 UI（防触达已销毁控件）
+        # deleteLater / owner teardown can destroy the C++ window without an
+        # accepted closeEvent. Existing queued callbacks still hold Python
+        # wrappers. Mark the window closed before its children disappear.
+        import weakref
+
+        def mark_destroyed(*_args, ref=weakref.ref(self)):
+            window = ref()
+            if window is not None:
+                window._closing = True
+
+        self.destroyed.connect(mark_destroyed)
         self._showing_recent = False
         self._recent_keep_selection = False
         self._recent_cache: list[FileResult] | None = None
@@ -9376,9 +9387,15 @@ class MainWindow(QMainWindow):
         if not getattr(self, '_storage_quit_pending', False):
             QApplication.quit()
 
+    def _file_task_pending(self) -> bool:
+        # An action lock without a registered worker cannot deliver finished.
+        return self._active_heavy_op in self._FILE_OPS and any(
+            getattr(task, "_label", "") == self._active_heavy_op for task in self._bg_tasks
+        )
+
     def _storage_transaction_pending(self) -> bool:
         # 等 done 回调交付传输结果、finished 清理后才放行，不能只看 isRunning。
-        if self._active_heavy_op in self._FILE_OPS:
+        if self._file_task_pending():
             return True
         labels = {'vault-storage-configure', 'vault-capacity-update'}
         if not getattr(self, '_transfer_quit_timed_out', False):
@@ -9391,7 +9408,7 @@ class MainWindow(QMainWindow):
         if self._closing or not getattr(self, '_storage_quit_pending', False):
             return
         file_deadline = getattr(self, "_file_quit_deadline", None)
-        if (file_deadline is not None and self._active_heavy_op in self._FILE_OPS
+        if (file_deadline is not None and self._file_task_pending()
                 and time.monotonic() >= file_deadline):
             # Do not tear down a running QThread or leave an invisible quit request.
             if getattr(self, "_storage_force_quit", False):
@@ -9437,7 +9454,7 @@ class MainWindow(QMainWindow):
             message = ('正在完成幻灯片复制/插入，结果返回后自动退出…'
                        if self._transfer_quit_wait_result
                        else '正在安全完成版本库设置，完成后自动退出…')
-            file_pending = self._active_heavy_op in self._FILE_OPS
+            file_pending = self._file_task_pending()
             if file_pending:
                 message = "正在完成文件操作，完成后自动退出…"
             self.statusBar().showMessage(message)
