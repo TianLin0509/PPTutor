@@ -1277,7 +1277,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 continue
             if self._src == "mine" and e.source != "mine":
                 continue
-            if self._src == "team" and e.source not in ("team", "builtin"):
+            if self._src == "team" and e.source in ("mine", "phase2"):
                 continue
             if self._cat and e.category != self._cat:
                 continue

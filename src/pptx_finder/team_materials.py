@@ -245,7 +245,9 @@ def fetch_manifest(timeout: float = 15, kind: str = "materials") -> dict:
     try:
         manifest = imgtext_ocr.fetch_manifest_from_sources(available, timeout, "团队素材库·第二期")
     except imgtext_ocr.OcrUnavailable as exc:
-        error = imgtext_ocr.OcrUnavailable("团队素材库·第二期暂时连不上公司内源，请在公司网络下重试")
+        # 保留内源返回的具体原因，去掉通用下载器附加的外网提示。
+        detail = str(exc).partition("；在公司外，")[0].removesuffix("。为安全起见不改用外网源")
+        error = imgtext_ocr.OcrUnavailable(detail)
         error.checks = getattr(exc, "checks", [])
         raise error from exc
     _validate_manifest(manifest, kind)
@@ -262,8 +264,11 @@ def _validate_manifest(manifest: dict, kind: str) -> dict:
     if second:
         if manifest.get("kind") not in ("materials", "materials2") or set(files) != set(PACK_FILES):
             raise ValueError("第二期素材清单必须恰好包含素材、索引和缩略图三个文件")
+        if not all(isinstance(item, dict) and not isinstance(item.get("size"), bool)
+                   for item in files.values()):
+            raise ValueError("第二期素材清单文件项无效")
         archive = manifest.get("archive")
-        if not isinstance(archive, dict) or not isinstance(archive.get("size"), int) or archive["size"] <= 0:
+        if not isinstance(archive, dict) or type(archive.get("size")) is not int or archive["size"] <= 0:
             raise ValueError("第二期素材包大小无效")
     return files
 

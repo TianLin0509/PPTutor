@@ -1,5 +1,7 @@
 """第二期素材包离线验收。"""
+import io
 import json
+import ssl
 import zipfile
 
 import pytest
@@ -89,6 +91,7 @@ def test_tab(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(center, "start", lambda key: center._apply(key, {"phase": "checking"}))
     _, core, _ = build_pack_dir(tmp_path, rows(12), "1.2.0", core=True)
     monkeypatch.setattr(materials, "builtin_core_dir", lambda: core)
+    tm.install_from_file(make_pack(tmp_path / "import.pptx", rows(1)))
     tab = MaterialTabWidget(component_center=center, library=materials.MaterialLibrary(tmp_path / "lib"))
     qtbot.addWidget(tab)
     tab.resize(1440, 850)
@@ -127,6 +130,7 @@ def test_tab(qtbot, tmp_path, monkeypatch):
     assert [e.key for e in tab._view[3:]] == original
     assert len({e.key for e in tab._view}) == len(tab._view)
     tab.src_buttons["team"].click()
+    assert {e.source for e in tab._view} == {"builtin", "imported"}
     assert [e.key for e in tab._view] == original
     tab.src_buttons["phase2"].click()
     assert [e.item.page for e in tab._view] == [2, 3, 1]
@@ -180,6 +184,12 @@ def test_manifest_and_hash_checks(tmp_path, monkeypatch):
             tm.install_from_file(path)
         with pytest.raises(ValueError):
             components.install(SECOND, bad)
+    for value in ("bad", {"size": True}):
+        bad = dict(manifest, files={**manifest["files"], "index.json": value})
+        with pytest.raises(ValueError, match="文件项无效"):
+            tm._validate_manifest(bad, SECOND)
+    with pytest.raises(ValueError, match="大小无效"):
+        tm._validate_manifest(dict(manifest, archive={"size": True}), SECOND)
     for entry in (manifest["archive"], manifest["files"]["index.json"]):
         original = entry["hash"]
         entry["hash"] = "0" * 64
@@ -199,6 +209,26 @@ def test_manifest_and_hash_checks(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="正在使用，请稍后再卸载"):
         components.uninstall(SECOND)
     assert tm.read_state(SECOND) == before and tm.verify_entry(before["current"], SECOND)
+
+
+@pytest.mark.parametrize("failure, reason", [
+    (None, "组件清单无效"),
+    (ConnectionRefusedError(), "服务器拒绝连接"),
+    (OSError("要求登录"), "要求登录"),
+    (ssl.SSLError("CERTIFICATE_VERIFY_FAILED"), "证书校验失败"),
+])
+def test_manifest_error_reason(monkeypatch, failure, reason):
+    def open_manifest(*args):
+        if failure:
+            raise failure
+        return io.BytesIO(b"{")
+
+    monkeypatch.setenv("PPTX_FINDER_OPENX", "1")
+    monkeypatch.setattr(imgtext_ocr, "_open_manifest", open_manifest)
+    with pytest.raises(imgtext_ocr.OcrUnavailable, match=reason) as error:
+        components.fetch_manifest(SECOND)
+    assert "外网" not in str(error.value)
+    assert reason in error.value.checks[0]["reason"]
 
 
 def test_only_internal_source(monkeypatch, qtbot):
