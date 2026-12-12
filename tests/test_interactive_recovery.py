@@ -276,6 +276,23 @@ def test_slow_open_cancels_quit_without_abandoning_the_document(window, qtbot, m
     assert events == [True, "quit"]
 
 
+def test_pending_quit_prevents_restore_dialog_and_export_picker(window, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    dialogs = []
+    monkeypatch.setattr(window, "_version_mgr", object())
+    monkeypatch.setattr(window, "_confirm_restore", lambda *_: dialogs.append("confirm"))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (dialogs.append("export"), ""))
+    window._storage_quit_pending = True
+    try:
+        window._act_restore_version("deck.pptx", "first")
+        window._begin_restore_with_diff("deck.pptx", "first", None)
+        window._act_export_version("deck.pptx", "first")
+        assert not dialogs
+    finally:
+        window._storage_quit_pending = False
+
+
 def test_installer_handoff_waits_for_active_file_work(window, monkeypatch):
     from PySide6.QtWidgets import QPushButton
     from pptx_finder.ui import update_ui

@@ -6543,6 +6543,10 @@ class MainWindow(QMainWindow):
         return True
 
     def _block_if_file_op_active(self) -> bool:
+        if self._closing or getattr(self, "_storage_quit_pending", False):
+            if not self._closing:
+                self._toast("正在等待文件操作完成并退出，请稍候…")
+            return True
         if self._active_heavy_op is None:
             return False
         self._toast("已有文件操作正在进行，请稍候…")
@@ -6620,7 +6624,7 @@ class MainWindow(QMainWindow):
             self._bg_tasks.remove(task)
 
     def _begin_restore_with_diff(self, path: str, version_id: str, diff: object | None) -> None:
-        if self._closing or self._version_mgr is None:
+        if self._closing or self._version_mgr is None or getattr(self, "_storage_quit_pending", False):
             return
         if self._active_heavy_op is not None or self._search_pending_req is not None:
             return

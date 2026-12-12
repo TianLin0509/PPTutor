@@ -49,6 +49,7 @@ function RunSelftest($name) {
   $params = @('--preview-selftest', ('"' + $Deck + '"'), ('"' + $rep + '"'))
   if ($name -eq 'workflow') { $params += '--check-workflow' }
   $p = Start-Process -FilePath $Exe -ArgumentList $params -PassThru -WindowStyle Hidden
+  $null = $p.Handle
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -EA SilentlyContinue; $res[$name] = [ordered]@{ exit = -1; all_pass = $false; error = 'selftest timed out (old build without --preview-selftest opens the GUI)' }; Save; return }
   $r = $null
   if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
