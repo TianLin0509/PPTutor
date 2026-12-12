@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 
+from shiboken6 import isValid
 from PySide6.QtCore import QObject, QPoint, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
@@ -102,8 +103,19 @@ class ComponentCenter(QObject):
         self._threads[key] = thread
         thread.start()
 
+    def _post_update(self, key: str, change: dict) -> None:
+        # 关组件弹窗不影响下载。只有 QApplication 已销毁共享中心，才舍弃迟到的回包。
+        if not isValid(self):
+            return
+        try:
+            self._update.emit(key, change)
+        except RuntimeError:
+            # 发信号时主线程也可能刚好进入销毁流程，仍然存活的对象要暴露真正的异常。
+            if isValid(self):
+                raise
+
     def _work(self, key: str, cancel: threading.Event, local: bool) -> None:
-        emit = self._update.emit
+        emit = self._post_update
         manifest = None
         if not local:
             try:
@@ -172,7 +184,7 @@ class ComponentCenter(QObject):
             except Exception as exc:  # noqa: BLE001 只是顺带看看有没有更新
                 log.info("%s查询新版本失败：%s", components.info(key).name, exc)
                 return
-            self._update.emit(key, {"latest": version})
+            self._post_update(key, {"latest": version})
 
         threading.Thread(target=work, name=f"component-check-{key}", daemon=True).start()
 

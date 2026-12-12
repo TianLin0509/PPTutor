@@ -36,6 +36,36 @@ def _hidden(dlg):
 
 
 # ---------- 组件接口 ----------
+@pytest.mark.parametrize("operation", ["latest", "download"])
+def test_component_reply_after_qt_teardown_is_discarded(qapp, monkeypatch, operation):
+    from types import SimpleNamespace
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from shiboken6 import isValid
+
+    center = cc.ComponentCenter()
+    tasks = []
+    cancel = threading.Event()
+
+    def finish_after_teardown(key):
+        center.deleteLater()
+        QCoreApplication.sendPostedEvents(center, QEvent.DeferredDelete)
+        assert not isValid(center)
+        cancel.set()
+        return _manifest()
+
+    def deferred_thread(*, target, **_kwargs):
+        return SimpleNamespace(start=lambda: tasks.append(target))
+
+    monkeypatch.setattr(components, "fetch_manifest", finish_after_teardown)
+    if operation == "latest":
+        monkeypatch.setattr(cc, "threading", SimpleNamespace(Thread=deferred_thread))
+        center.check_latest("materials")
+        tasks.pop()()
+    else:
+        center._work("materials", cancel, False)
+    assert cancel.is_set()
+
+
 def test_stale_center_destroyed_later_does_not_drop_current(qtbot, qapp):
     from PySide6.QtCore import QCoreApplication, QEvent
     cc.reset_for_tests()
