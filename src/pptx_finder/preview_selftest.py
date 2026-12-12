@@ -81,10 +81,12 @@ def _open_at_page_check(renderer, deck: str, page: int = 2) -> dict:
         row["ok"] = bool(opened and jumped)
         if not row["ok"]:
             row["error"] = f"opened={opened} jumped={jumped}"
-        _close_opened_copy(deck, before)
+        if opened:
+            _close_opened_copy(deck, before)
     except Exception as exc:  # noqa: BLE001
         row["ok"] = False
-        row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        detail = f"{type(exc).__name__}: {exc}"
+        row["error"] = " / ".join(filter(None, (row["error"], detail)))[:300]
     row["sec"] = round(time.monotonic() - t0, 2)
     return row
 
@@ -143,6 +145,51 @@ def _close_opened_copy(deck: str, before: set[int]) -> None:
         time.sleep(0.1)
 
 
+def _wait_for_cold_start(timeout_sec: float = 30.0) -> None:
+    """仅用于原本没有 PowerPoint 的自检。Quit 返回后，可见旧窗口仍可能接走下一份稿。"""
+    deadline = time.monotonic() + timeout_sec
+    while _powerpoint_running():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("上一项自检后 PowerPoint 仍在运行，不能开始下一项冷启动测试")
+        time.sleep(min(0.1, remaining))
+
+
+def _render_with_holder(renderer, deck: Path, other: Path) -> list[dict]:
+    """用真实窗口模拟另一份已打开的稿件，在返回前解除所有自动化连接。"""
+    import pythoncom
+    import win32com.client
+
+    from . import actions
+
+    _wait_for_cold_start()
+    pythoncom.CoInitialize()
+    app = holder = None
+    try:
+        app = win32com.client.DispatchEx("PowerPoint.Application")
+        holder = app.Presentations.Open(str(other), False, False, True)
+        pid = renderer._pid_for_app(app)
+        try:
+            time.sleep(2)
+            return _render_pages(renderer, str(deck), "borrowed")
+        finally:
+            renderer.shutdown()
+            time.sleep(1)
+            target = actions._normalized_path(str(other))
+            if not target or actions._normalized_path(holder.FullName) != target:
+                raise RuntimeError("借用测试稿的窗口已经变化，未关闭任何窗口")
+            own = bool(pid and renderer._pid_for_app(app) == pid)
+            holder.Close()
+            holder = None
+            time.sleep(1)
+            if (own and app.Presentations.Count == 0 and app.ProtectedViewWindows.Count == 0
+                    and app.Windows.Count == 0):
+                app.Quit()
+    finally:
+        holder = app = None
+        pythoncom.CoUninitialize()
+
+
 def _run(deck_src: str) -> dict:
     work = Path(tempfile.mkdtemp(prefix="pptd-preview-selftest-"))
     os.environ["PPTX_FINDER_DATA_DIR"] = str(work / "data")
@@ -156,34 +203,13 @@ def _run(deck_src: str) -> dict:
         if not preexisting:
             results += _render_pages(renderer, str(deck), "cold")
             renderer.shutdown()
-            time.sleep(2)
             # 换一份缓存键：同一页的 PNG 缓存不能让第二个场景白白通过
             deck2 = work / ("deck-borrowed" + Path(deck_src).suffix)
             shutil.copy2(deck_src, deck2)
             other = work / ("other" + Path(deck_src).suffix)
             shutil.copy2(deck_src, other)
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
-            app = win32com.client.DispatchEx("PowerPoint.Application")
-            holder = app.Presentations.Open(str(other), False, False, True)
-            time.sleep(2)
-            try:
-                results += _render_pages(renderer, str(deck2), "borrowed")
-            finally:
-                try:
-                    renderer.shutdown()
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(1)
-                try:
-                    holder.Close()
-                    time.sleep(1)
-                    if app.Presentations.Count == 0:
-                        app.Quit()
-                except Exception:  # noqa: BLE001
-                    pass
+            results += _render_with_holder(renderer, deck2, other)
+            _wait_for_cold_start()
         else:
             results += _render_pages(renderer, str(deck), "borrowed-user-session")
         # 打开并跳页（用户双击结果 / 「打开到当前页」）：用另一份副本，避免和上面的预览快照混淆
