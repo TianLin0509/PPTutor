@@ -123,6 +123,38 @@ def test_reconcile_metadata_only_churn_stops_copying_but_still_recovers_changes(
         conn.close()
 
 
+def test_reconcile_failure_does_not_tag_next_regular_save(tmp_path, monkeypatch):
+    import time
+
+    p = _deck(tmp_path)
+    conn = store.connect(tmp_path / "after-failure.db")
+    mgr = VersionManager(conn)
+    try:
+        assert mgr.snapshot_now(str(p))
+        touch = time.time() + 60
+        os.utime(p, (touch, touch))
+        snapshot = mgr.snapshot_now
+        calls = []
+
+        def wrapped(path, notify=True):
+            calls.append(path)
+            if len(calls) == 1:
+                raise vault.SnapshotSourceError("busy")
+            return snapshot(path, notify=notify)
+
+        monkeypatch.setattr(mgr, "snapshot_now", wrapped)
+        assert not mgr.reconcile_known_docs(scan_new_files=False)
+        assert calls == [str(p)]
+        assert not mgr.snapshot_now(str(p))
+        assert not mgr._reconciled_digests
+        assert not mgr.reconcile_known_docs(scan_new_files=False)
+        assert mgr._reconciled_digests
+        assert not mgr.reconcile_known_docs(scan_new_files=False)
+        assert len(calls) == 3
+    finally:
+        conn.close()
+
+
 def test_reconcile_does_not_reuse_digest_when_recovery_point_disappears(tmp_path):
     import time
 

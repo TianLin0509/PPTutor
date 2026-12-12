@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .. import actions, renderer, db as search_db
@@ -195,6 +196,9 @@ class VersionManager:
         self._reconcile_stop = threading.Event()
         # 仅记录补查时经稳定副本确认与健康版本相同的稿件，版本号与原始字节都要匹配。
         self._reconciled_digests: dict[str, tuple[str, bytes]] = {}
+        # 补查仍走公开的 snapshot_now(path, notify) 接口。标记只对本次调用的文件有效，
+        # 不把补查的额外散列开销带给另一线程上的实时保存。
+        self._reconciling_path: ContextVar[str | None] = ContextVar("reconciling_path", default=None)
         self._reconcile_thread: threading.Thread | None = None
         self._reconcile_interval_sec = max(
             0.0,
@@ -277,7 +281,6 @@ class VersionManager:
         *,
         preserve_version_ids: set[str] | None = None,
         explicit_output_roots: tuple[str, ...] | list[str] | None = None,
-        _reconciling: bool = False,
     ) -> str | None:
         if not _is_pptx(path):
             return None
@@ -343,7 +346,7 @@ class VersionManager:
                                 doc_id,
                                 preserve_version_ids=preserve_version_ids,
                             )
-                    if _reconciling and not vid and base_version is not None:
+                    if not vid and base_version is not None and self._reconciling_path.get() == path:
                         digest = vault.reconcile_digest(snapshot_source)
                         if digest is not None:
                             with self._lock:
@@ -788,12 +791,15 @@ class VersionManager:
                                 and ("health" not in current.keys() or (current["health"] or "ok") == "ok")
                                 and vault._recovery_structure_available(current["doc_id"], cached[0])):
                             continue
+                token = self._reconciling_path.set(os.path.abspath(path))
                 try:
-                    if self.snapshot_now(path, notify=notify, _reconciling=True):
+                    if self.snapshot_now(path, notify=notify):
                         created += 1
                 except vault.SnapshotSourceError as exc:
                     cycle_error = f"{type(exc).__name__}: {exc}"
                     continue
+                finally:
+                    self._reconciling_path.reset(token)
             if scan_new_files and self._reconcile_batch_new_files > 0:
                 for path in self._iter_reconcile_new_file_candidates(docs, known_paths):
                     new_checked += 1
