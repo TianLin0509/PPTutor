@@ -56,7 +56,7 @@ _LEGACY_KEYS = {"surface": "panel", "surface_hover": "hover", "surface_border": 
                 "accent_text": "acctext", "accent_soft": "sel", "ok": "grn", "field": "field",
                 "appbg": "appbg"}
 
-SOURCE_LABEL = {"team": "团队素材包", "builtin": "团队素材（内置精选）", "imported": "导入的素材包",
+SOURCE_LABEL = {"phase2": "第二期", "team": "团队素材包", "builtin": "团队素材（内置精选）", "imported": "导入的素材包",
                 "mine": "我的收藏"}
 KIND_LABEL = {"shape": "原生形状，可改色、可改文字", "picture": "图片", "mixed": "形状 + 图片，可编辑",
               "": "原生形状，可编辑"}
@@ -523,6 +523,7 @@ class MaterialTabWidget(QWidget):
         self._all: list[Entry] = []
         self._view: list[Entry] = []
         self._team_reader = None
+        self._phase2_reader = None
         self._imported_readers: list = []
         self._src = "all"
         self._cat = ""
@@ -597,6 +598,11 @@ class MaterialTabWidget(QWidget):
         head.addStretch(1)
         head.addWidget(self.pill)
         head.addWidget(self.fetch_btn)
+        self.phase2_btn = QPushButton("获取第二期（可选）")
+        self.phase2_btn.setObjectName("mtGhost")
+        self.phase2_btn.setToolTip("团队素材库第二期，精选形状按综合分排序，不装不影响现有素材")
+        self.phase2_btn.clicked.connect(self._fetch_phase2)
+        head.addWidget(self.phase2_btn)
         head.addWidget(self.capture_btn)
         head.addWidget(self.import_btn)
         root.addLayout(head)
@@ -674,7 +680,7 @@ class MaterialTabWidget(QWidget):
         self.src_buttons = {}
         seg = QHBoxLayout()
         seg.setSpacing(0)
-        for key, text in (("all", "全部"), ("team", "团队"), ("mine", "我的收藏")):
+        for key, text in (("all", "全部"), ("team", "团队"), ("phase2", "第二期"), ("mine", "我的收藏")):
             b = QPushButton(text)
             b.setObjectName("mtSeg")
             b.setCheckable(True)
@@ -682,6 +688,7 @@ class MaterialTabWidget(QWidget):
             self.src_group.addButton(b)
             self.src_buttons[key] = b
             seg.addWidget(b)
+        self.src_buttons["phase2"].hide()
         self.src_buttons["all"].setChecked(True)
         bar.addLayout(seg)
         self.view_buttons = {}
@@ -1019,6 +1026,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
     # ---------------------------------------------------------- 读取
     def _load(self) -> dict:
         team = team_materials.team_reader()
+        phase2 = team_materials.current_reader("materials2")
         imported = team_materials.imported_readers()
         legacy_ids = set()
         try:
@@ -1038,8 +1046,8 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 personal += st.st_size
                 files.append((f.name, st.st_size, st.st_mtime_ns))
             mine_sig.append((m, tuple(sorted(files))))
-        sig = (self._reader_sig(team), tuple(self._reader_sig(r) for r in imported), tuple(mine_sig))
-        return {"team": team, "imported": imported, "mine": mine, "personal_bytes": personal, "sig": sig}
+        sig = (self._reader_sig(team), self._reader_sig(phase2), tuple(self._reader_sig(r) for r in imported), tuple(mine_sig))
+        return {"team": team, "phase2": phase2, "imported": imported, "mine": mine, "personal_bytes": personal, "sig": sig}
 
     @staticmethod
     def _reader_sig(reader) -> tuple | None:
@@ -1068,8 +1076,8 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 str(getattr(reader, "version", "")), tuple(stats), items)
 
     def _close_unused_readers(self, data: dict) -> None:
-        for reader in [data.get("team"), *(data.get("imported") or [])]:
-            if reader is not None and reader is not self._team_reader and reader not in self._imported_readers:
+        for reader in [data.get("team"), data.get("phase2"), *(data.get("imported") or [])]:
+            if reader is not None and reader not in (self._team_reader, self._phase2_reader) and reader not in self._imported_readers:
                 reader.close()
 
     def _loaded_done(self, data: dict, gen: int | None = None):
@@ -1087,16 +1095,23 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             return
         self._lib_sig = sig
         self._load_gen += 1
-        for reader in [self._team_reader, *self._imported_readers]:
-            if reader is not None and reader is not data["team"] and reader not in data["imported"]:
+        for reader in [self._team_reader, self._phase2_reader, *self._imported_readers]:
+            if reader is not None and reader not in (data["team"], data.get("phase2")) and reader not in data["imported"]:
                 reader.close()
         self._team_reader = data["team"]
+        self._phase2_reader = data.get("phase2")
+        if self._phase2_reader is not None and self._center is not None:
+            self._center.check_latest("materials2")
+        self.src_buttons["phase2"].setVisible(self._phase2_reader is not None)
+        if self._phase2_reader is None and self._src == "phase2":
+            self._src = "all"
         self._imported_readers = data["imported"]
         self._personal_bytes = data["personal_bytes"]
         entries: list[Entry] = []
-        if self._team_reader is not None:
-            for x in self._team_reader.items:
-                entries.append(Entry(f"{x.source}:{x.id}", x.name, x.category, x.source, x, self._team_reader))
+        for reader in (self._team_reader, self._phase2_reader):
+            if reader is not None:
+                for x in reader.items:
+                    entries.append(Entry(f"{x.source}:{x.id}", x.name, x.category, x.source, x, reader))
         for reader in self._imported_readers:
             for x in reader.items:
                 entries.append(Entry(f"imported:{reader.folder.name}:{x.id}", x.name, x.category, "imported",
@@ -1235,6 +1250,8 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         keep = self._selected_key()
         view = []
         for e in self._all:
+            if self._src == "phase2" and e.source != "phase2":
+                continue
             if self._src == "mine" and e.source != "mine":
                 continue
             if self._src == "team" and e.source == "mine":
@@ -1244,6 +1261,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             if not mat.matches(tokens, e.name, e.category):
                 continue
             view.append(e)
+        view.sort(key=lambda entry: -getattr(entry.item, "score", 0))
         self._view = view
         self.grid.set_entries(view, keep)
         self.count_label.setText(f"{len(view)} 个素材")
@@ -1477,6 +1495,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         elif self._personal_bytes > PERSONAL_SOFT_LIMIT:
             self._notice(f"我的收藏已占 {self._personal_bytes / 1048576:.0f} MB，超过 200 MB 建议值：可以把不用的移出"
                          "（移出的在素材库回收区，可找回）。不会自动删除，也不影响继续收藏。", warn=True, bar=False)
+        self._refresh_phase2(busy or phase == "error")
         self.pill.setText(pill)
         summary = pill if reader is not None else "团队素材未获取"
         self.statusTextChanged.emit(summary)
@@ -1491,6 +1510,52 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         self.notice_retry.setVisible(actions)
         self.notice.show()
 
+    def _fetch_phase2(self):
+        self.phase2_btn.setEnabled(False)
+        self.phase2_btn.setText("正在连接…")
+        try:
+            if self._center is None:
+                raise RuntimeError("下载中心不可用")
+            self._center.start("materials2")
+        except Exception as exc:
+            self._phase2_error(str(exc))
+
+    def _phase2_error(self, reason):
+        self.phase2_btn.setEnabled(True)
+        self.phase2_btn.setText("重试获取第二期")
+        self._notice(f"第二期没下成：{reason}。现有素材照常可用", warn=True, bar=False)
+
+    def _refresh_phase2(self, full_busy):
+        snap = self._center.snapshot("materials2") if self._center else {}
+        phase = snap.get("phase")
+        button = self.phase2_btn
+        version = getattr(self._phase2_reader, "version", "")
+        latest = snap.get("latest")
+        button.setEnabled(True)
+        if phase in ("checking", "downloading", "installing"):
+            button.setEnabled(False)
+            label = {"checking": "正在连接…", "downloading": "正在下载…",
+                     "installing": "正在校验并安装…"}[phase]
+            button.setText(label)
+            st = snap.get("status") or {}
+            got, total = st.get("received", 0), st.get("total") or snap.get("bytes") or 0
+            text = f"正在从公司内源获取第二期 {label}"
+            if phase == "downloading" and total:
+                text = f"正在从公司内源获取第二期 {got / 1048576:.1f} / {total / 1048576:.1f} MB"
+            self.notice_bar.setValue(int(got * 1000 / total) if total else 0)
+            self._notice(text, warn=False, bar=True)
+        elif phase in ("error", "cancelled") and not full_busy:
+            self._phase2_error(snap.get("error") or "已取消")
+        elif version:
+            from ..components import is_newer
+            if latest and is_newer(latest, version):
+                button.setText(f"更新第二期（v{latest}）")
+            else:
+                button.setText(f"第二期 v{version} 已装")
+                button.setEnabled(False)
+        else:
+            button.setText("获取第二期（可选）")
+
     def _on_fetch(self):
         if self._center is None:
             self._toast("下载中心不可用：可以导入同事发来的素材包（.zip / .pptx）。", "warn")
@@ -1504,16 +1569,20 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         self._refresh_status()
 
     def _on_center_state(self, key):
-        if key == "materials":
+        if key in ("materials", "materials2"):
             try:
+                if (key == "materials2" and self._phase2_reader is not None
+                        and self._center.snapshot(key)["phase"] == "idle"
+                        and not team_materials.is_installed(key)):
+                    self.refresh_library()
                 self._refresh_status()
             except RuntimeError:   # 控件已销毁
                 pass
 
     def _on_center_installed(self, key):
-        if key == "materials":
+        if key in ("materials", "materials2"):
             try:
-                self._toast("团队素材已更新，离线可用。", "ok")
+                self._toast("第二期已安装，离线可用。" if key == "materials2" else "团队素材已更新，离线可用。", "ok")
                 self.refresh_library()
             except RuntimeError:
                 pass
@@ -1813,7 +1882,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 task.wait(5000)
             except RuntimeError:
                 pass
-        for reader in [self._team_reader, *self._imported_readers]:
+        for reader in [self._team_reader, self._phase2_reader, *self._imported_readers]:
             if reader is not None:
                 reader.close()
 

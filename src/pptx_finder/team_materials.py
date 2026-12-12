@@ -47,15 +47,20 @@ _SEMVER = __import__("re").compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(
 
 _lock = threading.RLock()
 _started = False
+_started2 = False
 
 
-def root() -> Path:
+def root(kind: str = "materials") -> Path:
+    if kind == "materials2":
+        return data_dir() / "materials-team2"
+    if kind != "materials":
+        raise ValueError(kind)
     return data_dir() / "materials-team"
 
 
-def component_dir() -> Path:
+def component_dir(kind: str = "materials") -> Path:
     """组件在本机的目录（卸载删的就是它）。"""
-    return root()
+    return root(kind=kind)
 
 
 def legacy_dir() -> Path:
@@ -77,13 +82,13 @@ def sha256_file(path: Path) -> str:
 
 
 # ---------------------------------------------------------------- 状态文件
-def _state_path() -> Path:
-    return root() / STATE_FILE
+def _state_path(kind: str = "materials") -> Path:
+    return root(kind=kind) / STATE_FILE
 
 
-def read_state() -> dict:
+def read_state(kind: str = "materials") -> dict:
     try:
-        data = json.loads(_state_path().read_text("utf-8"))
+        data = json.loads(_state_path(kind=kind).read_text("utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -92,26 +97,26 @@ def read_state() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_state(state: dict):
-    path = _state_path()
+def _write_state(state: dict, kind: str = "materials"):
+    path = _state_path(kind=kind)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), "utf-8")
     os.replace(tmp, path)
 
 
-def _pack_path(entry: dict | None) -> Path | None:
-    if not entry or not isinstance(entry.get("dir"), str):
+def _pack_path(entry: dict | None, kind: str = "materials") -> Path | None:
+    if not isinstance(entry, dict) or not isinstance(entry.get("dir"), str):
         return None
     name = entry["dir"]
     if not __import__("re").fullmatch(r"[0-9a-f]{32}", name):
         return None
-    return root() / "packs" / name
+    return root(kind=kind) / "packs" / name
 
 
-def verify_entry(entry: dict | None) -> bool:
+def verify_entry(entry: dict | None, kind: str = "materials") -> bool:
     """启动时的快速校验：pptx 在、sha256 对、索引条数对。"""
-    folder = _pack_path(entry)
+    folder = _pack_path(entry, kind=kind)
     if folder is None:
         return False
     try:
@@ -124,7 +129,7 @@ def verify_entry(entry: dict | None) -> bool:
         for name, digest in files.items():
             if name not in PACK_FILES or sha256_file(folder / name) != digest:
                 return False
-        reader = _m.PackReader(folder, "team")
+        reader = _m.PackReader(folder, "phase2" if kind == "materials2" else "team")
         ok = len(reader.items) == int(entry.get("items", -1))
         reader.close()
         return ok
@@ -163,35 +168,39 @@ def verify_pack_dir(folder: Path, pptx_sha256: str = "") -> int:
 
 
 # ---------------------------------------------------------------- 启动
-def startup_check(*, force: bool = False) -> str:
+def startup_check(*, force: bool = False, kind: str = "materials") -> str:
     """每个进程第一次用到团队素材时调用一次；返回发生了什么（便于测试与日志）。"""
-    global _started
+    global _started, _started2
     with _lock:
-        if _started and not force:
+        if (_started2 if kind == "materials2" else _started) and not force:
             return "skipped"
-        _started = True
-        for leftover in (root() / "stage").glob("*") if (root() / "stage").is_dir() else ():
+        if kind == "materials2":
+            _started2 = True
+        else:
+            _started = True
+        for leftover in (root(kind=kind) / "stage").glob("*") if (root(kind=kind) / "stage").is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)
-        state = read_state()
+        state = read_state(kind=kind)
         cur, prev = state.get("current"), state.get("previous")
         outcome = "none"
-        if cur and not verify_entry(cur):
-            log.warning("materials current %s failed verification", cur.get("version"))
-            if prev and verify_entry(prev):
+        if cur and not verify_entry(cur, kind=kind):
+            log.warning("materials current %s failed verification", cur.get("version") if isinstance(cur, dict) else None)
+            if prev and verify_entry(prev, kind=kind):
                 prev = dict(prev, confirmed=True)
-                _write_state({"current": prev, "previous": None})
+                _write_state({"current": prev, "previous": None}, kind=kind)
                 outcome = "rolled_back"
             else:
-                _write_state({})
+                _write_state({}, kind=kind)
                 outcome = "broken"
         elif cur and not cur.get("confirmed"):
             # 新版本在这次启动校验通过：现在才清 previous 与旧版逐页导入的素材
-            _write_state({"current": dict(cur, confirmed=True), "previous": None})
-            _cleanup_legacy()
+            _write_state({"current": dict(cur, confirmed=True), "previous": None}, kind=kind)
+            if kind == "materials":
+                _cleanup_legacy()
             outcome = "confirmed"
         elif cur:
             outcome = "ok"
-        _cleanup_unreferenced()
+        _cleanup_unreferenced(kind=kind)
         return outcome
 
 
@@ -207,10 +216,10 @@ def _cleanup_legacy():
     shutil.rmtree(legacy_dir(), ignore_errors=True)
 
 
-def _cleanup_unreferenced():
-    state = read_state()
-    keep = {p.name for p in (_pack_path(state.get("current")), _pack_path(state.get("previous"))) if p}
-    packs = root() / "packs"
+def _cleanup_unreferenced(kind: str = "materials"):
+    state = read_state(kind=kind)
+    keep = {p.name for p in (_pack_path(state.get("current"), kind=kind), _pack_path(state.get("previous"), kind=kind)) if p}
+    packs = root(kind=kind) / "packs"
     if packs.is_dir():
         for folder in packs.iterdir():
             if folder.name not in keep:
@@ -218,67 +227,75 @@ def _cleanup_unreferenced():
 
 
 # ---------------------------------------------------------------- 安装
-def sources() -> list[tuple[str, str]]:
+def sources(kind: str = "materials") -> list[tuple[str, str]]:
     from . import imgtext_ocr
+    if kind == "materials2":
+        return [(label, base) for label, base in imgtext_ocr.component_sources(kind)
+                if label == "openx"]
     return imgtext_ocr.component_sources("materials", RELEASE_BASE)
 
 
-def fetch_manifest(timeout: float = 15) -> dict:
+def fetch_manifest(timeout: float = 15, kind: str = "materials") -> dict:
     from . import imgtext_ocr
-    return imgtext_ocr.fetch_manifest_from_sources(sources(), timeout, "团队素材包")
+    return imgtext_ocr.fetch_manifest_from_sources(sources(kind=kind), timeout, "团队素材包")
 
 
-def _new_stage() -> Path:
-    stage = root() / "stage" / uuid.uuid4().hex[:12]
+def _new_stage(kind: str = "materials") -> Path:
+    stage = root(kind=kind) / "stage" / uuid.uuid4().hex[:12]
     stage.parent.mkdir(parents=True, exist_ok=True)
     return stage
 
 
 def activate(stage: Path, version: str, *, pptx_sha256: str = "", archive_sha256: str = "",
-             verified: bool = True) -> str:
+             verified: bool = True, kind: str = "materials") -> str:
     """把校验好的暂存目录换成 current（原子），旧 current 记进 previous。"""
     if not _SEMVER.fullmatch(str(version or "")):
         # 版本号来自包内容，不可信：不合 X.Y.Z 的一律按未核验的本地包处理
         version, verified = "local", False
     count = verify_pack_dir(stage, pptx_sha256)
     with _lock:
-        packs = (root() / "packs").resolve()
+        packs = (root(kind=kind) / "packs").resolve()
         packs.mkdir(parents=True, exist_ok=True)
         name = uuid.uuid4().hex          # 目录名只用随机 ID，版本号只写进 state.json
         target = (packs / name).resolve()
         if target.parent != packs:
             raise ValueError("素材包目标目录越界，已停止。")
         os.replace(stage, target)
-        state = read_state()
+        state = read_state(kind=kind)
         files = {n: sha256_file(packs / name / n) for n in PACK_FILES if (packs / name / n).is_file()}
         entry = {"version": version, "dir": name, "items": count, "files": files,
                  "pptx_sha256": pptx_sha256 or sha256_file(packs / name / PACK_FILE),
                  "archive_sha256": archive_sha256, "installed_at": time.time(), "confirmed": False,
                  "verified": verified}
         previous = state.get("current")
-        if previous and not verify_entry(previous):
+        if previous and not verify_entry(previous, kind=kind):
             previous = state.get("previous")
-        _write_state({"current": entry, "previous": previous})
-        _cleanup_unreferenced()
+        _write_state({"current": entry, "previous": previous}, kind=kind)
+        _cleanup_unreferenced(kind=kind)
     return version
 
 
-def install(manifest: dict | None = None, *, status=None, cancel=None) -> str:
+def install(manifest: dict | None = None, *, status=None, cancel=None, kind: str = "materials") -> str:
     """下载 → 两层校验 → 原子激活，返回版本号。任一步失败旧库照常可用。"""
     from . import imgtext_ocr
 
     is_cancelled = cancel.is_set if cancel is not None else None
-    manifest = manifest or fetch_manifest()
+    manifest = manifest or fetch_manifest(kind=kind)
+    if kind == "materials2" and (manifest.get("kind") not in ("materials", "materials2")
+                                  or set(manifest.get("files") or {}) != set(PACK_FILES)):
+        raise ValueError("第二期素材清单不完整")
+    if (manifest.get("pack") == "phase2" or manifest.get("kind") == "materials2") != (kind == "materials2"):
+        raise ValueError("素材包期次不符")
     files = manifest.get("files") or {}
     if PACK_FILE not in files:
         raise ValueError("不是团队素材包组件")
-    stage = _new_stage()
+    stage = _new_stage(kind=kind)
     try:
         version = imgtext_ocr.install(manifest, status=status, cancel=is_cancelled,
                                       target_dir=stage, what="团队素材包")
         if is_cancelled is not None and is_cancelled():
             raise InterruptedError("已取消")
-        return activate(stage, version, pptx_sha256=str(files[PACK_FILE].get("hash") or ""),
+        return activate(stage, version, kind=kind, pptx_sha256=str(files[PACK_FILE].get("hash") or ""),
                         archive_sha256=str((manifest.get("archive") or {}).get("hash") or ""))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -305,21 +322,23 @@ def install_from_file(path: Path) -> dict:
             archive = manifest.get("archive") if isinstance(manifest, dict) else None
             files = manifest.get("files") if isinstance(manifest, dict) else None
             if (not isinstance(archive, dict) or not isinstance(files, dict) or PACK_FILE not in files
-                    or manifest.get("kind", "materials") != "materials"):
+                    or manifest.get("kind", "materials") not in ("materials", "materials2")):
                 raise ValueError("component.json 不是团队素材包清单，已停止导入。")
             if int(archive.get("size") or -1) != path.stat().st_size:
                 raise ValueError("压缩包大小与 component.json 不符，已停止导入。")
             if str(archive.get("hash") or "") != sha256_file(path):
                 raise ValueError("压缩包校验失败（与 component.json 的 sha256 不符），已停止导入。")
-            stage = _new_stage()
+            second = manifest.get("kind") == "materials2" or manifest.get("pack") == "phase2"
+            kind = "materials2" if second else "materials"
+            stage = _new_stage(kind)
             try:
                 version = imgtext_ocr.install(manifest, archive_path=path, target_dir=stage,
                                               what="团队素材包")
-                activate(stage, version, pptx_sha256=str(files[PACK_FILE].get("hash") or ""),
+                activate(stage, version, kind=kind, pptx_sha256=str(files[PACK_FILE].get("hash") or ""),
                          archive_sha256=archive["hash"])
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-            return {"kind": "team", "version": version, "items": read_state()["current"]["items"]}
+            return {"kind": "team", "version": version, "items": read_state(kind)["current"]["items"]}
         stage = _new_stage()
         try:
             stage.mkdir()
@@ -332,12 +351,16 @@ def install_from_file(path: Path) -> dict:
                 for n in names:
                     (stage / n).write_bytes(z.read(n))
             version = ""
+            kind = "materials"
             if (stage / _m.INDEX_FILE).is_file():
-                version = str(json.loads((stage / _m.INDEX_FILE).read_text("utf-8")).get("version") or "")
+                index = json.loads((stage / _m.INDEX_FILE).read_text("utf-8"))
+                version = str(index.get("version") or "")
+                if index.get("pack") == "phase2":
+                    kind = "materials2"
             # 没有清单的离线包：版本号是包自己说的，不可信。记为未核验，对外按 0.0.0 报，
             # 正式发布的任何版本都比它新，不会被一个自称 9.9.9 的包挡住更新。
-            activate(stage, version or "local", archive_sha256=sha256_file(path), verified=False)
-            cur = read_state()["current"]
+            activate(stage, version or "local", archive_sha256=sha256_file(path), verified=False, kind=kind)
+            cur = read_state(kind)["current"]
             return {"kind": "team", "version": cur["version"], "items": cur["items"]}
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -358,15 +381,15 @@ def install_from_file(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------- 读取
-def current_reader():
+def current_reader(kind: str = "materials"):
     """已安装的团队完整库；没有返回 None。"""
-    startup_check()
-    state = read_state()
+    startup_check(kind=kind)
+    state = read_state(kind=kind)
     for entry in (state.get("current"), state.get("previous")):
-        folder = _pack_path(entry)
+        folder = _pack_path(entry, kind=kind)
         if folder is not None and (folder / PACK_FILE).is_file():
             try:
-                reader = _m.PackReader(folder, "team")
+                reader = _m.PackReader(folder, "phase2" if kind == "materials2" else "team")
                 reader.version = reader.version or str(entry.get("version") or "")
                 return reader
             except (OSError, ValueError):
@@ -458,48 +481,56 @@ def remove_imported(reader) -> None:
 
 
 # ---------------------------------------------------------------- 组件中心接口
-def installed_version() -> str:
+def installed_version(kind: str = "materials") -> str:
     try:
-        cur = read_state().get("current")
-        if cur and _pack_path(cur) and (_pack_path(cur) / PACK_FILE).is_file():
+        cur = read_state(kind=kind).get("current")
+        if cur and _pack_path(cur, kind=kind) and (_pack_path(cur, kind=kind) / PACK_FILE).is_file():
             return str(cur.get("version") or "") if cur.get("verified", True) else "0.0.0"
+        if kind == "materials2":
+            return ""
         return str(_library().pack_record(PACK).get("version") or "")
     except (OSError, ValueError):
         return ""
 
 
-def is_installed() -> bool:
-    return bool(installed_version())
+def is_installed(kind: str = "materials") -> bool:
+    return bool(installed_version(kind=kind))
 
 
-def uninstall() -> int:
+def uninstall(kind: str = "materials") -> int:
     """删掉团队完整库（含旧版逐页导入的素材与原件），返回释放的字节数。内置精选不受影响。"""
-    freed = disk_bytes()
+    freed = disk_bytes(kind=kind)
     with _lock:
+        if kind == "materials2":
+            if root(kind).exists():
+                shutil.rmtree(root(kind))
+            return freed
         library = _library()
         try:
             library.remove_pack(PACK)
         except (OSError, ValueError):
             log.warning("legacy remove failed", exc_info=True)
         shutil.rmtree(legacy_dir(), ignore_errors=True)
-        imported = root() / "imported"
+        imported = root(kind=kind) / "imported"
         keep = None
         if imported.is_dir():   # 导入的素材包是用户自己的，不随卸载删
-            keep = root().with_name(f".materials-imported-{uuid.uuid4().hex[:6]}")
+            keep = root(kind=kind).with_name(f".materials-imported-{uuid.uuid4().hex[:6]}")
             os.replace(imported, keep)
-        shutil.rmtree(root(), ignore_errors=True)
+        shutil.rmtree(root(kind=kind), ignore_errors=True)
         if keep is not None:
-            root().mkdir(parents=True, exist_ok=True)
+            root(kind=kind).mkdir(parents=True, exist_ok=True)
             os.replace(keep, imported)
     return freed
 
 
-def disk_bytes() -> int:
+def disk_bytes(kind: str = "materials") -> int:
+    if kind == "materials2":
+        return _dir_size(root(kind))
     try:
         legacy = _library().pack_bytes(PACK)
     except (OSError, ValueError):
         legacy = 0
-    return legacy + _dir_size(root()) + _dir_size(legacy_dir())
+    return legacy + _dir_size(root(kind=kind)) + _dir_size(legacy_dir())
 
 
 def _dir_size(folder: Path) -> int:

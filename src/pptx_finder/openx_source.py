@@ -41,7 +41,7 @@ PAGES_URLS = {
 }
 ALLOWED_HOST = "openx.huawei.com"
 RELEASE_PREFIX = "ppt-doctor-update-"
-_PD_VERSION = re.compile(r"ppt-doctor-(?:update|ocr|formula|materials)-\d+\.\d+\.\d+")
+_PD_VERSION = re.compile(r"ppt-doctor-(?:update|ocr|formula|materials|materials2)-\d+\.\d+\.\d+")
 # 多项目查询的第一轮只走匿名（Pages / 接口），不借 Edge 登录；全部没查到才第二轮借登录（审查 P1-2）。
 _NO_LOGIN = threading.local()
 

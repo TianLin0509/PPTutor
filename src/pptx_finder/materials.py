@@ -525,6 +525,10 @@ class PackItem:
     w: int = 0
     h: int = 0
     kind: str = ""
+    score: float = 0
+    grade: str = ""
+    role: str = ""
+    origin: str = ""
 
     @property
     def group(self) -> str:
@@ -553,7 +557,9 @@ class PackReader:
         self.items: list[PackItem] = [
             PackItem(str(x["id"]), str(x["name"]), str(x.get("category", "")), int(x["page"]),
                      source, self.pptx, str(x.get("thumb", "")), int(x.get("w", 0) or 0),
-                     int(x.get("h", 0) or 0), str(x.get("kind", "")))
+                     int(x.get("h", 0) or 0), str(x.get("kind", "")),
+                     x["score"] if type(x.get("score")) in (int, float) and 0 <= x["score"] <= 100 else 0,
+                     str(x.get("grade") or ""), str(x.get("role") or ""), str(x.get("origin") or ""))
             for x in raw]
         self._thumbs_path = self.folder / THUMBS_FILE
         self._zip = None
@@ -565,7 +571,12 @@ class PackReader:
         with self._zip_lock:
             try:
                 if self._zip is None:
-                    self._zip = zipfile.ZipFile(self._thumbs_path)
+                    # 第二期可在浏览时卸载，避免 Windows 持有压缩包文件句柄。
+                    if self.source == "phase2":
+                        from io import BytesIO
+                        self._zip = zipfile.ZipFile(BytesIO(self._thumbs_path.read_bytes()))
+                    else:
+                        self._zip = zipfile.ZipFile(self._thumbs_path)
                 return self._zip.read(item.thumb)
             except (KeyError, OSError, zipfile.BadZipFile):
                 return None
