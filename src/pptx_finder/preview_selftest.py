@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -24,15 +23,12 @@ PAGES = (1, 2)
 
 
 def _powerpoint_running() -> bool:
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq POWERPNT.EXE", "/NH"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
-    except Exception:  # noqa: BLE001
-        return False
-    return "POWERPNT" in out.upper()
+    from .renderer import _powerpoint_process_ids
+
+    pids = _powerpoint_process_ids()
+    if pids is None:
+        raise RuntimeError("无法确认 PowerPoint 当前状态，停止真机自检")
+    return bool(pids)
 
 
 def _render_pages(renderer, deck: str, tag: str) -> list[dict]:
@@ -181,6 +177,16 @@ def _run(deck_src: str) -> dict:
     }
 
 
+def _check_workflow(deck_src: str) -> dict:
+    """Extra installed-build check, kept out of the repeated rendering stress test."""
+    from .workflow_selftest import exercise
+
+    with tempfile.TemporaryDirectory(prefix="pptd-workflow-", ignore_cleanup_errors=True) as tmp:
+        os.environ["PPTX_FINDER_DATA_DIR"] = str(Path(tmp) / "data")
+        os.environ["PPTX_FINDER_OPENX"] = "0"
+        return exercise(Path(deck_src), Path(tmp))
+
+
 def run_preview_selftest(argv: list[str]) -> int:
     i = argv.index("--preview-selftest")
     deck = argv[i + 1] if len(argv) > i + 1 else ""
@@ -188,7 +194,11 @@ def run_preview_selftest(argv: list[str]) -> int:
     try:
         if not deck or not os.path.isfile(deck):
             raise FileNotFoundError(f"preview selftest deck not found: {deck!r}")
-        data = _run(deck)
+        if "--check-workflow" in argv:
+            row = _check_workflow(deck)
+            data = {"results": [row], "all_pass": row["ok"]}
+        else:
+            data = _run(deck)
     except Exception as exc:  # noqa: BLE001 自检兜底：任何异常都落盘成报告
         import traceback
         data = {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc(),

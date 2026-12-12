@@ -68,10 +68,12 @@ class _MemoryNameStore(namestore.NameStore):
             raise
 
 
-def _hot_entries(paths) -> list[tuple[str, int, int, bool]]:
+def _hot_entries(paths, *, cancel=None) -> list[tuple[str, int, int, bool]] | None:
     """与 hot_names.refresh_hot_layer 同口径地取 (路径, 大小, 时间, 是否目录)。"""
     entries = []
-    for path in paths:
+    for i, path in enumerate(paths):
+        if cancel is not None and i % 32 == 0 and cancel():
+            return None
         try:
             entry = hot_names.stat_entry(path)
         except hot_names.StatUnavailable:
@@ -87,14 +89,16 @@ def _serialize_builder(builder) -> bytes:
     return builder.to_bytes()
 
 
-def build_memory_hot_store(paths):
+def build_memory_hot_store(paths, *, cancel=None):
     """把还没落盘的热层路径建成一份纯内存 NameStore（零临时文件，磁盘只读也可用）。"""
-    entries = _hot_entries(paths)
+    entries = _hot_entries(paths, cancel=cancel)
     if not entries:
         return None
     builder = namestore.NameStoreBuilder(in_memory=True)
     try:
-        for p, size, mtime, is_dir in entries:
+        for i, (p, size, mtime, is_dir) in enumerate(entries):
+            if cancel is not None and i % 256 == 0 and cancel():
+                return None
             if is_dir:
                 builder.add_dir(p, mtime)
             else:
@@ -132,6 +136,7 @@ class SearchWorker(QThread):
         self._cancel_active = False
         self._name_store_obj = None
         self._name_stamp = None
+        self._last_names_use = 0.0
         self._names_invalidated = False
         # 内存热层：主线程交来的「已记账、还没落盘」的路径（不可变元组，整引用替换，
         # 搜索线程无锁读取）。托盘待机时热层落盘被放宽到几分钟一次，这一层保证
@@ -220,7 +225,7 @@ class SearchWorker(QThread):
     def release_idle_resources(self) -> None:
         """托盘闲置瘦身：在搜索线程空闲时放掉名称索引映射与只读连接。"""
         with self._cv:
-            self._names_invalidated = True
+            self._warmup_names = False
             self._release_conn_requested = True
             self._cv.notify()
 
@@ -270,17 +275,36 @@ class SearchWorker(QThread):
         文件）。所以「该不该换新」看的是指针指向哪个文件——比 stat 内容更直接，
         也天然免疫「同名文件被就地改写」这种在 Windows 上根本不会发生的情况。
         """
-        stamp = tuple(str(namestore.current_data_path(k)) for k in namestore.KINDS)
+        self._last_names_use = time.monotonic()
+        stamp = tuple(namestore.current_data_path(k) for k in namestore.KINDS)
         if self._name_stamp == stamp:
             return self._name_store_obj
-        self._close_name_store()
-        # 全量 + 增量两份一起开。增量层放在后面：同一个路径两边都有时以它为准，
-        # 因为它记的是刚刚发生的变化，大小/时间比全量里的新。
-        stores = [s for s in (namestore.open_store(k) for k in namestore.KINDS)
-                  if s is not None]
+        # 新一批文件通常只改 HOT。复用未换代的映射和路径去重表，仍按 MAIN、OVERLAY、HOT 排序。
+        self._retire_old_layers(stamp)
+        existing = {store.path: store for store in self._name_store_obj or ()}
+        stores = []
+        for path in stamp:
+            if path is None:
+                continue
+            try:
+                stores.append(existing[path] if path in existing else namestore.NameStore(path))
+            except namestore.NameStoreError as exc:
+                log.info("name layer unavailable: %s", exc)
         self._name_store_obj = stores or None
-        self._name_stamp = stamp
+        # 打开期间指针可能刚切换，不能把短暂失败缓存成永久缺层。
+        self._name_stamp = stamp if len(stores) == sum(p is not None for p in stamp) else None
         return self._name_store_obj
+
+    def _retire_old_layers(self, stamp) -> None:
+        """只在搜索线程使用。即使没有新查询，也及时释放已被替换的文件。"""
+        retained = []
+        for store in self._name_store_obj or ():
+            if store.path in stamp:
+                retained.append(store)
+            else:
+                store.close()
+        self._name_store_obj = retained or None
+        self._name_stamp = None
 
     def _close_name_store(self) -> None:
         for store in (self._name_store_obj or ()):
@@ -315,11 +339,12 @@ class SearchWorker(QThread):
             return self._mem_store
         self._close_mem_store()
         try:
-            self._mem_store = build_memory_hot_store(paths)
+            self._mem_store = build_memory_hot_store(paths, cancel=self._name_cancelled)
         except Exception:  # noqa: BLE001 内存热层是加速路径，坏了退回落盘层，不让搜索失败
             log.warning("memory hot layer build failed", exc_info=True)
             self._mem_store = None
-        self._mem_store_key = paths
+        if self._mem_store is not None:
+            self._mem_store_key = paths
         return self._mem_store
 
     def _name_cancelled(self) -> bool:
@@ -330,13 +355,12 @@ class SearchWorker(QThread):
                       sort_keys=None, descending: bool = False,
                       exact_match: bool = False) -> list:
         with self._cv:
-            need_reopen = self._names_invalidated
             self._names_invalidated = False
             hot_paths = self._hot_overlay_paths
-        if need_reopen:
-            self._close_name_store()
         stores = list(self._name_store() or ())
         mem = self._memory_hot_store(hot_paths)
+        if self._name_cancelled():
+            return []
         if mem is not None:
             # 放在最后：同一路径以它为准（它记的是最新状态），与落盘热层的优先级一致
             stores.append(mem)
@@ -419,37 +443,51 @@ class SearchWorker(QThread):
         own_conn = None
         conn = self._conn_injected
         warm_now = False
+        retire_now = False
         try:
             while True:
+                if retire_now:
+                    retire_now = False
+                    if self._name_store_obj:
+                        self._retire_old_layers(tuple(
+                            namestore.current_data_path(k) for k in namestore.KINDS))
+                    self._close_mem_store()
                 if warm_now:
                     warm_now = False
                     self._warm_name_store()   # 不持锁：主线程的 request() 不会被挡
                 with self._cv:
-                    if self._names_invalidated:
-                        self._close_name_store()
-                        self._names_invalidated = False
                     while self._pending is None and not self._stop:
-                        if self._warmup_names:
-                            self._warmup_names = False
-                            warm_now = True
-                            break
                         if self._release_conn_requested:
                             # 托盘闲置瘦身：只读连接连同页缓存一起还掉，下次搜索再懒开
                             self._release_conn_requested = False
+                            self._close_name_store()
                             namestore.release_directory_lookup()
                             if own_conn is not None:
                                 own_conn.close()
                                 if conn is own_conn:
                                     conn = None
                                 own_conn = None
-                        timeout = (self._NAME_STORE_IDLE_SEC
-                                   if (self._name_store_obj or self._mem_store) else None)
-                        notified = self._cv.wait(timeout)
-                        if self._names_invalidated or not notified:
-                            self._close_name_store()
+                        # 文件持续变化也不应延长用户最后一次文件名查询的闲置期限。
+                        timeout = None
+                        if self._name_store_obj or self._mem_store:
+                            timeout = self._NAME_STORE_IDLE_SEC - (time.monotonic() - self._last_names_use)
+                            if timeout <= 0:
+                                self._close_name_store()
+                                timeout = None
+                        if self._names_invalidated:
                             self._names_invalidated = False
+                            retire_now = True
+                            break
+                        if self._warmup_names:
+                            self._warmup_names = False
+                            warm_now = True
+                            break
+                        if not self._cv.wait(timeout):
+                            self._close_name_store()
                     if self._stop:
                         return
+                    if retire_now:
+                        continue
                     if warm_now:
                         if self._pending is None:
                             continue     # 出锁后到循环顶部预热
@@ -535,7 +573,7 @@ class SearchWorker(QThread):
                             and (self._pending is not None or self._stop or self._cancel_active)
                         )
                         suppress_stale_success = self._pending is not None
-                        suppress_cancelled = self._cancel_active
+                        suppress_cancelled = self._cancel_active or self._stop
                         if suppress_cancelled:
                             self._cancel_active = False
                     with self._diag_lock:

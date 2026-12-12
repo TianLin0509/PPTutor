@@ -235,20 +235,14 @@ def _powerpoint_process_running() -> bool | None:
     if os.name != "nt":
         return False
     try:
-        completed = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq POWERPNT.EXE", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            encoding="mbcs",
-            errors="replace",
-            timeout=2,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
-        if completed.returncode != 0:
-            return None
-        return "POWERPNT.EXE" in (completed.stdout or "").upper()
-    except (OSError, subprocess.SubprocessError):
+        # Use the same live-process snapshot as preview. Starting tasklist can
+        # itself time out under load and incorrectly block an in-place restore.
+        from .renderer import _powerpoint_process_ids
+
+        pids = _powerpoint_process_ids()
+        return None if pids is None else bool(pids)
+    except Exception:  # noqa: BLE001 missing proof must never authorize overwrite
+        log.warning("cannot inspect running PowerPoint processes", exc_info=True)
         return None
 
 

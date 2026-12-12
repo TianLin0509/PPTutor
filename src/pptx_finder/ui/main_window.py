@@ -1337,6 +1337,7 @@ class MainWindow(QMainWindow):
     _LIVE_FLUSH_BATCH = 64
     _LIVE_FLUSH_YIELD_MS = 1
     _LIVE_REFRESH_DEBOUNCE_MS = 2500
+    _EMPTY_REFRESH_DEBOUNCE_MS = 300
     _LIVE_STATUS_REFRESH_MS = 1500
     _DETAIL_UPDATE_DELAY_MS = 80
     _DETAIL_DOT_DELAY_MS = 80
@@ -1346,8 +1347,11 @@ class MainWindow(QMainWindow):
     _KNOWN_RECONCILE_INTERVAL_SEC = 24 * 60 * 60
     # F1 后台重搜节流：live 刷新驱动的重搜最小间隔；用户手动搜索不经过此节流
     _BG_RESEARCH_MIN_INTERVAL_SEC = 15.0
+    # 手动搜刚保存的稿件可以打断 USN 的 3 秒等待。连续输入合并到一次保存防抖期。
+    _SEARCH_WAKE_INTERVAL_SEC = 1.5
     # 用户刚改过查询词的宽限期，期间后台重搜不抢跑（用户主动操作永不节流）
     _USER_INPUT_GRACE_SEC = 5.0
+    _EMPTY_INPUT_GRACE_SEC = 1.0
     _FULL_COVERAGE_INTERVAL_SEC = 7 * 24 * 60 * 60
     # 盘点目录对账节拍（窗口在前台时）：15 秒一轮。新文件靠热层 1 秒内可搜，
     # 这一轮主要收「目录级」变化（删除、整目录改名）并把热层并进增量层。
@@ -1388,6 +1392,8 @@ class MainWindow(QMainWindow):
     _SEARCH_SHUTDOWN_WAIT_MS = 500
     _BG_HEAVY_SHUTDOWN_WAIT_MS = 3000
     _PPT_TRANSFER_QUIT_WAIT_SEC = 10.0
+    _FILE_QUIT_WAIT_SEC = 30.0  # cold PowerPoint attachment alone can take 20 s
+    _FILE_OPS = {"open", "restore", "export"}
     _BG_HEAVY_LABELS = {
         "open", "restore", "export", "version-restore", "version-export", "version-recover",
         "version-restore-prepare",
@@ -1442,6 +1448,17 @@ class MainWindow(QMainWindow):
         self._settings_dialogs: list = []
         self._active_heavy_op: str | None = None
         self._closing = False  # 关窗中：后台任务回调不再碰 UI（防触达已销毁控件）
+        # deleteLater / owner teardown can destroy the C++ window without an
+        # accepted closeEvent. Existing queued callbacks still hold Python
+        # wrappers. Mark the window closed before its children disappear.
+        import weakref
+
+        def mark_destroyed(*_args, ref=weakref.ref(self)):
+            window = ref()
+            if window is not None:
+                window._closing = True
+
+        self.destroyed.connect(mark_destroyed)
         self._showing_recent = False
         self._recent_keep_selection = False
         self._recent_cache: list[FileResult] | None = None
@@ -1466,6 +1483,7 @@ class MainWindow(QMainWindow):
         self._live_refresh_pending = False  # watcher 已写库、当前视图尚未完成一次尾刷新
         self._last_bg_research_ts = 0.0   # 上次后台重搜时刻（monotonic，F1）
         self._last_user_input_ts = 0.0    # 用户最近一次改查询词时刻（monotonic，F1）
+        self._last_feed_wake_ts = float("-inf")
         self._live_deferred_paths: set[str] = set()
         self._search_slow_hint_req_id = 0
         self._search_slow_hint_query = ""
@@ -2004,6 +2022,11 @@ class MainWindow(QMainWindow):
         fb.addWidget(self.facet_add_chip)
         hr2.addWidget(self.facet_bar, 0)
         hr2.addStretch(1)
+        self._retry_search_btn = QPushButton("重试搜索")
+        self._retry_search_btn.setObjectName("suggBtn")
+        self._retry_search_btn.clicked.connect(self._do_search)
+        self._retry_search_btn.hide()
+        hr2.addWidget(self._retry_search_btn)
         self.result_count = QLabel("")
         self.result_count.setObjectName("listHead")
         hr.addWidget(self.result_count, 1)
@@ -2689,6 +2712,7 @@ class MainWindow(QMainWindow):
         wake = getattr(runtime, "wake_change_feed", None)
         if callable(wake):
             wake()
+            self._last_feed_wake_ts = time.monotonic()
 
     def set_hotkey_status(self, spec: str, ok: bool) -> None:
         """状态栏全局热键标签（#2）：成功显示热键；失败标黄「点此改」。app.py 注册后回调。"""
@@ -3580,6 +3604,16 @@ class MainWindow(QMainWindow):
         self._tray_standby = True
         self._standby_entered_at = time.monotonic()
         self._standby_stats["entered"] += 1
+        # 隐藏期间不再自动拉起 PowerPoint。只取消队列和界面回包，不中断正在执行的 COM。
+        if self._auto_preview_timer.isActive() or self._inflight_preview_key is not None:
+            self._cancel_auto_preview()
+            self._invalidate_preview_request(clear_deferred=False)
+            self._show_preview_pending()
+            self._preview_slimmed = True
+        clear = getattr(self._render, "clear", None)
+        if callable(clear):
+            clear()
+        self._resize_preview_timer.stop()
         # 已排着的后台视图刷新 / 状态栏查库一并撤下，转记脏标记，唤起时各补一次
         live_refresh = getattr(self, "_live_refresh", None)
         if (live_refresh is not None and live_refresh.isActive()) or getattr(
@@ -4644,6 +4678,7 @@ class MainWindow(QMainWindow):
             return
         self._debounce.stop()
         self._search_stale = False
+        self._retry_search_btn.hide()
         self._history_hint_timer.stop()
         self._history_hint_pending_query = ""
         if hasattr(self, "_history_hint"):
@@ -4673,6 +4708,9 @@ class MainWindow(QMainWindow):
         self._recent_load_token += 1
         self._showing_recent = False
         if user:
+            if (not self._tray_standby
+                    and time.monotonic() - self._last_feed_wake_ts >= self._SEARCH_WAKE_INTERVAL_SEC):
+                self._wake_change_feed()  # 只发唤醒信号；不等磁盘读取，不在界面线程扫描
             self._show_list()  # 用户发起且有搜索词 → 显示结果列表区（隐藏仪表盘首屏）
         if self._search_worker is not None:
             self._show_search_pending(query)
@@ -4804,13 +4842,14 @@ class MainWindow(QMainWindow):
         self._clear_search_pending()
         if error:
             self._pending_search_key = None
-            error_text = str(error or "")
-            if any(marker in error_text.casefold() for marker in ("database is locked", "database is busy")):
-                self.status_label.setText("索引库正在后台收尾，请稍后再搜一次；当前结果没有丢。")
-            else:
-                self.status_label.setText(f"\u641c\u7d22\u5931\u8d25\uff1a{error_text}")
-            self.result_count.setText("搜索失败 · 已保留当前结果" if self.result_list.count() else "搜索失败")
+            busy = any(marker in str(error).casefold()
+                       for marker in ("database is locked", "database is busy"))
+            reason = ("索引库正在后台收尾，请稍后再搜一次。"
+                      if busy else "搜索失败，请重试。若仍然失败，请查看健康诊断。")
+            self.status_label.setText(reason)
+            self.result_count.setText("搜索失败 · 保留上次结果" if self.result_list.count() else "搜索失败")
             if self.result_list.count():
+                self._retry_search_btn.show()
                 self.result_list.setEnabled(True)
                 self._set_result_refine_enabled(True)
                 self._set_ops_enabled(self._cur is not None)
@@ -4821,7 +4860,7 @@ class MainWindow(QMainWindow):
                 self._clear_preview_empty()
                 self._update_preview_header(None)
                 self._set_ops_enabled(False)
-                self._show_empty_hint(query)
+                self._show_search_error(reason)
             self._maybe_run_deferred_live_refresh(query)
             return
         self._finish_search(query, list(results or []), elapsed_ms)
@@ -5060,6 +5099,7 @@ class MainWindow(QMainWindow):
         v.addWidget(self._empty_index_status)
         self._sugg_btns: dict[str, QPushButton] = {}
         for key, text in (
+            ("retry", "重试搜索"),
             ("query", "搜这个试试"),
             ("fuzzy", "改用模糊匹配（含联想）"),  # 精确模式下零结果时最可能的出路，放最前
             ("unquote", "去掉引号再搜"),
@@ -5210,6 +5250,19 @@ class MainWindow(QMainWindow):
         self._index_status_cache_at = time.monotonic()
         self._empty_index_status.setText(self._index_status_text_from_stats(payload, mode_key))
 
+    def _show_search_error(self, reason: str) -> None:
+        """搜索没有完成，不发起同库的建议查询，也不把故障显示成零命中。"""
+        self.result_list.hide()
+        self._set_empty_icon("search")
+        self._empty_query_label.setText("搜索未完成")
+        self._empty_tip.setText(reason)
+        self._empty_index_status.clear()
+        for key, btn in self._sugg_btns.items():
+            btn.setVisible(key == "retry")
+        self._clear_facet_btn.hide()
+        self.empty_hint.show()
+        self._set_preview_visible(False)
+
     def _show_empty_hint(self, query: str) -> None:
         """零结果引导：让出列表位置，给「没找到 + 可点建议」。"""
         self.result_list.hide()
@@ -5267,6 +5320,9 @@ class MainWindow(QMainWindow):
             self._set_preview_visible(True)
 
     def _apply_suggestion(self, key: str) -> None:
+        if key == "retry":
+            self._do_search()
+            return
         q = self.search_box.text()
         search_started = False
         if key == "query":
@@ -6045,6 +6101,9 @@ class MainWindow(QMainWindow):
         self._auto_preview_timer.stop()
 
     def _schedule_auto_preview(self, seq: int) -> None:
+        if self._tray_standby:
+            self._preview_slimmed = True
+            return
         self._auto_preview_token += 1
         self._auto_preview_seq = seq
         self._auto_preview_timer.setInterval(self._AUTO_PREVIEW_DELAY_MS)
@@ -6462,7 +6521,11 @@ class MainWindow(QMainWindow):
         恢复 / 导出 / 打开这三类互斥：同一时刻只允许一个在跑，否则用户点两下就会
         看到两个操作同时改同一个文件。
         """
-        heavy = label in {"restore", "export", "open"}
+        heavy = label in self._FILE_OPS
+        if heavy and (self._closing or getattr(self, "_storage_quit_pending", False)):
+            if not self._closing:
+                self._toast("正在等待文件操作完成并退出，请稍候…")
+            return False
         if heavy and self._active_heavy_op is not None:
             self._toast("已有文件操作正在进行，请稍候…")
             return False
@@ -6498,6 +6561,10 @@ class MainWindow(QMainWindow):
         return True
 
     def _block_if_file_op_active(self) -> bool:
+        if self._closing or getattr(self, "_storage_quit_pending", False):
+            if not self._closing:
+                self._toast("正在等待文件操作完成并退出，请稍候…")
+            return True
         if self._active_heavy_op is None:
             return False
         self._toast("已有文件操作正在进行，请稍候…")
@@ -6575,7 +6642,7 @@ class MainWindow(QMainWindow):
             self._bg_tasks.remove(task)
 
     def _begin_restore_with_diff(self, path: str, version_id: str, diff: object | None) -> None:
-        if self._closing or self._version_mgr is None:
+        if self._closing or self._version_mgr is None or getattr(self, "_storage_quit_pending", False):
             return
         if self._active_heavy_op is not None or self._search_pending_req is not None:
             return
@@ -6756,6 +6823,9 @@ class MainWindow(QMainWindow):
             if not getattr(self, "_preview_hinted", False)
             else "正在等待 PowerPoint 渲染原图…"
         )
+        elapsed = int(time.monotonic() - self._spin_started)
+        if elapsed >= 2:
+            msg += f" 已用 {elapsed} 秒"
         self.image_label.setPixmap(QPixmap())
         self.image_label.setText(
             f'<div style="font-size:30px;color:{accent}">{ch}</div>'
@@ -6763,8 +6833,9 @@ class MainWindow(QMainWindow):
 
     def _start_spinner(self) -> None:
         self._spin_idx = 0
+        self._spin_started = time.monotonic()
         self._tick_spinner()
-        self._spin_timer.start(90)
+        self._spin_timer.start(180)
 
     def _stop_spinner(self) -> None:
         self._spin_timer.stop()
@@ -6938,7 +7009,10 @@ class MainWindow(QMainWindow):
         return True
 
     def _request_preview(self) -> None:
-        if not self._cur:
+        if self._closing or not self._cur:
+            return
+        if self._tray_standby:
+            self._preview_slimmed = True
             return
         preview_key = (self._cur.path, self._view_page, self._cur.mtime, self._cur.size)
         # F2 去重：同文件同页同内容的预览已显示/在途时不重发（挡住后台重搜恢复选中后的
@@ -6997,7 +7071,12 @@ class MainWindow(QMainWindow):
             i = b.property("hit_index")
             b.setChecked(i is not None and i < n and hits[i].page_no == page)
         # 结果卡/主题重建会清空页码并重设按钮；即使画面可复用也必须先恢复导航。
-        if self._last_preview_key == preview_key or self._inflight_preview_key == preview_key:
+        if self._inflight_preview_key == preview_key:
+            return
+        if self._inflight_preview_key is not None:
+            # 1 → 2 → 1 时第 1 页还在内存里。复用之前先撤销第 2 页的回包和转圈。
+            self._invalidate_preview_request(clear_deferred=False)
+        if self._last_preview_key == preview_key and self._cur_pixmap is not None:
             self._update_pixmap()
             return
         # 渐进式预览：该页缩略图已缓存就立即放大显示作占位（先出内容、遮住渲染等待），高清渲染
@@ -7057,7 +7136,7 @@ class MainWindow(QMainWindow):
                 self._render.prefetch(path, page)
 
     def _maybe_prewarm_render(self) -> None:
-        if self._closing or not self._owns_render:
+        if self._closing or self._tray_standby or not self._owns_render:
             return
         if self._search_pending_req is not None:
             return
@@ -7093,7 +7172,7 @@ class MainWindow(QMainWindow):
     def _zoom_by(self, factor: float) -> None:
         if self._preview_interaction_blocked():
             return
-        if self._cur_pixmap is None:
+        if self._cur_pixmap is None or self._inflight_preview_key is not None:
             return
         self._zoom = max(1.0, min(5.0, self._zoom * factor))
         # Precision touchpads can emit dozens of Ctrl+wheel events in one
@@ -7104,7 +7183,7 @@ class MainWindow(QMainWindow):
     def _toggle_zoom(self) -> None:
         if self._preview_interaction_blocked():
             return
-        if self._cur_pixmap is None:
+        if self._cur_pixmap is None or self._inflight_preview_key is not None:
             return
         self._zoom = 1.0 if self._zoom > 1.0 else 2.0
         self._resize_preview_timer.stop()
@@ -7112,7 +7191,7 @@ class MainWindow(QMainWindow):
         self._toast("原尺寸放大 · 再双击还原" if self._zoom > 1.0 else "已适配窗口")
 
     def _on_rendered(self, req_id: int, png: str, category: str = "other") -> None:
-        if self._closing:
+        if self._closing or self._tray_standby:
             return
         if req_id != self._req_id:
             return
@@ -7145,6 +7224,7 @@ class MainWindow(QMainWindow):
         """
         if (
             self._cur is None
+            or self._tray_standby
             or not self._owns_render
             or self._active_heavy_op is not None
             or self._search_pending_req is not None
@@ -7193,7 +7273,8 @@ class MainWindow(QMainWindow):
             queued += 1
 
     def _update_pixmap(self) -> None:
-        if self._cur_pixmap is None:
+        # 等新页时仍保留上一张供快速回翻，缩放和窗口变化不能把它刷到新页码下。
+        if self._cur_pixmap is None or self._inflight_preview_key is not None:
             return
         self._hide_preview_error_actions()
         vp = self.scroll.viewport().size()
@@ -8725,6 +8806,15 @@ class MainWindow(QMainWindow):
         """后台 live 线程索引完一个文件（信号已切回主线程）→ 刷新状态 / 结果。"""
         self._after_live_index()
 
+    def _waiting_for_first_match(self, query: str) -> bool:
+        """Only shorten the wait for a finished, still-visible zero-hit search."""
+        return bool(
+            query and self._last_query_text == query
+            and self._search_pending_req is None and not self._results_raw
+            and not self._debounce.isActive() and self.empty_hint.isVisible()
+            and not self._sugg_btns["retry"].isVisible()
+        )
+
     def _invalidate_name_store(self) -> None:
         if self._search_worker is not None:
             self._search_worker.invalidate_name_store()
@@ -8748,7 +8838,13 @@ class MainWindow(QMainWindow):
             return
         self._live_refresh_pending = True
         self._live_status_refresh.start()  # 合并 watcher 风暴下的状态 DB 查询
-        self._schedule_live_refresh()
+        # 批量保存时不能让后一个文件把先前已排好的刷新一直往后推。
+        # 到点后仍由 _do_live_refresh 遵守输入礼让和后台重搜间隔。
+        if not self._live_refresh.isActive():
+            if self._waiting_for_first_match(self.search_box.text().strip()):
+                self._schedule_live_refresh(self._EMPTY_REFRESH_DEBOUNCE_MS)
+            else:
+                self._schedule_live_refresh()
 
     def _schedule_live_refresh(self, delay_ms: int | None = None) -> None:
         """安排一次 live 尾刷新；重复调用只移动同一个 single-shot timer。"""
@@ -8783,7 +8879,9 @@ class MainWindow(QMainWindow):
             now = time.monotonic()
             not_before = self._last_bg_research_ts + self._BG_RESEARCH_MIN_INTERVAL_SEC
             if query:
-                not_before = max(not_before, self._last_user_input_ts + self._USER_INPUT_GRACE_SEC)
+                grace = (self._EMPTY_INPUT_GRACE_SEC if self._waiting_for_first_match(query)
+                         else self._USER_INPUT_GRACE_SEC)
+                not_before = max(not_before, self._last_user_input_ts + grace)
             remaining = not_before - now
             if remaining > 0:
                 self._schedule_live_refresh(int(remaining * 1000 + 0.999))
@@ -9288,14 +9386,24 @@ class MainWindow(QMainWindow):
         随后 QApplication.quit() 确保进程退出（即使托盘图标驻留），
         helper 的 Wait-Process 才会返回、继续替换。
         """
+        if not getattr(self, "_storage_force_quit", False):
+            self._tray_before_quit = self._to_tray_on_close
         self._to_tray_on_close = False
         self._storage_force_quit = True
         self.close()
         if not getattr(self, '_storage_quit_pending', False):
             QApplication.quit()
 
+    def _file_task_pending(self) -> bool:
+        # An action lock without a registered worker cannot deliver finished.
+        return self._active_heavy_op in self._FILE_OPS and any(
+            getattr(task, "_label", "") == self._active_heavy_op for task in self._bg_tasks
+        )
+
     def _storage_transaction_pending(self) -> bool:
         # 等 done 回调交付传输结果、finished 清理后才放行，不能只看 isRunning。
+        if self._file_task_pending():
+            return True
         labels = {'vault-storage-configure', 'vault-capacity-update'}
         if not getattr(self, '_transfer_quit_timed_out', False):
             labels.add('ppt-transfer')
@@ -9305,6 +9413,20 @@ class MainWindow(QMainWindow):
 
     def _finish_storage_quit(self) -> None:
         if self._closing or not getattr(self, '_storage_quit_pending', False):
+            return
+        file_deadline = getattr(self, "_file_quit_deadline", None)
+        if (file_deadline is not None and self._file_task_pending()
+                and time.monotonic() >= file_deadline):
+            # Do not tear down a running QThread or leave an invisible quit request.
+            if getattr(self, "_storage_force_quit", False):
+                self._to_tray_on_close = self._tray_before_quit
+            self._storage_quit_pending = self._storage_force_quit = False
+            self._file_quit_deadline = None
+            message = "文件操作仍在进行，已取消退出。请等操作完成后再退出。"
+            self.statusBar().showMessage(message, 10000)
+            notify = getattr(self, "_tray_notice", None)
+            if not self.isVisible() and callable(notify):
+                notify("PPT Doctor", message)
             return
         deadline = getattr(self, '_storage_quit_deadline', None)
         if (deadline is not None and time.monotonic() >= deadline
@@ -9339,9 +9461,14 @@ class MainWindow(QMainWindow):
             message = ('正在完成幻灯片复制/插入，结果返回后自动退出…'
                        if self._transfer_quit_wait_result
                        else '正在安全完成版本库设置，完成后自动退出…')
+            file_pending = self._file_task_pending()
+            if file_pending:
+                message = "正在完成文件操作，完成后自动退出…"
             self.statusBar().showMessage(message)
             if not getattr(self, '_storage_quit_pending', False):
                 self._storage_quit_pending = True
+                self._file_quit_deadline = (
+                    time.monotonic() + self._FILE_QUIT_WAIT_SEC if file_pending else None)
                 self._storage_quit_deadline = (
                     time.monotonic() + self._PPT_TRANSFER_QUIT_WAIT_SEC
                     if self._transfer_quit_wait_result else None)

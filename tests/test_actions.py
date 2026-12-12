@@ -75,6 +75,21 @@ def test_open_at_page_shell_opens_then_only_attaches_to_the_open_document(monkey
     assert events[-1] == "couninitialize"
 
 
+def test_restore_audit_uses_live_pids_and_stays_uncertain_on_failed_snapshot(monkeypatch):
+    from pptx_finder import actions, renderer
+
+    if actions.os.name != "nt":
+        return
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("restore must not wait for an external tasklist")
+
+    monkeypatch.setattr(actions.subprocess, "run", forbidden)
+    for observed, expected in ((set(), False), ({109}, True), (None, None)):
+        monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: observed)
+        assert actions._powerpoint_process_running() is expected
+
+
 def test_presentation_open_state_only_audits_existing_session(monkeypatch, tmp_path):
     target = tmp_path / "editing.pptx"
     other = tmp_path / "other.pptx"

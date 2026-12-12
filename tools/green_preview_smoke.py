@@ -5,7 +5,8 @@ r"""发内源前的真机冒烟（2026-12-09 核心功能真机冒烟铁律）�
 2. PowerPoint 已开着另一份稿（借用用户会话）；
 3. 只有一个无窗口、无自动化服务的残留 POWERPNT 进程（2026-12-09 公司电脑事故场景）。
 
-用法：python tools/green_preview_smoke.py <version>     退出码 0 = 通过
+用法：python tools/green_preview_smoke.py <version> [--keep-for-stress]    退出码 0 = 通过
+默认结束时清除本次临时安装。接着跑压测时用 --keep-for-stress，压测后按 run_id 清理本次副本。
 安装包取备用服务器 openx-stage/ 上的 Base 包（tools/openx_stage.py 刚放上去的那一份）。
 只回小文本（JSON 摘要），不回传文件。
 """
@@ -30,41 +31,69 @@ WORK = r"green-work\pptd-preview-smoke"
 CHUNK = 20000
 
 PS1 = r"""
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $Dir = Join-Path $env:USERPROFILE '__WORK__'
 $Out = Join-Path $Dir 'result.json'
-$Exe = Join-Path $env:LOCALAPPDATA 'Programs\PPT-Doctor\PPT-Doctor.exe'
-$Setup = Join-Path $Dir 'setup.exe'
+$RunId = [guid]::NewGuid().ToString('N')
+$AppDir = Join-Path $Dir ('app-' + $RunId)
+$Exe = Join-Path $AppDir 'PPT-Doctor.exe'
+$Setup = Join-Path $Dir "setup-$PID.exe"
 $Deck = Join-Path $Dir 'deck.pptx'
-$res = [ordered]@{ version_expected = '__VER__'; done = $false }
+$res = [ordered]@{ version_expected = '__VER__'; run_id = $RunId; done = $false }
 function Save {
   $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8
-  $sum = [ordered]@{ done = $res.done; installed = $res.version_installed; error = $res.error }
-  foreach ($k in 'normal','stale_stub') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
+  $sum = [ordered]@{ done = $res.done; installed = $res.version_installed; run_id = $RunId; setup_sha256 = $res.setup_sha256; error = $res.error }
+  foreach ($k in 'normal','stale_stub','workflow') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
   $sum | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'summary.json') -Encoding UTF8
 }
 function RunSelftest($name) {
   $rep = Join-Path $Dir ($name + '.json')
   Remove-Item $rep -EA SilentlyContinue
-  $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', $Deck, $rep) -PassThru -WindowStyle Hidden
+  $params = @('--preview-selftest', ('"' + $Deck + '"'), ('"' + $rep + '"'))
+  if ($name -eq 'workflow') { $params += '--check-workflow' }
+  $p = Start-Process -FilePath $Exe -ArgumentList $params -PassThru -WindowStyle Hidden
+  $null = $p.Handle
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -EA SilentlyContinue; $res[$name] = [ordered]@{ exit = -1; all_pass = $false; error = 'selftest timed out (old build without --preview-selftest opens the GUI)' }; Save; return }
   $r = $null
   if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
-  $res[$name] = [ordered]@{ exit = $p.ExitCode; all_pass = [bool]($r -and $r.all_pass); results = $(if ($r) { $r.results } else { $null }); error = $(if ($r) { $r.error } else { 'no report' }) }
+  $problem = if (-not $r) { 'no report' } elseif ($r.error) { $r.error } elseif ($p.ExitCode -ne 0) { "exit $($p.ExitCode)" } elseif ($name -eq 'workflow') {
+    if ('workflow' -notin $r.results.scenario) { 'missing workflow check' }
+  } elseif ('open_at_page' -notin $r.results.scenario) { 'missing open check' }
+  elseif ($name -eq 'normal' -and ('cold' -notin $r.results.scenario -or 'borrowed' -notin $r.results.scenario)) { 'missing cold or borrowed preview check' }
+  elseif ($name -eq 'stale_stub' -and 'borrowed-user-session' -notin $r.results.scenario) { 'missing stub preview check' }
+  $res[$name] = [ordered]@{ exit = $p.ExitCode; all_pass = [bool]($r -and $r.all_pass -and -not $problem); results = $(if ($r) { $r.results } else { $null }); error = $problem }
   Save
+}
+function AssertIdle {
+  if (Get-Process POWERPNT,PPT-Doctor -EA SilentlyContinue) { throw 'PowerPoint or PPT Doctor already running on green; refusing' }
+}
+function WaitOfficeExit {
+  $until = (Get-Date).AddSeconds(90)
+  while (Get-Process POWERPNT -EA SilentlyContinue) {
+    if ((Get-Date) -ge $until) { throw 'PowerPoint still running after previous scenario; left untouched' }
+    Start-Sleep 2
+  }
 }
 try {
   Save
-  if (Get-Process POWERPNT -EA SilentlyContinue) { $res.error = 'PowerPoint already running on green; refusing'; Save; exit 1 }
-  Get-Process PPT-Doctor -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
-  Invoke-WebRequest -Uri '__URL__' -OutFile $Setup -UseBasicParsing
-  $ip = Start-Process -FilePath $Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -PassThru -Wait
-  Start-Sleep 3
-  Get-Process PPT-Doctor -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+  AssertIdle
+  Invoke-WebRequest -Uri '__URL__' -OutFile $Setup -UseBasicParsing -TimeoutSec 900
+  $res.setup_sha256 = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash
+  AssertIdle
+  $argsSetup = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/NOICONS',
+                 '/MERGETASKS=!desktopicon,!cleanlegacy',('/DIR="' + $AppDir + '"'),('/PPTDoctorSmoke="' + $AppDir + '"'))
+  $ip = Start-Process -FilePath $Setup -ArgumentList $argsSetup -PassThru -WindowStyle Hidden
+  $null = $ip.Handle
+  if (-not $ip.WaitForExit(480000)) { throw 'installer timeout; left running for safe completion' }
   $res.installer_exit = $ip.ExitCode
+  if ($ip.ExitCode -ne 0) { throw "installer exit $($ip.ExitCode)" }
   $res.version_installed = [string](Get-Item $Exe).VersionInfo.ProductVersion
+  if ($res.version_installed -notin @('__VER__','__VER__.0')) { throw 'installed version differs from candidate' }
+  AssertIdle
   Save
   RunSelftest 'normal'
+  WaitOfficeExit
   $stubDir = Join-Path $Dir 'stub'
   New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
   Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $stubDir 'POWERPNT.EXE') -Force
@@ -77,11 +106,25 @@ try {
   Start-Sleep 2
   $stub = Get-Process POWERPNT -EA SilentlyContinue | ? { $_.Path -like ($stubDir + '*') } | Select -First 1
   $res.stub_running = [bool]$stub
-  RunSelftest 'stale_stub'
-  if (-not $stub) { $res.stale_stub.all_pass = $false; $res.stale_stub.error = 'leftover stub did not start' }
-  if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
-  Remove-Item $Setup -Force -EA SilentlyContinue
+  if (-not $stub) { throw 'leftover stub did not start' }
+  try { RunSelftest 'stale_stub' } finally { if (-not $stub.HasExited) { $stub.Kill() } }
+  WaitOfficeExit
+  RunSelftest 'workflow'
+  WaitOfficeExit
 } catch { $res.error = $_.Exception.Message }
+finally {
+  Remove-Item -LiteralPath $Setup -Force -EA SilentlyContinue
+  if ('__KEEP__' -ne 'yes' -and $ip -and $ip.HasExited -and (Test-Path -LiteralPath $AppDir)) {
+    # Only the fresh, private installation created by this invocation. Never follow links.
+    $root = (Resolve-Path -LiteralPath $Dir).ProviderPath
+    $item = Get-Item -LiteralPath $AppDir
+    if ($item.FullName -eq (Join-Path $root ('app-' + $RunId)) -and
+        -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        -not (Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1)) {
+      Remove-Item -LiteralPath $item.FullName -Recurse -Force -EA SilentlyContinue
+    }
+  }
+}
 $res.done = $true
 Save
 """
@@ -98,9 +141,9 @@ def _remote(cmd: str, *, timeout: int = 240) -> str:
     return out.split("输出：", 1)[-1]
 
 
-def _upload(data: bytes, name: str) -> None:
+def _upload(data: bytes, name: str, *, work: str = WORK) -> None:
     text = base64.b64encode(data).decode()
-    base = f"$d=Join-Path $env:USERPROFILE '{WORK}'; New-Item -ItemType Directory -Force -Path $d | Out-Null; "
+    base = f"$d=Join-Path $env:USERPROFILE '{work}'; New-Item -ItemType Directory -Force -Path $d | Out-Null; "
     tmp = f"(Join-Path $d '{name}.b64')"
     for i in range(0, len(text), CHUNK):
         part = text[i:i + CHUNK]
@@ -124,7 +167,10 @@ def _fixture_deck() -> bytes:
 
 def main(argv: list[str]) -> int:
     version = argv[1].lstrip("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("需要 x.y.z 版本号")
     ps1 = (PS1.replace("__WORK__", WORK).replace("__VER__", version)
+           .replace("__KEEP__", "yes" if "--keep-for-stress" in argv[2:] else "no")
            .replace("__URL__", STAGE_URL.format(v=version)))
     assert ps1.isascii()
     _upload(_fixture_deck(), "deck.pptx")
@@ -134,9 +180,10 @@ def main(argv: list[str]) -> int:
     env = dict(os.environ, GUARDIAN_PEER="green", PYTHONIOENCODING="utf-8")
     subprocess.run([sys.executable, str(GUARDIAN), "job",
                     f'powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\\{WORK}\\smoke.ps1"',
-                    "--timeout", "1800"], capture_output=True, timeout=300, creationflags=FLAGS, env=env)
+                    "--timeout", "2700"], capture_output=True, timeout=300, creationflags=FLAGS, env=env,
+                   check=True)
     # 公司网络下载安装包 + 安装 + 三场景，实测约 12 分钟起；完整结果很长、远控回传会截断，只轮询小摘要
-    deadline = time.monotonic() + 3000
+    deadline = time.monotonic() + 2800
     result: dict = {}
     while time.monotonic() < deadline:
         time.sleep(30)
@@ -148,8 +195,9 @@ def main(argv: list[str]) -> int:
             continue
         if result.get("done"):
             break
-    ok = (bool(result.get("done")) and str(result.get("installed") or "").split(".")[:len(version.split("."))] == version.split(".")
-          and result.get("normal") is True and result.get("stale_stub") is True)
+    ok = (result.get("done") is True and result.get("installed") in (version, version + ".0")
+          and not result.get("error") and result.get("normal") is True
+          and result.get("stale_stub") is True and result.get("workflow") is True)
     print(json.dumps({"version": version, "pass": ok, **result}, ensure_ascii=False))
     return 0 if ok else 1
 

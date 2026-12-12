@@ -598,6 +598,7 @@ def _attach_borrowed_powerpoint():
     import win32com.client
 
     _initialize_renderer_com()
+    _state.app_window_pid = None
     try:
         app = win32com.client.GetActiveObject("PowerPoint.Application")
     except Exception:
@@ -634,6 +635,7 @@ def _visible_powerpoint_app_via_window(existing_pids) -> object | None:
     """GetActiveObject 拿不到时（PowerPoint 冷启动后还没失去过焦点、没登记 ROT，KB238610），
     从用户可见的文档窗口取 Application（与「打开到当前页」同一条路）。只认进程表里有的 PID。
     2026-12-11 绿区压测：上一份稿刚由 PowerPoint 打开、窗口仍在，点预览报 COM server unavailable。"""
+    _state.app_window_pid = None
     try:
         import win32process  # type: ignore
 
@@ -641,10 +643,17 @@ def _visible_powerpoint_app_via_window(existing_pids) -> object | None:
 
         for frame, window in _document_windows_with_frame(None):
             # Application.HWND 常取不到：PID 直接按主窗口（PPTFrameClass）句柄读
-            pid = int(win32process.GetWindowThreadProcessId(frame)[1])
-            if pid in existing_pids and _pid_has_visible_window(pid):
+            try:
+                pid = int(win32process.GetWindowThreadProcessId(frame)[1])
+                if pid not in existing_pids or not _pid_has_visible_window(pid):
+                    continue
+                app = window.Application
+            except Exception as exc:  # A document can close while the windows are enumerated.
+                log.debug("PowerPoint document window disappeared: %s", exc)
+                continue
+            if app is not None:
                 _state.app_window_pid = pid
-                return window.Application
+                return app
     except Exception as exc:  # noqa: BLE001
         log.debug("window-based PowerPoint attach unavailable: %s", exc)
     return None
