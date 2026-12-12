@@ -31,6 +31,7 @@ CHUNK = 20000
 
 PS1 = r"""
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $Dir = Join-Path $env:USERPROFILE '__WORK__'
 $Out = Join-Path $Dir 'result.json'
 $AppDir = Join-Path $Dir 'app'
@@ -71,7 +72,7 @@ try {
   $res.setup_sha256 = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash
   AssertIdle
   $argsSetup = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/NOICONS',
-                 '/MERGETASKS=!desktopicon,!cleanlegacy',('/DIR="' + $AppDir + '"'))
+                 '/MERGETASKS=!desktopicon,!cleanlegacy',('/DIR="' + $AppDir + '"'),('/PPTDoctorSmoke="' + $AppDir + '"'))
   $ip = Start-Process -FilePath $Setup -ArgumentList $argsSetup -PassThru -Wait -WindowStyle Hidden
   $res.installer_exit = $ip.ExitCode
   if ($ip.ExitCode -ne 0) { throw "installer exit $($ip.ExitCode)" }

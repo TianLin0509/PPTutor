@@ -48,6 +48,9 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 UninstallDisplayName=PPT Doctor
+; 绿区验收使用同一份安装包，不接管用户已有的卸载入口或快捷方式。
+Uninstallable=not IsSmokeInstall
+CreateUninstallRegKey=not IsSmokeInstall
 UninstallDisplayIcon={app}\PPT-Doctor.exe
 ; 托盘常驻，覆盖前必须先请它退出，否则 exe/dll 被占用
 CloseApplications=yes
@@ -80,9 +83,9 @@ Type: files; Name: "{app}\_internal\ocr\component.json"
 Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\PPT Doctor"; Filename: "{app}\PPT-Doctor.exe"
-Name: "{group}\卸载 PPT Doctor"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\PPT Doctor"; Filename: "{app}\PPT-Doctor.exe"; Tasks: desktopicon
+Name: "{group}\PPT Doctor"; Filename: "{app}\PPT-Doctor.exe"; Check: not IsSmokeInstall
+Name: "{group}\卸载 PPT Doctor"; Filename: "{uninstallexe}"; Check: not IsSmokeInstall
+Name: "{userdesktop}\PPT Doctor"; Filename: "{app}\PPT-Doctor.exe"; Tasks: desktopicon; Check: not IsSmokeInstall
 
 [Run]
 Filename: "{app}\PPT-Doctor.exe"; Description: "立即启动 PPT Doctor（托盘常驻）"; Flags: postinstall nowait skipifsilent
@@ -135,6 +138,11 @@ const
 
 var
   CleanedDirs: TStringList;
+
+function IsSmokeInstall: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:PPTDoctorSmoke|}') <> '');
+end;
 
 function ShortcutTarget(const LnkPath: string): string;
 var
@@ -297,6 +305,12 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  if IsSmokeInstall then
+  begin
+    if CompareText(WizardDirValue, ExpandConstant('{param:PPTDoctorSmoke|}')) <> 0 then
+      Result := '验收安装目录不匹配，已停止安装。';
+    Exit;
+  end;
   StopRunningCopies(WizardDirValue);
 end;
 
@@ -305,6 +319,6 @@ begin
   { 必须在新文件装完之后跑：要拿安装目录当「不许删」的排除项，
     也要把自启快捷方式指向新装好的 exe。
     注意：Inno 的注释是花括号，正文里不能出现右花括号（写 app 常量会提前闭合注释）。 }
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('cleanlegacy') then
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('cleanlegacy') and (not IsSmokeInstall) then
     CleanupLegacyInstalls;
 end;

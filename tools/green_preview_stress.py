@@ -33,6 +33,7 @@ PS1 = r"""
 $ErrorActionPreference = 'Stop'
 $Dir = Join-Path $env:USERPROFILE '__WORK__'
 $Exe = Join-Path $env:USERPROFILE '__SMOKE_WORK__\app\PPT-Doctor.exe'
+$PptExe = 'C:\Program Files\Microsoft Office\Root\Office16\POWERPNT.EXE'
 $Rounds = __ROUNDS__
 $Decks = @((Join-Path $Dir 'deck.pptx'))
 foreach ($p in ('__DECKS__' -split ';')) { if ($p) { $x = [Environment]::ExpandEnvironmentVariables($p); if (Test-Path -LiteralPath $x) { $Decks += $x } } }
@@ -58,11 +59,21 @@ function StartDeadShell {
   return $p
 }
 function StartUserPpt {
-  $other = Join-Path $Dir 'user-other.pptx'; Copy-Item (Join-Path $Dir 'deck.pptx') $other -Force
-  $script:app = New-Object -ComObject PowerPoint.Application
-  if ($script:app.Presentations.Count -ne 0) { throw 'another presentation is already open' }
-  $script:holder = $script:app.Presentations.Open($other, -1, 0, -1)
-  if ($script:holder.FullName -ne $other) { throw 'other presentation did not open' }
+  # 必须从 EXE 打开，不能用 COM 预先登记，否则测不到用户刚双击打开时的窗口借用。
+  $script:marker = 'pptd-other-' + [guid]::NewGuid().ToString('N')
+  $script:other = Join-Path $Dir ($script:marker + '.pptx')
+  Copy-Item (Join-Path $Dir 'deck.pptx') $script:other
+  $script:holder = Start-Process -FilePath $PptExe -ArgumentList ('"' + $script:other + '"') -WindowStyle Hidden -PassThru
+  $null = $script:holder.Handle
+  Start-Sleep 15
+  AssertHolder
+}
+function AssertHolder {
+  if (-not $script:holder) { return }
+  $script:holder.Refresh()
+  if ($script:holder.HasExited -or -not $script:holder.MainWindowTitle.Contains($script:marker)) {
+    throw 'test presentation is no longer the main window; leaving PowerPoint untouched'
+  }
 }
 function Settle($keep) {
   # 上一轮退出可能需要几十秒。不能证明进程归属时保留现场，不关闭任何其他稿件。
@@ -78,7 +89,7 @@ function Settle($keep) {
 function RunOne($state, $deck, $round) {
   $rep = Join-Path $Dir 'one.json'; Remove-Item $rep -EA SilentlyContinue
   Settle $script:keep
-  if ($script:holder -and $script:holder.Windows.Count -lt 1) { throw 'other presentation closed during test' }
+  AssertHolder
   $t0 = Get-Date
   $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', ('"' + $deck + '"'), ('"' + $rep + '"')) -PassThru -WindowStyle Hidden
   $null = $p.Handle
@@ -92,7 +103,8 @@ function RunOne($state, $deck, $round) {
   else { $bad += 'no report' }
   $ok = ($exit -eq 0) -and ($bad.Count -eq 0) -and ($r.all_pass -eq $true) -and ('open_at_page' -in $r.results.scenario)
   if ($state -eq 'cold' -and ('cold' -notin $r.results.scenario -or 'borrowed' -notin $r.results.scenario)) { $ok = $false }
-  if ($script:holder -and ('borrowed-user-session' -notin $r.results.scenario -or $script:holder.Windows.Count -lt 1)) { $ok = $false }
+  AssertHolder
+  if ($script:holder -and 'borrowed-user-session' -notin $r.results.scenario) { $ok = $false }
   $sum.runs += 1; if (-not $ok) { $sum.fails += 1 }
   $sum.rows += [ordered]@{ s = $state; d = [array]::IndexOf($Decks,$deck); r = $round; ok = $ok; prev_s = $prev; open_s = $open; total_s = [int]((Get-Date) - $t0).TotalSeconds; err = (($bad -join ' | ')).Substring(0, [Math]::Min(160, ($bad -join ' | ').Length)) }
   Save
@@ -104,7 +116,7 @@ try {
   $sum.version_installed = [string](Get-Item $Exe).VersionInfo.ProductVersion
   if ($sum.version_installed -notin @('__VER__','__VER__.0')) { throw 'wrong installed version' }
   foreach ($state in 'cold','user','stub','user_stub','dead_user') {
-    $script:app = $null; $script:holder = $null; $stub = $null; $dead = $null
+    $script:holder = $null; $stub = $null; $dead = $null
     try {
       if ($state -eq 'dead_user') { $dead = StartDeadShell }
       if ($state -like '*stub*') { $stub = StartStub; if (-not $stub) { throw 'stub did not start' } }
@@ -115,13 +127,12 @@ try {
       if ($dead) { $dead.Dispose() }
       if ($stub -and -not $stub.HasExited) { $stub.Kill() }
       if ($script:holder) {
-        $script:holder.Close()
-        $script:holder = $null
-        if ($script:app.Presentations.Count -eq 0) { $script:app.Quit() }
+        AssertHolder
+        if (-not $script:holder.CloseMainWindow()) { throw 'could not close test presentation' }
       }
-      $script:app = $null
     }
     Settle @()
+    if ($script:holder) { Remove-Item -LiteralPath $script:other -EA SilentlyContinue }
   }
 } catch { $sum.error = $_.Exception.Message }
 $sum.done = $true
