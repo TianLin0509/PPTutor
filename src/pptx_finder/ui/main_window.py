@@ -1347,6 +1347,8 @@ class MainWindow(QMainWindow):
     _KNOWN_RECONCILE_INTERVAL_SEC = 24 * 60 * 60
     # F1 后台重搜节流：live 刷新驱动的重搜最小间隔；用户手动搜索不经过此节流
     _BG_RESEARCH_MIN_INTERVAL_SEC = 15.0
+    # 手动搜刚保存的稿件可以打断 USN 的 3 秒等待。连续输入合并到一次保存防抖期。
+    _SEARCH_WAKE_INTERVAL_SEC = 1.5
     # 用户刚改过查询词的宽限期，期间后台重搜不抢跑（用户主动操作永不节流）
     _USER_INPUT_GRACE_SEC = 5.0
     _EMPTY_INPUT_GRACE_SEC = 1.0
@@ -1481,6 +1483,7 @@ class MainWindow(QMainWindow):
         self._live_refresh_pending = False  # watcher 已写库、当前视图尚未完成一次尾刷新
         self._last_bg_research_ts = 0.0   # 上次后台重搜时刻（monotonic，F1）
         self._last_user_input_ts = 0.0    # 用户最近一次改查询词时刻（monotonic，F1）
+        self._last_feed_wake_ts = float("-inf")
         self._live_deferred_paths: set[str] = set()
         self._search_slow_hint_req_id = 0
         self._search_slow_hint_query = ""
@@ -2709,6 +2712,7 @@ class MainWindow(QMainWindow):
         wake = getattr(runtime, "wake_change_feed", None)
         if callable(wake):
             wake()
+            self._last_feed_wake_ts = time.monotonic()
 
     def set_hotkey_status(self, spec: str, ok: bool) -> None:
         """状态栏全局热键标签（#2）：成功显示热键；失败标黄「点此改」。app.py 注册后回调。"""
@@ -4704,6 +4708,9 @@ class MainWindow(QMainWindow):
         self._recent_load_token += 1
         self._showing_recent = False
         if user:
+            if (not self._tray_standby
+                    and time.monotonic() - self._last_feed_wake_ts >= self._SEARCH_WAKE_INTERVAL_SEC):
+                self._wake_change_feed()  # 只发唤醒信号；不等磁盘读取，不在界面线程扫描
             self._show_list()  # 用户发起且有搜索词 → 显示结果列表区（隐藏仪表盘首屏）
         if self._search_worker is not None:
             self._show_search_pending(query)

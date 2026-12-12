@@ -170,6 +170,31 @@ def test_retained_results_allow_retry_without_losing_original_file(window, qtbot
     assert win._retry_search_btn.isHidden() and win._cur is None
 
 
+def test_active_search_wakes_journal_but_passive_refresh_and_typing_bursts_do_not(
+    window, qtbot, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    win = window
+    wakes = []
+    runtime = SimpleNamespace(wake_change_feed=lambda: wakes.append(win.search_box.text()), stop=lambda: None)
+    monkeypatch.setattr(win, "_feature_runtime", runtime, raising=False)
+    monkeypatch.setattr(win, "_SEARCH_WAKE_INTERVAL_SEC", 60.0)
+    win._do_search()
+    assert not wakes
+    win.search_box.setText("刚保存的汇报")
+    qtbot.mouseClick(win.search_btn, Qt.LeftButton)
+    assert wakes == ["刚保存的汇报"]
+    win.search_box.setText("刚保存的汇报第二版")
+    win._on_debounce_timeout()
+    assert len(wakes) == 1
+    win._last_feed_wake_ts -= 61
+    win._run_passive_search()
+    assert len(wakes) == 1
+    win._on_debounce_timeout()
+    assert wakes == ["刚保存的汇报", "刚保存的汇报第二版"]
+
+
 def test_new_deck_refresh_not_postponed_by_continuous_saves(window, qtbot, monkeypatch):
     win = window
     win.search_box.setText("最新演示稿")
