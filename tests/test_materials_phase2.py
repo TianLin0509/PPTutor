@@ -1,12 +1,10 @@
 """第二期素材包离线验收。"""
 import json
-import os
-from pathlib import Path
 import zipfile
 
 import pytest
 
-from materials_testkit import build_pack_dir, rows
+from materials_testkit import build_pack_dir, make_pack, rows
 from pptx_finder import components, imgtext_ocr, materials, openx_source, team_materials as tm
 from pptx_finder.ui.component_center import ComponentCenter
 from pptx_finder.ui.material_tab import MaterialTabWidget
@@ -98,52 +96,151 @@ def test_tab(qtbot, tmp_path, monkeypatch):
     qtbot.waitUntil(lambda: tab._loaded)
     button = tab.phase2_btn
 
-    def shot(state):
-        if os.environ.get("P2_SHOTS"):
-            qtbot.wait(200)
-            assert tab.width() == 1440
-            from PySide6.QtGui import QColor, QPainter, QPixmap
-            image = QPixmap(tab.size())
-            image.fill(QColor("#F1F3F5"))
-            painter = QPainter(image)
-            painter.drawPixmap(0, 0, tab.grab())
-            painter.end()
-            assert image.save(str(Path(os.environ["P2_SHOTS"]) / f"20261213-P2-{state}-codex.png"))
-
     original = [e.key for e in tab._view]
     assert original and all(e.item.score == 0 for e in tab._view)
     assert button.text() == "获取第二期（可选）"
-    shot("idle")
     button.click()
     assert not button.isEnabled() and "连接" in button.text()
+    assert tab.second_bar.maximum() == 0
+    center._apply("materials", dict(phase="error", error="网络中断"))
+    assert tab.notice_retry.isVisible() and tab.notice_import.isVisible()
+    cancelled = []
+    monkeypatch.setattr(center, "cancel", cancelled.append)
+    tab.second_cancel.click()
+    assert cancelled == [SECOND]
+    center._apply(SECOND, dict(phase="cancelled"))
+    assert button.isEnabled()
+    button.click()
     center._apply(SECOND, dict(phase="downloading", status=dict(received=1048576, total=3145728)))
-    assert "第二期 1.0 / 3.0 MB" in tab.notice_text.text()
-    shot("progress")
+    assert "第二期 1.0 / 3.0 MB" in tab.second_text.text()
     center._apply(SECOND, dict(phase="error", error="网络连接中断"))
     assert button.text() == "重试获取第二期" and button.isEnabled()
-    assert "现有素材照常可用" in tab.notice_text.text()
-    shot("retry")
+    assert "现有素材照常可用" in tab.second_text.text()
     button.click()
     center._apply(SECOND, dict(phase="installing", error=""))
     assert "校验" in button.text()
     tm.activate(pack(tmp_path, "1.0.0"), "1.0.0", kind=SECOND)
     center._apply(SECOND, dict(phase="done", version="1.0.0"))
+    assert not button.isEnabled() and "已装" in button.text()
     qtbot.waitUntil(lambda: tab._phase2_reader is not None)
     assert button.text() == "第二期 v1.0.0 已装" and not button.isEnabled()
-    shot("installed")
     assert [e.key for e in tab._view[3:]] == original
     assert len({e.key for e in tab._view}) == len(tab._view)
+    tab.src_buttons["team"].click()
+    assert [e.key for e in tab._view] == original
     tab.src_buttons["phase2"].click()
     assert [e.item.page for e in tab._view] == [2, 3, 1]
     assert tab.det_source.text() == "第二期 v1.0.0（只读）"
     assert tm.verify_pack_dir(tab._phase2_reader.folder) == 3
     center._apply(SECOND, dict(latest="1.0.1"))
     assert button.text() == "更新第二期（v1.0.1）" and button.isEnabled()
-    tab.resize(1280, 672)
+    tab.set_header_compact(True)
+    qtbot.waitUntil(lambda: tab.minimumWidth() <= 1178)
+    tab.resize(1178, 520)
     qtbot.wait(50)
-    assert tab.width() == 1280 and tab.height() == 672
+    assert tab.minimumSizeHint().height() <= 520 and tab.width() == 1178
+    assert tab.preview.height() < 216 and not tab.caption.isVisible()
+    for widget in (button, tab.insert_btn, tab.copy_btn, tab.src_buttons["phase2"]):
+        assert widget.isVisible() and tab.rect().contains(widget.mapTo(tab, widget.rect().bottomRight()))
+    state = tm.read_state(SECOND)
+    state["current"]["verified"] = False
+    tm._write_state(state, SECOND)
+    center._apply(SECOND, dict(latest="1.0.0"))
+    assert button.text() == "更新第二期（v1.0.0）"
     components.uninstall(SECOND)
     center._apply(SECOND, dict(phase="idle", version=""))
+    assert button.isEnabled() and "已装" not in button.text()
     qtbot.waitUntil(lambda: tab._phase2_reader is None)
+    assert tab.src_buttons["all"].isChecked()
+    messages = []
+    monkeypatch.setattr(tab, "_toast", lambda message, level: messages.append(message))
+    monkeypatch.setattr(tm, "install_from_file", lambda path: dict(kind="phase2", items=3))
+    tab.import_material_file("component.zip")
+    qtbot.waitUntil(lambda: bool(messages))
+    assert "团队素材库·第二期" in messages[-1]
     assert button.text() == "获取第二期（可选）"
     assert [e.key for e in tab._view] == original
+
+
+def test_manifest_and_hash_checks(tmp_path, monkeypatch):
+    out, _, _ = build_pack_dir(tmp_path, rows(3))
+    path = out / "component.zip"
+    meta = out / "component.json"
+    manifest = json.loads(meta.read_bytes())
+    manifest.update(pack="phase2")
+    monkeypatch.setattr(imgtext_ocr, "component_sources", lambda *a: [])
+    with pytest.raises(imgtext_ocr.OcrUnavailable, match="内源已关闭"):
+        components.fetch_manifest(SECOND)
+    with pytest.raises(ValueError, match="仅从公司内源"):
+        components.install(SECOND, manifest)
+    for files in ([], dict(manifest["files"], extra={})):
+        bad = dict(manifest, files=files)
+        meta.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            tm.install_from_file(path)
+        with pytest.raises(ValueError):
+            components.install(SECOND, bad)
+    for entry in (manifest["archive"], manifest["files"]["index.json"]):
+        original = entry["hash"]
+        entry["hash"] = "0" * 64
+        meta.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises((ValueError, imgtext_ocr.OcrUnavailable), match="校验失败"):
+            tm.install_from_file(path)
+        assert not tm.read_state(SECOND)
+        entry["hash"] = original
+    meta.write_text(json.dumps(manifest), encoding="utf-8")
+    assert tm.install_from_file(path)["kind"] == "phase2"
+    before = tm.read_state(SECOND)
+
+    def occupied(*args):
+        raise PermissionError()
+
+    monkeypatch.setattr(tm.os, "replace", occupied)
+    with pytest.raises(OSError, match="正在使用，请稍后再卸载"):
+        components.uninstall(SECOND)
+    assert tm.read_state(SECOND) == before and tm.verify_entry(before["current"], SECOND)
+
+
+def test_only_internal_source(monkeypatch, qtbot):
+    from pptx_finder.ui.component_center import ComponentDialog
+
+    monkeypatch.setenv("PPTX_FINDER_OPENX", "1")
+    monkeypatch.setattr(imgtext_ocr, "_open_manifest", lambda *a: (_ for _ in ()).throw(OSError("离线")))
+    with pytest.raises(imgtext_ocr.OcrUnavailable, match="团队素材库·第二期") as error:
+        components.fetch_manifest(SECOND)
+    assert "外网" not in str(error.value)
+    center = ComponentCenter()
+    dialog = ComponentDialog(center, SECOND)
+    qtbot.addWidget(dialog)
+    assert dialog.where.text() == "仅从公司内源获取"
+
+
+def test_uninstall_prompt(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from pptx_finder.ui.settings_dialog import SettingsDialog
+    from pptx_finder.versioning.manager import VersionManager
+
+    monkeypatch.setattr(ComponentCenter, "check_latest", lambda *a, **k: None)
+    dlg = SettingsDialog(VersionManager())
+    qtbot.addWidget(dlg)
+    prompts = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: prompts.append(box.text()))
+    assert not dlg._confirm_component_uninstall(SECOND)
+    assert prompts == ["卸载第二期素材？第一期素材和收藏不受影响。"]
+
+
+def test_over_limit(tmp_path):
+    make_pack(tmp_path / tm.PACK_FILE, rows(501))
+    with pytest.raises(ValueError, match="500"):
+        tm.activate(tmp_path, "1.0.0", kind=SECOND)
+    assert not tm.read_state(SECOND)
+
+
+def test_invalid_scores(tmp_path):
+    folder = pack(tmp_path, "1.0.0")
+    path = folder / "index.json"
+    data = json.loads(path.read_bytes())
+    for row, score in zip(data["items"], ("bad", -1, 101)):
+        row["score"] = score
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert [x.score for x in materials.PackReader(folder).items] == [0, 0, 0]

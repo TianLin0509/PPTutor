@@ -600,7 +600,7 @@ class MaterialTabWidget(QWidget):
         head.addWidget(self.fetch_btn)
         self.phase2_btn = QPushButton("获取第二期（可选）")
         self.phase2_btn.setObjectName("mtGhost")
-        self.phase2_btn.setToolTip("团队素材库第二期，精选形状按综合分排序，不装不影响现有素材")
+        self.phase2_btn.setToolTip("团队素材库第二期，约 196 条精选形状，按综合分排序，不装不影响现有素材")
         self.phase2_btn.clicked.connect(self._fetch_phase2)
         head.addWidget(self.phase2_btn)
         head.addWidget(self.capture_btn)
@@ -732,6 +732,26 @@ class MaterialTabWidget(QWidget):
         nl.addWidget(self.notice_retry)
         self.notice.hide()
         lay.addWidget(self.notice)
+        self.second_notice = QFrame()
+        self.second_notice.setObjectName("mtNotice")
+        self.second_notice.setAttribute(Qt.WA_StyledBackground, True)
+        row = QHBoxLayout(self.second_notice)
+        row.setContentsMargins(12, 8, 8, 8)
+        self.second_text = QLabel()
+        self.second_text.setObjectName("mtNoticeText")
+        self.second_text.setWordWrap(True)
+        self.second_bar = QProgressBar()
+        self.second_bar.setObjectName("mtBar")
+        self.second_bar.setFixedWidth(120)
+        self.second_bar.setTextVisible(False)
+        self.second_cancel = QPushButton("取消")
+        self.second_cancel.setObjectName("mtGhost")
+        self.second_cancel.clicked.connect(self._cancel_phase2)
+        row.addWidget(self.second_text, 1)
+        row.addWidget(self.second_bar)
+        row.addWidget(self.second_cancel)
+        self.second_notice.hide()
+        lay.addWidget(self.second_notice)
         # 网格 / 空态
         self.stack = QStackedWidget()
         self.grid = MaterialGrid(self.cache)
@@ -1009,7 +1029,9 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             return
 
         def done(result):
-            if result["kind"] == "team":
+            if result["kind"] == "phase2":
+                msg = f"团队素材库·第二期已导入 · {result['items']} 条"
+            elif result["kind"] == "team":
                 msg = f"团队素材已更新到 v{result['version']} · {result['items']} 条"
             else:
                 msg = f"已导入素材包 · {result['items']} 个素材（只读，可收藏一份到我的）"
@@ -1105,6 +1127,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         self.src_buttons["phase2"].setVisible(self._phase2_reader is not None)
         if self._phase2_reader is None and self._src == "phase2":
             self._src = "all"
+            self.src_buttons["all"].setChecked(True)
         self._imported_readers = data["imported"]
         self._personal_bytes = data["personal_bytes"]
         entries: list[Entry] = []
@@ -1254,7 +1277,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
                 continue
             if self._src == "mine" and e.source != "mine":
                 continue
-            if self._src == "team" and e.source == "mine":
+            if self._src == "team" and e.source not in ("team", "builtin"):
                 continue
             if self._cat and e.category != self._cat:
                 continue
@@ -1427,6 +1450,8 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         self.det_pill.setVisible(not self._warn_on)
         if e.source in ("team", "builtin", "phase2"):
             version = getattr(e.reader, "version", "") or ""
+            if e.source == "phase2" and version == "local":
+                version = ""
             self.det_source.setText(f"{SOURCE_LABEL[e.source]} v{version}（只读）" if version
                                     else f"{SOURCE_LABEL[e.source]}（只读）")
         elif e.source == "imported":
@@ -1495,7 +1520,7 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         elif self._personal_bytes > PERSONAL_SOFT_LIMIT:
             self._notice(f"我的收藏已占 {self._personal_bytes / 1048576:.0f} MB，超过 200 MB 建议值：可以把不用的移出"
                          "（移出的在素材库回收区，可找回）。不会自动删除，也不影响继续收藏。", warn=True, bar=False)
-        self._refresh_phase2(busy)
+        self._refresh_phase2()
         self.pill.setText(pill)
         summary = pill if reader is not None else "团队素材未获取"
         self.statusTextChanged.emit(summary)
@@ -1520,18 +1545,30 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
         except Exception as exc:
             self._phase2_error(str(exc))
 
+    def _cancel_phase2(self):
+        self.second_cancel.setEnabled(False)
+        self.second_cancel.setText("取消中…")
+        self._center.cancel("materials2")
+
+    def _second_message(self, text, *, busy):
+        self.second_text.setText(text)
+        self.second_bar.setVisible(busy)
+        self.second_cancel.setVisible(busy)
+        self.second_notice.setProperty("warn", not busy)
+        self.second_notice.style().unpolish(self.second_notice)
+        self.second_notice.style().polish(self.second_notice)
+        self.second_notice.show()
+
     def _phase2_error(self, reason):
         self.phase2_btn.setEnabled(True)
         self.phase2_btn.setText("重试获取第二期")
-        self._notice(f"第二期没下成：{reason}。现有素材照常可用", warn=True, bar=False)
+        self._second_message(f"第二期没下成：{reason}。现有素材照常可用", busy=False)
 
-    def _refresh_phase2(self, full_busy):
+    def _refresh_phase2(self):
         snap = self._center.snapshot("materials2") if self._center else {}
         phase = snap.get("phase")
         button = self.phase2_btn
-        version = getattr(self._phase2_reader, "version", "")
-        latest = snap.get("latest")
-        button.setEnabled(True)
+        self.second_notice.hide()
         if phase in ("checking", "downloading", "installing"):
             button.setEnabled(False)
             label = {"checking": "正在连接…", "downloading": "正在下载…",
@@ -1542,17 +1579,27 @@ QProgressBar#mtBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
             text = f"正在从公司内源获取第二期 {label}"
             if phase == "downloading" and total:
                 text = f"正在从公司内源获取第二期 {got / 1048576:.1f} / {total / 1048576:.1f} MB"
-            self.notice_bar.setValue(int(got * 1000 / total) if total else 0)
-            self._notice(text, warn=False, bar=True)
-        elif phase in ("error", "cancelled") and not full_busy:
-            self._phase2_error(snap.get("error") or "已取消")
-        elif version:
-            from ..components import is_newer
-            if latest and is_newer(latest, version):
-                button.setText(f"更新第二期（v{latest}）")
+                self.second_bar.setRange(0, 1000)
+                self.second_bar.setValue(int(got * 1000 / total))
             else:
-                button.setText(f"第二期 v{version} 已装")
-                button.setEnabled(False)
+                self.second_bar.setRange(0, 0)
+            self._second_message(text, busy=True)
+            return
+        self.second_cancel.setEnabled(True)
+        self.second_cancel.setText("取消")
+        if phase in ("error", "cancelled"):
+            self._phase2_error(snap.get("error") or "已取消")
+            return
+        # 组件中心先发布安装/卸载结果，列表稍后才读完。以已切换的磁盘状态为准。
+        version = team_materials.installed_version("materials2")
+        latest = self._center.upgradable("materials2") if version and self._center else ""
+        button.setEnabled(bool(latest) or not version)
+        if latest:
+            button.setText(f"更新第二期（v{latest}）")
+        elif version in ("0.0.0", "local"):
+            button.setText("第二期本地包已装")
+        elif version:
+            button.setText(f"第二期 v{version} 已装")
         else:
             button.setText("获取第二期（可选）")
 

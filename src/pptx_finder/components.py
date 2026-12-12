@@ -31,7 +31,7 @@ OCR = ComponentInfo("ocr", "文字识别组件", "图片转可编辑文字、截
 FORMULA = ComponentInfo("formula", "公式识别组件", "截图识别公式（LaTeX / Word 公式）", 436)
 MATERIALS = ComponentInfo("materials", "团队素材包", "完整团队素材库：常用形状、箭头、图标、整页模板（主包已内置精选）", 5,
                           note="下载后直接可用，不需要 PowerPoint", in_full=False)
-MATERIALS2 = ComponentInfo("materials2", "团队素材库·第二期（可选）", "按综合分排序的精选形状", 5,
+MATERIALS2 = ComponentInfo("materials2", "团队素材库·第二期（可选）", "按综合分排序的精选形状", 1,
                            note="不装不影响现有素材", in_full=False)
 ALL = (OCR, FORMULA, MATERIALS, MATERIALS2)
 BY_KEY = {c.key: c for c in ALL}

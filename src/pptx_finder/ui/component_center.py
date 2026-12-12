@@ -466,6 +466,7 @@ class ComponentDialog(QDialog):
         version = s["version"] or components.installed_version(self.key)
         self.ver_val.setText(f"v{version}" if version else "—")
         self.where.setText("安装包已内置，本地解压，不联网" if s["local"]
+                           else "仅从公司内源获取" if self.key == "materials2"
                            else "GitHub 优先，不通自动换备用服务器")
 
         st = s["status"] or {}

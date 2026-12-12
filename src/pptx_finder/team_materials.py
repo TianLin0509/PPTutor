@@ -237,7 +237,35 @@ def sources(kind: str = "materials") -> list[tuple[str, str]]:
 
 def fetch_manifest(timeout: float = 15, kind: str = "materials") -> dict:
     from . import imgtext_ocr
-    return imgtext_ocr.fetch_manifest_from_sources(sources(kind=kind), timeout, "团队素材包")
+    if kind == "materials":
+        return imgtext_ocr.fetch_manifest_from_sources(sources(), timeout, "团队素材包")
+    available = sources(kind)
+    if not available:
+        raise imgtext_ocr.OcrUnavailable("团队素材库·第二期仅从公司内源获取，当前内源已关闭")
+    try:
+        manifest = imgtext_ocr.fetch_manifest_from_sources(available, timeout, "团队素材库·第二期")
+    except imgtext_ocr.OcrUnavailable as exc:
+        error = imgtext_ocr.OcrUnavailable("团队素材库·第二期暂时连不上公司内源，请在公司网络下重试")
+        error.checks = getattr(exc, "checks", [])
+        raise error from exc
+    _validate_manifest(manifest, kind)
+    return manifest
+
+
+def _validate_manifest(manifest: dict, kind: str) -> dict:
+    files = manifest.get("files")
+    if not isinstance(files, dict) or PACK_FILE not in files:
+        raise ValueError("不是团队素材包组件")
+    second = manifest.get("pack") == "phase2" or manifest.get("kind") == "materials2"
+    if second != (kind == "materials2"):
+        raise ValueError("素材包期次不符")
+    if second:
+        if manifest.get("kind") not in ("materials", "materials2") or set(files) != set(PACK_FILES):
+            raise ValueError("第二期素材清单必须恰好包含素材、索引和缩略图三个文件")
+        archive = manifest.get("archive")
+        if not isinstance(archive, dict) or not isinstance(archive.get("size"), int) or archive["size"] <= 0:
+            raise ValueError("第二期素材包大小无效")
+    return files
 
 
 def _new_stage(kind: str = "materials") -> Path:
@@ -281,18 +309,13 @@ def install(manifest: dict | None = None, *, status=None, cancel=None, kind: str
 
     is_cancelled = cancel.is_set if cancel is not None else None
     manifest = manifest or fetch_manifest(kind=kind)
-    if kind == "materials2" and (manifest.get("kind") not in ("materials", "materials2")
-                                  or set(manifest.get("files") or {}) != set(PACK_FILES)):
-        raise ValueError("第二期素材清单不完整")
-    if (manifest.get("pack") == "phase2" or manifest.get("kind") == "materials2") != (kind == "materials2"):
-        raise ValueError("素材包期次不符")
-    files = manifest.get("files") or {}
-    if PACK_FILE not in files:
-        raise ValueError("不是团队素材包组件")
+    files = _validate_manifest(manifest, kind)
+    if kind == "materials2" and manifest.get("_bases") != [("openx", "openx:materials2")]:
+        raise ValueError("团队素材库·第二期仅从公司内源获取，请重试")
     stage = _new_stage(kind=kind)
     try:
         version = imgtext_ocr.install(manifest, status=status, cancel=is_cancelled,
-                                      target_dir=stage, what="团队素材包")
+                                      target_dir=stage, what="团队素材库·第二期" if kind == "materials2" else "团队素材包")
         if is_cancelled is not None and is_cancelled():
             raise InterruptedError("已取消")
         return activate(stage, version, kind=kind, pptx_sha256=str(files[PACK_FILE].get("hash") or ""),
@@ -330,6 +353,7 @@ def install_from_file(path: Path) -> dict:
                 raise ValueError("压缩包校验失败（与 component.json 的 sha256 不符），已停止导入。")
             second = manifest.get("kind") == "materials2" or manifest.get("pack") == "phase2"
             kind = "materials2" if second else "materials"
+            _validate_manifest(manifest, kind)
             stage = _new_stage(kind)
             try:
                 version = imgtext_ocr.install(manifest, archive_path=path, target_dir=stage,
@@ -338,7 +362,7 @@ def install_from_file(path: Path) -> dict:
                          archive_sha256=archive["hash"])
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-            return {"kind": "team", "version": version, "items": read_state(kind)["current"]["items"]}
+            return {"kind": "phase2" if kind == "materials2" else "team", "version": version, "items": read_state(kind)["current"]["items"]}
         stage = _new_stage()
         try:
             stage.mkdir()
@@ -361,7 +385,7 @@ def install_from_file(path: Path) -> dict:
             # 正式发布的任何版本都比它新，不会被一个自称 9.9.9 的包挡住更新。
             activate(stage, version or "local", archive_sha256=sha256_file(path), verified=False, kind=kind)
             cur = read_state(kind)["current"]
-            return {"kind": "team", "version": cur["version"], "items": cur["items"]}
+            return {"kind": "phase2" if kind == "materials2" else "team", "version": cur["version"], "items": cur["items"]}
         finally:
             shutil.rmtree(stage, ignore_errors=True)
     if suffix == ".pptx":
@@ -502,8 +526,14 @@ def uninstall(kind: str = "materials") -> int:
     freed = disk_bytes(kind=kind)
     with _lock:
         if kind == "materials2":
-            if root(kind).exists():
-                shutil.rmtree(root(kind))
+            folder = root(kind)
+            if folder.exists():
+                retired = folder.with_name(f".materials-team2-{uuid.uuid4().hex}")
+                try:
+                    os.replace(folder, retired)
+                except OSError as exc:
+                    raise OSError("团队素材库·第二期正在使用，请稍后再卸载") from exc
+                shutil.rmtree(retired, ignore_errors=True)
             return freed
         library = _library()
         try:
