@@ -307,7 +307,7 @@ begin
   Result := '';
   if IsSmokeInstall then
   begin
-    if CompareText(WizardDirValue, ExpandConstant('{param:PPTDoctorSmoke|}')) <> 0 then
+    if not SameDir(WizardDirValue, ExpandConstant('{param:PPTDoctorSmoke|}')) then
       Result := '验收安装目录不匹配，已停止安装。';
     Exit;
   end;

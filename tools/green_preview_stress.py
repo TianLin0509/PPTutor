@@ -32,7 +32,7 @@ DEFAULT_DECKS = ";".join([
 PS1 = r"""
 $ErrorActionPreference = 'Stop'
 $Dir = Join-Path $env:USERPROFILE '__WORK__'
-$Exe = Join-Path $env:USERPROFILE '__SMOKE_WORK__\app\PPT-Doctor.exe'
+$SmokeDir = Join-Path $env:USERPROFILE '__SMOKE_WORK__'
 $PptExe = 'C:\Program Files\Microsoft Office\Root\Office16\POWERPNT.EXE'
 $Rounds = __ROUNDS__
 $Decks = @((Join-Path $Dir 'deck.pptx'))
@@ -63,17 +63,22 @@ function StartUserPpt {
   $script:marker = 'pptd-other-' + [guid]::NewGuid().ToString('N')
   $script:other = Join-Path $Dir ($script:marker + '.pptx')
   Copy-Item (Join-Path $Dir 'deck.pptx') $script:other
-  $script:holder = Start-Process -FilePath $PptExe -ArgumentList ('"' + $script:other + '"') -WindowStyle Hidden -PassThru
+  # 这里是绿区被测的交互窗口，最小化后仍可用窗口句柄借用。后台脚本和辅助进程始终隐藏。
+  $script:holder = Start-Process -FilePath $PptExe -ArgumentList ('"' + $script:other + '"') -WindowStyle Minimized -PassThru
   $null = $script:holder.Handle
-  Start-Sleep 15
-  AssertHolder
+  AssertHolder 30
 }
-function AssertHolder {
+function AssertHolder($waitSeconds = 0) {
   if (-not $script:holder) { return }
-  $script:holder.Refresh()
-  if ($script:holder.HasExited -or -not $script:holder.MainWindowTitle.Contains($script:marker)) {
-    throw 'test presentation is no longer the main window; leaving PowerPoint untouched'
-  }
+  $until = (Get-Date).AddSeconds($waitSeconds)
+  do {
+    $script:holder.Refresh()
+    if ($script:holder.HasExited) { break }
+    if ($script:holder.MainWindowTitle.Contains($script:marker)) { return }
+    if ((Get-Date) -ge $until) { break }
+    Start-Sleep -Milliseconds 250
+  } while ($true)
+  throw 'test presentation is no longer the main window; leaving PowerPoint untouched'
 }
 function Settle($keep) {
   # 上一轮退出可能需要几十秒。不能证明进程归属时保留现场，不关闭任何其他稿件。
@@ -104,7 +109,7 @@ function RunOne($state, $deck, $round) {
   $ok = ($exit -eq 0) -and ($bad.Count -eq 0) -and ($r.all_pass -eq $true) -and ('open_at_page' -in $r.results.scenario)
   if ($state -eq 'cold' -and ('cold' -notin $r.results.scenario -or 'borrowed' -notin $r.results.scenario)) { $ok = $false }
   AssertHolder
-  if ($script:holder -and 'borrowed-user-session' -notin $r.results.scenario) { $ok = $false }
+  if ($state -ne 'cold' -and 'borrowed-user-session' -notin $r.results.scenario) { $ok = $false }
   $sum.runs += 1; if (-not $ok) { $sum.fails += 1 }
   $sum.rows += [ordered]@{ s = $state; d = [array]::IndexOf($Decks,$deck); r = $round; ok = $ok; prev_s = $prev; open_s = $open; total_s = [int]((Get-Date) - $t0).TotalSeconds; err = (($bad -join ' | ')).Substring(0, [Math]::Min(160, ($bad -join ' | ').Length)) }
   Save
@@ -113,6 +118,11 @@ try {
   Save
   if (Get-Process POWERPNT,PPT-Doctor -EA SilentlyContinue) { throw 'PowerPoint or PPT Doctor already running on green; refusing' }
   if ($Decks.Count -ne __EXPECTED_DECKS__) { throw 'one or more requested decks missing' }
+  $smoke = Get-Content -LiteralPath (Join-Path $SmokeDir 'summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not ($smoke.done -and $smoke.normal -and $smoke.stale_stub -and $smoke.workflow) -or $smoke.error -or $smoke.run_id -notmatch '^[a-f0-9]{32}$') {
+    throw 'no matching successful smoke installation'
+  }
+  $Exe = Join-Path $SmokeDir ('app-' + $smoke.run_id + '\PPT-Doctor.exe')
   $sum.version_installed = [string](Get-Item $Exe).VersionInfo.ProductVersion
   if ($sum.version_installed -notin @('__VER__','__VER__.0')) { throw 'wrong installed version' }
   foreach ($state in 'cold','user','stub','user_stub','dead_user') {
