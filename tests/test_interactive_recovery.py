@@ -186,3 +186,85 @@ def test_new_deck_refresh_not_postponed_by_continuous_saves(window, qtbot, monke
     assert win._live_refresh_pending
     win._live_refresh.stop()
     win._live_status_refresh.stop()
+
+
+def test_indexed_deck_can_refresh_a_completed_miss_while_typing_is_still_protected(
+    window, monkeypatch,
+):
+    import time
+
+    win = window
+    refreshed = []
+    monkeypatch.setattr(win, "_run_passive_search", lambda: refreshed.append(True))
+    win.search_box.setText("刚保存的新稿")
+    win._do_search()
+    assert win.empty_hint.isVisible() and win._cur is None
+    win._last_user_input_ts = time.monotonic() - 1.5
+    win._on_live_indexed("刚保存的新稿.pptx")
+    assert 0 < win._live_refresh.interval() <= 500
+    win._live_refresh.stop()
+    win._do_live_refresh()
+    assert refreshed == [True]
+    win._on_live_indexed("其他.pptx")
+    win._do_live_refresh()
+    assert refreshed == [True] and win._live_refresh.interval() > 10000
+    win._live_refresh.stop()
+    win._last_bg_research_ts = 0
+    win.search_box.setText("正在输入另一个查询")
+    win._do_live_refresh()
+    assert refreshed == [True] and win._live_refresh.interval() > 3000
+
+
+@pytest.mark.parametrize("operation", ["open", "restore", "export"])
+def test_real_quit_delivers_inflight_file_operation_before_destroying_threads(
+    window, qtbot, monkeypatch, operation,
+):
+    import threading
+    from PySide6.QtWidgets import QApplication
+
+    entered = threading.Event()
+    release = threading.Event()
+    events = []
+
+    def work():
+        entered.set()
+        release.wait(8)
+        return "result"
+
+    monkeypatch.setattr(QApplication, "quit", lambda: events.append("quit"))
+    monkeypatch.setattr(window, "_BG_HEAVY_SHUTDOWN_WAIT_MS", 20)
+    assert window._run_bg(work, events.append, operation)
+    try:
+        qtbot.waitUntil(entered.is_set)
+        window.force_quit()
+        qtbot.wait(130)
+        assert not window._closing and not events
+        assert "文件" in window.statusBar().currentMessage()
+        assert not window._run_bg(lambda: None, None, "open")
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: window._active_heavy_op is None)
+    qtbot.waitUntil(lambda: "quit" in events, timeout=3000)
+    assert events == ["result", "quit"]
+    assert window._closing
+
+
+def test_slow_open_cancels_quit_without_abandoning_the_document(window, qtbot, monkeypatch):
+    import threading
+    from PySide6.QtWidgets import QApplication
+
+    release = threading.Event()
+    events = []
+    monkeypatch.setattr(QApplication, "quit", lambda: events.append("quit"))
+    monkeypatch.setattr(window, "_FILE_QUIT_WAIT_SEC", 0.01)
+    try:
+        assert window._run_bg(lambda: release.wait(6), events.append, "open")
+        window.force_quit()
+        qtbot.waitUntil(lambda: not window._storage_quit_pending)
+        assert "取消退出" in window.statusBar().currentMessage()
+        assert not window._closing and not events
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: window._active_heavy_op is None)
+    window.force_quit()
+    assert events == [True, "quit"]

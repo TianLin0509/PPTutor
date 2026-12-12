@@ -1337,6 +1337,7 @@ class MainWindow(QMainWindow):
     _LIVE_FLUSH_BATCH = 64
     _LIVE_FLUSH_YIELD_MS = 1
     _LIVE_REFRESH_DEBOUNCE_MS = 2500
+    _EMPTY_REFRESH_DEBOUNCE_MS = 300
     _LIVE_STATUS_REFRESH_MS = 1500
     _DETAIL_UPDATE_DELAY_MS = 80
     _DETAIL_DOT_DELAY_MS = 80
@@ -1348,6 +1349,7 @@ class MainWindow(QMainWindow):
     _BG_RESEARCH_MIN_INTERVAL_SEC = 15.0
     # 用户刚改过查询词的宽限期，期间后台重搜不抢跑（用户主动操作永不节流）
     _USER_INPUT_GRACE_SEC = 5.0
+    _EMPTY_INPUT_GRACE_SEC = 1.0
     _FULL_COVERAGE_INTERVAL_SEC = 7 * 24 * 60 * 60
     # 盘点目录对账节拍（窗口在前台时）：15 秒一轮。新文件靠热层 1 秒内可搜，
     # 这一轮主要收「目录级」变化（删除、整目录改名）并把热层并进增量层。
@@ -1388,6 +1390,8 @@ class MainWindow(QMainWindow):
     _SEARCH_SHUTDOWN_WAIT_MS = 500
     _BG_HEAVY_SHUTDOWN_WAIT_MS = 3000
     _PPT_TRANSFER_QUIT_WAIT_SEC = 10.0
+    _FILE_QUIT_WAIT_SEC = 30.0  # cold PowerPoint attachment alone can take 20 s
+    _FILE_OPS = {"open", "restore", "export"}
     _BG_HEAVY_LABELS = {
         "open", "restore", "export", "version-restore", "version-export", "version-recover",
         "version-restore-prepare",
@@ -6499,7 +6503,9 @@ class MainWindow(QMainWindow):
         恢复 / 导出 / 打开这三类互斥：同一时刻只允许一个在跑，否则用户点两下就会
         看到两个操作同时改同一个文件。
         """
-        heavy = label in {"restore", "export", "open"}
+        heavy = label in self._FILE_OPS
+        if heavy and (self._closing or getattr(self, "_storage_quit_pending", False)):
+            return False
         if heavy and self._active_heavy_op is not None:
             self._toast("已有文件操作正在进行，请稍候…")
             return False
@@ -8776,6 +8782,15 @@ class MainWindow(QMainWindow):
         """后台 live 线程索引完一个文件（信号已切回主线程）→ 刷新状态 / 结果。"""
         self._after_live_index()
 
+    def _waiting_for_first_match(self, query: str) -> bool:
+        """Only shorten the wait for a finished, still-visible zero-hit search."""
+        return bool(
+            query and self._last_query_text == query
+            and self._search_pending_req is None and not self._results_raw
+            and not self._debounce.isActive() and self.empty_hint.isVisible()
+            and not self._sugg_btns["retry"].isVisible()
+        )
+
     def _invalidate_name_store(self) -> None:
         if self._search_worker is not None:
             self._search_worker.invalidate_name_store()
@@ -8802,7 +8817,10 @@ class MainWindow(QMainWindow):
         # 批量保存时不能让后一个文件把先前已排好的刷新一直往后推。
         # 到点后仍由 _do_live_refresh 遵守输入礼让和后台重搜间隔。
         if not self._live_refresh.isActive():
-            self._schedule_live_refresh()
+            if self._waiting_for_first_match(self.search_box.text().strip()):
+                self._schedule_live_refresh(self._EMPTY_REFRESH_DEBOUNCE_MS)
+            else:
+                self._schedule_live_refresh()
 
     def _schedule_live_refresh(self, delay_ms: int | None = None) -> None:
         """安排一次 live 尾刷新；重复调用只移动同一个 single-shot timer。"""
@@ -8837,7 +8855,9 @@ class MainWindow(QMainWindow):
             now = time.monotonic()
             not_before = self._last_bg_research_ts + self._BG_RESEARCH_MIN_INTERVAL_SEC
             if query:
-                not_before = max(not_before, self._last_user_input_ts + self._USER_INPUT_GRACE_SEC)
+                grace = (self._EMPTY_INPUT_GRACE_SEC if self._waiting_for_first_match(query)
+                         else self._USER_INPUT_GRACE_SEC)
+                not_before = max(not_before, self._last_user_input_ts + grace)
             remaining = not_before - now
             if remaining > 0:
                 self._schedule_live_refresh(int(remaining * 1000 + 0.999))
@@ -9350,6 +9370,8 @@ class MainWindow(QMainWindow):
 
     def _storage_transaction_pending(self) -> bool:
         # 等 done 回调交付传输结果、finished 清理后才放行，不能只看 isRunning。
+        if self._active_heavy_op in self._FILE_OPS:
+            return True
         labels = {'vault-storage-configure', 'vault-capacity-update'}
         if not getattr(self, '_transfer_quit_timed_out', False):
             labels.add('ppt-transfer')
@@ -9359,6 +9381,13 @@ class MainWindow(QMainWindow):
 
     def _finish_storage_quit(self) -> None:
         if self._closing or not getattr(self, '_storage_quit_pending', False):
+            return
+        file_deadline = getattr(self, "_file_quit_deadline", None)
+        if (file_deadline is not None and self._active_heavy_op in self._FILE_OPS
+                and time.monotonic() >= file_deadline):
+            # Do not tear down a running QThread or leave an invisible quit request.
+            self._storage_quit_pending = self._storage_force_quit = False
+            self.statusBar().showMessage("文件操作仍在进行，已取消退出。请等操作完成后再退出。", 10000)
             return
         deadline = getattr(self, '_storage_quit_deadline', None)
         if (deadline is not None and time.monotonic() >= deadline
@@ -9393,9 +9422,14 @@ class MainWindow(QMainWindow):
             message = ('正在完成幻灯片复制/插入，结果返回后自动退出…'
                        if self._transfer_quit_wait_result
                        else '正在安全完成版本库设置，完成后自动退出…')
+            file_pending = self._active_heavy_op in self._FILE_OPS
+            if file_pending:
+                message = "正在完成文件操作，完成后自动退出…"
             self.statusBar().showMessage(message)
             if not getattr(self, '_storage_quit_pending', False):
                 self._storage_quit_pending = True
+                self._file_quit_deadline = (
+                    time.monotonic() + self._FILE_QUIT_WAIT_SEC if file_pending else None)
                 self._storage_quit_deadline = (
                     time.monotonic() + self._PPT_TRANSFER_QUIT_WAIT_SEC
                     if self._transfer_quit_wait_result else None)
