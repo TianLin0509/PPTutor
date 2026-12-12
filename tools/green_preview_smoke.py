@@ -40,17 +40,20 @@ $res = [ordered]@{ version_expected = '__VER__'; done = $false }
 function Save {
   $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8
   $sum = [ordered]@{ done = $res.done; installed = $res.version_installed; error = $res.error }
-  foreach ($k in 'normal','stale_stub') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
+  foreach ($k in 'normal','stale_stub','workflow') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
   $sum | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'summary.json') -Encoding UTF8
 }
 function RunSelftest($name) {
   $rep = Join-Path $Dir ($name + '.json')
   Remove-Item $rep -EA SilentlyContinue
-  $p = Start-Process -FilePath $Exe -ArgumentList @('--preview-selftest', $Deck, $rep) -PassThru -WindowStyle Hidden
+  $params = @('--preview-selftest', ('"' + $Deck + '"'), ('"' + $rep + '"'))
+  if ($name -eq 'workflow') { $params += '--check-workflow' }
+  $p = Start-Process -FilePath $Exe -ArgumentList $params -PassThru -WindowStyle Hidden
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -EA SilentlyContinue; $res[$name] = [ordered]@{ exit = -1; all_pass = $false; error = 'selftest timed out (old build without --preview-selftest opens the GUI)' }; Save; return }
   $r = $null
   if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
-  $res[$name] = [ordered]@{ exit = $p.ExitCode; all_pass = [bool]($r -and $r.all_pass); results = $(if ($r) { $r.results } else { $null }); error = $(if ($r) { $r.error } else { 'no report' }) }
+  $problem = if (-not $r) { 'no report' } elseif ($r.error) { $r.error } elseif ($p.ExitCode -ne 0) { "exit $($p.ExitCode)" } elseif ($name -eq 'workflow' -and 'workflow' -notin $r.results.scenario) { 'missing workflow check' }
+  $res[$name] = [ordered]@{ exit = $p.ExitCode; all_pass = [bool]($r -and $r.all_pass -and -not $problem); results = $(if ($r) { $r.results } else { $null }); error = $problem }
   Save
 }
 try {
@@ -80,6 +83,7 @@ try {
   RunSelftest 'stale_stub'
   if (-not $stub) { $res.stale_stub.all_pass = $false; $res.stale_stub.error = 'leftover stub did not start' }
   if ($stub) { Stop-Process -Id $stub.Id -Force -EA SilentlyContinue }
+  RunSelftest 'workflow'
   Remove-Item $Setup -Force -EA SilentlyContinue
 } catch { $res.error = $_.Exception.Message }
 $res.done = $true
@@ -149,7 +153,8 @@ def main(argv: list[str]) -> int:
         if result.get("done"):
             break
     ok = (bool(result.get("done")) and str(result.get("installed") or "").split(".")[:len(version.split("."))] == version.split(".")
-          and result.get("normal") is True and result.get("stale_stub") is True)
+          and not result.get("error") and result.get("normal") is True
+          and result.get("stale_stub") is True and result.get("workflow") is True)
     print(json.dumps({"version": version, "pass": ok, **result}, ensure_ascii=False))
     return 0 if ok else 1
 
