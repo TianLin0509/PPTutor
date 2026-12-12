@@ -573,7 +573,7 @@ class SearchWorker(QThread):
                             and (self._pending is not None or self._stop or self._cancel_active)
                         )
                         suppress_stale_success = self._pending is not None
-                        suppress_cancelled = self._cancel_active
+                        suppress_cancelled = self._cancel_active or self._stop
                         if suppress_cancelled:
                             self._cancel_active = False
                     with self._diag_lock:

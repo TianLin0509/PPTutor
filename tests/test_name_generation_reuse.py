@@ -83,3 +83,31 @@ def test_cancelled_hot_snapshot_stops_stat_and_next_query_can_rebuild(tmp_path, 
         assert os.path.normcase(store.entry(0)[0]) == os.path.normcase(paths[0])
     finally:
         worker._close_name_store()
+
+
+def test_stop_during_hot_stat_does_not_emit_empty_success(qtbot, tmp_path, monkeypatch):
+    from pptx_finder.ui import search_worker
+    from PySide6.QtCore import Qt
+
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "data"))
+    worker = SearchWorker()
+    seen, emitted = [], []
+
+    def stat(path):
+        seen.append(path)
+        if len(seen) == 2:
+            worker.stop()
+        return path, 5, 1, False
+
+    monkeypatch.setattr(search_worker.hot_names, "stat_entry", stat)
+    worker.set_hot_overlay(tuple(str(tmp_path / f"report-{i}.txt") for i in range(128)))
+    worker.searched.connect(lambda *args: emitted.append(args), Qt.DirectConnection)
+    worker.start()
+    try:
+        worker.request(1, "report", "any_filename", exact_match=True)
+        assert worker.wait(3000)
+        assert 2 <= len(seen) <= 64
+        assert not emitted
+    finally:
+        worker.stop()
+        assert worker.wait(3000)

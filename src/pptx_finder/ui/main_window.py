@@ -7142,7 +7142,7 @@ class MainWindow(QMainWindow):
     def _zoom_by(self, factor: float) -> None:
         if self._preview_interaction_blocked():
             return
-        if self._cur_pixmap is None:
+        if self._cur_pixmap is None or self._inflight_preview_key is not None:
             return
         self._zoom = max(1.0, min(5.0, self._zoom * factor))
         # Precision touchpads can emit dozens of Ctrl+wheel events in one
@@ -7153,7 +7153,7 @@ class MainWindow(QMainWindow):
     def _toggle_zoom(self) -> None:
         if self._preview_interaction_blocked():
             return
-        if self._cur_pixmap is None:
+        if self._cur_pixmap is None or self._inflight_preview_key is not None:
             return
         self._zoom = 1.0 if self._zoom > 1.0 else 2.0
         self._resize_preview_timer.stop()

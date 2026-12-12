@@ -87,6 +87,9 @@ def test_waiting_for_page_does_not_paint_previous_page_on_resize(window, tmp_pat
     win._update_pixmap()
     assert "PowerPoint" in win.image_label.text()
     assert win.image_label.pixmap().isNull()
+    win._toggle_zoom()
+    win._zoom_by(1.25)
+    assert win._zoom == 1.0  # the hidden, cached previous page must not zoom
 
 
 def test_hide_cancels_auto_preview_and_resumes_once(window, qtbot):
