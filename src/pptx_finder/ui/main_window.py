@@ -6505,6 +6505,8 @@ class MainWindow(QMainWindow):
         """
         heavy = label in self._FILE_OPS
         if heavy and (self._closing or getattr(self, "_storage_quit_pending", False)):
+            if not self._closing:
+                self._toast("正在等待文件操作完成并退出，请稍候…")
             return False
         if heavy and self._active_heavy_op is not None:
             self._toast("已有文件操作正在进行，请稍候…")
@@ -9362,6 +9364,8 @@ class MainWindow(QMainWindow):
         随后 QApplication.quit() 确保进程退出（即使托盘图标驻留），
         helper 的 Wait-Process 才会返回、继续替换。
         """
+        if not getattr(self, "_storage_force_quit", False):
+            self._tray_before_quit = self._to_tray_on_close
         self._to_tray_on_close = False
         self._storage_force_quit = True
         self.close()
@@ -9386,8 +9390,15 @@ class MainWindow(QMainWindow):
         if (file_deadline is not None and self._active_heavy_op in self._FILE_OPS
                 and time.monotonic() >= file_deadline):
             # Do not tear down a running QThread or leave an invisible quit request.
+            if getattr(self, "_storage_force_quit", False):
+                self._to_tray_on_close = self._tray_before_quit
             self._storage_quit_pending = self._storage_force_quit = False
-            self.statusBar().showMessage("文件操作仍在进行，已取消退出。请等操作完成后再退出。", 10000)
+            self._file_quit_deadline = None
+            message = "文件操作仍在进行，已取消退出。请等操作完成后再退出。"
+            self.statusBar().showMessage(message, 10000)
+            notify = getattr(self, "_tray_notice", None)
+            if not self.isVisible() and callable(notify):
+                notify("PPT Doctor", message)
             return
         deadline = getattr(self, '_storage_quit_deadline', None)
         if (deadline is not None and time.monotonic() >= deadline

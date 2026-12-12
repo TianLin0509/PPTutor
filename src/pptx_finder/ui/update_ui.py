@@ -665,6 +665,14 @@ class UpdateController(QObject):
         except Exception:  # noqa: BLE001
             pass
         try:
+            # Recheck after processEvents: a file operation may have started
+            # while the download was in progress. Keep the staged download.
+            owner = self.parent()
+            if (getattr(owner, "_active_heavy_op", None)
+                    or getattr(owner, "_storage_quit_pending", False)):
+                self._apply_failed = True
+                self._on_failed("文件操作还没结束，更新已下载好。请等操作完成后点击重试。")
+                return
             # apply_update 会等 helper 写出握手文件才返回；没跑起来就抛异常，程序留在原地
             updater.apply_update(
                 self._staging, updater.install_dir(), self._info,

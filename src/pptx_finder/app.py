@@ -1027,6 +1027,7 @@ def main() -> int:
 
     # 托盘
     tray = QSystemTrayIcon(icon, app)
+    win._tray_notice = tray.showMessage
     tray.setToolTip("PPT Doctor · PPT 查询助手")
     menu = QMenu()
     act_show = QAction("显示主窗口", app)

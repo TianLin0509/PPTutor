@@ -257,14 +257,38 @@ def test_slow_open_cancels_quit_without_abandoning_the_document(window, qtbot, m
     events = []
     monkeypatch.setattr(QApplication, "quit", lambda: events.append("quit"))
     monkeypatch.setattr(window, "_FILE_QUIT_WAIT_SEC", 0.01)
+    notices = []
+    window._to_tray_on_close = True
+    window._tray_notice = lambda title, msg: notices.append(msg)
+    window.hide()
     try:
         assert window._run_bg(lambda: release.wait(6), events.append, "open")
         window.force_quit()
+        window.force_quit()  # a second close request must preserve tray preference
         qtbot.waitUntil(lambda: not window._storage_quit_pending)
         assert "取消退出" in window.statusBar().currentMessage()
+        assert window._to_tray_on_close and any("取消退出" in msg for msg in notices)
         assert not window._closing and not events
     finally:
         release.set()
     qtbot.waitUntil(lambda: window._active_heavy_op is None)
     window.force_quit()
     assert events == [True, "quit"]
+
+
+def test_installer_handoff_waits_for_active_file_work(window, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from pptx_finder.ui import update_ui
+
+    invoked = []
+    chip = QPushButton(window)
+    controller = update_ui.UpdateController(chip, "", lambda: invoked.append("quit"), window)
+    monkeypatch.setattr(update_ui.updater, "apply_update", lambda *a, **k: invoked.append("apply"))
+    window._active_heavy_op = "open"
+    try:
+        controller._apply()
+        assert controller._state == "error" and controller._apply_failed
+        assert "文件操作" in controller._download_error
+        assert chip.isEnabled() and not invoked
+    finally:
+        window._active_heavy_op = None
