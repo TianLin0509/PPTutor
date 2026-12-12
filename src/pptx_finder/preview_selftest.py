@@ -125,18 +125,22 @@ def _close_opened_copy(deck: str, before: set[int]) -> None:
                 raise RuntimeError("测试窗口已经变化，保留当前窗口")
             pres.Saved = True
             win32gui.PostMessage(frame, win32con.WM_CLOSE, 0, 0)
-            deadline = time.monotonic() + 10
-            while win32gui.IsWindow(frame):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("测试窗口尚未关闭，已保留现场")
-                time.sleep(0.1)
-            return
-        raise RuntimeError("未定位到打开的测试副本，未关闭任何窗口")
+            # 释放自动化对象并结束窗口枚举，避免自检自己持有等待退出的 Office。
+            del app, pres, window
+            break
+        else:
+            raise RuntimeError("未定位到打开的测试副本，未关闭任何窗口")
     finally:
         try:
             pythoncom.CoUninitialize()
         except Exception:  # noqa: BLE001
             pass
+
+    deadline = time.monotonic() + 10
+    while win32gui.IsWindow(frame):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("测试窗口尚未关闭，已保留现场")
+        time.sleep(0.1)
 
 
 def _run(deck_src: str) -> dict:

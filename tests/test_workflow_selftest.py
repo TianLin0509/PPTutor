@@ -60,8 +60,9 @@ def test_selftest_closes_only_the_proven_test_frame(
     win = SimpleNamespace(Presentation=pres, Application=app)
     monkeypatch.setattr(actions, "_document_windows_with_frame", lambda path: [(11, win)])
     monkeypatch.setattr(actions, "_document_windows_via_accessibility", lambda path: [win])
+    com = []
     monkeypatch.setitem(sys.modules, "pythoncom", SimpleNamespace(
-        CoInitialize=lambda: None, CoUninitialize=lambda: None))
+        CoInitialize=lambda: com.append("active"), CoUninitialize=lambda: com.pop()))
     monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
         GetWindowThreadProcessId=lambda hwnd: (1, 42)))
     monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_CLOSE=16))
@@ -70,10 +71,15 @@ def test_selftest_closes_only_the_proven_test_frame(
         assert (hwnd, msg, wparam, lparam) == (11, 16, 0, 0)
         calls.append("frame")
 
+    def still_open(hwnd):
+        assert not com and hwnd == 11
+        return not calls
+
     monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
-        PostMessage=close, IsWindow=lambda hwnd: not calls))
+        PostMessage=close, IsWindow=still_open))
     preview_selftest._close_opened_copy(deck, before)
     assert calls == expected
+    assert not com
 
 
 def test_open_check_cannot_assume_unknown_processes_are_its_own(monkeypatch, tmp_path):
