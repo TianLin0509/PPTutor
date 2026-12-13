@@ -155,6 +155,20 @@ def _wait_for_cold_start(timeout_sec: float = 30.0) -> None:
         time.sleep(min(0.1, remaining))
 
 
+def _holder_pid(renderer, app, target: str) -> int | None:
+    """部分 Office 16 读不到 Application.HWND，改从测试副本的文档窗口核对。"""
+    pid = renderer._pid_for_app(app)
+    if pid or not target:
+        return pid
+    import win32process
+
+    from . import actions
+
+    for frame, _window in actions._document_windows_with_frame(target):
+        return win32process.GetWindowThreadProcessId(frame)[1]
+    return None
+
+
 def _render_with_holder(renderer, deck: Path, other: Path) -> list[dict]:
     """用真实窗口模拟另一份已打开的稿件，在返回前解除所有自动化连接。"""
     import pythoncom
@@ -168,17 +182,18 @@ def _render_with_holder(renderer, deck: Path, other: Path) -> list[dict]:
     try:
         app = win32com.client.DispatchEx("PowerPoint.Application")
         holder = app.Presentations.Open(str(other), False, False, True)
-        pid = renderer._pid_for_app(app)
+        target = actions._normalized_path(str(other))
+        pid = None
         try:
             time.sleep(2)
+            pid = _holder_pid(renderer, app, target)
             return _render_pages(renderer, str(deck), "borrowed")
         finally:
             renderer.shutdown()
             time.sleep(1)
-            target = actions._normalized_path(str(other))
             if not target or actions._normalized_path(holder.FullName) != target:
                 raise RuntimeError("借用测试稿的窗口已经变化，未关闭任何窗口")
-            own = bool(pid and renderer._pid_for_app(app) == pid)
+            own = bool(pid and _holder_pid(renderer, app, target) == pid)
             holder.Close()
             holder = None
             time.sleep(1)

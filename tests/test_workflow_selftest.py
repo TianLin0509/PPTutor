@@ -108,11 +108,11 @@ def test_selftest_reports_incomplete_cleanup_even_when_jump_succeeded(monkeypatc
     assert not outcome["ok"] and "window changed" in outcome["error"]
 
 
-@pytest.mark.parametrize("case", ["quitting", "another_deck", "pid_changed"])
+@pytest.mark.parametrize("case", ["quitting", "another_deck", "pid_changed", "hwnd_missing", "unknown"])
 def test_cold_jump_waits_for_visible_quitting_holder(monkeypatch, tmp_path, case):
     """PowerPoint may still have a visible frame after Quit() has returned."""
     import sys
-    from pptx_finder import renderer
+    from pptx_finder import actions, renderer
 
     events = []
     state = {"closing": False, "com": False}
@@ -123,7 +123,17 @@ def test_cold_jump_waits_for_visible_quitting_holder(monkeypatch, tmp_path, case
         sleep=lambda *_: None, monotonic=preview_selftest.time.monotonic))
     monkeypatch.setattr(renderer, "shutdown", lambda: None)
     ids = iter([17, 99 if case == "pid_changed" else 17])
-    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: next(ids))
+    def document_frames(target):
+        assert target == actions._normalized_path(str(held_path[0]))
+        if case != "unknown":
+            yield 53, SimpleNamespace(Presentation=SimpleNamespace(FullName=held_path[0]))
+
+    held_path = []
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: (
+        None if case in {"hwnd_missing", "unknown"} else next(ids)))
+    monkeypatch.setattr(actions, "_document_windows_with_frame", document_frames)
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda hwnd: (41, next(ids))))
     monkeypatch.setattr(preview_selftest, "_render_pages", lambda r, path, tag: events.append(tag) or [])
 
     def pids():
@@ -144,6 +154,7 @@ def test_cold_jump_waits_for_visible_quitting_holder(monkeypatch, tmp_path, case
         state["closing"] = True
 
     def held(path, *args):
+        held_path.append(path)
         return SimpleNamespace(FullName=path, Close=lambda: events.append("close"))
 
     app = SimpleNamespace(Presentations=SimpleNamespace(Open=held, Count=int(case == "another_deck")),
@@ -156,7 +167,7 @@ def test_cold_jump_waits_for_visible_quitting_holder(monkeypatch, tmp_path, case
     client = SimpleNamespace(DispatchEx=lambda _: app)
     monkeypatch.setitem(sys.modules, "win32com", SimpleNamespace(client=client))
     monkeypatch.setitem(sys.modules, "win32com.client", client)
-    if case != "quitting":
+    if case not in {"quitting", "hwnd_missing"}:
         preview_selftest._render_with_holder(renderer, deck, deck)
         assert events == ["borrowed", "close"]
         assert not state["com"]
