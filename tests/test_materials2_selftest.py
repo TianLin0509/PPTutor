@@ -143,7 +143,8 @@ def test_reopens_only_own_copy(tmp_path, monkeypatch, saved_type):
         return deck(saved_type if file == output else 1)
 
     session = SimpleNamespace(open=open_copy, new=lambda: deck(1), close=closed.append)
-    monkeypatch.setattr(ppt_transfer, "_copy_settled", lambda obj: None)
+    monkeypatch.setattr(ppt_transfer, "_copy_settled", lambda obj: 1)
+    monkeypatch.setattr(ppt_transfer, "_native_ready", lambda seq: True)
     monkeypatch.setattr(ppt_transfer, "flush_clipboard", lambda: None)
     monkeypatch.setattr(materials, "_save_deck", lambda pres, file: shutil.copyfile(path, file))
     if saved_type == 1:
@@ -223,3 +224,8 @@ def test_insert_timeout_is_reported(monkeypatch, tmp_path):
     assert smoke.run_materials2_selftest(["--materials2-selftest", str(report)]) == 1
     data = json.loads(report.read_bytes())
     assert not data["all_pass"] and "超时" in data["results"][0]["error"]
+
+
+def test_missing_uninstall_source_stops_before_powerpoint(tmp_path):
+    with pytest.raises(RuntimeError, match="uninstalled 插入源文件不存在"):
+        smoke._paste_and_read(None, tmp_path / "missing.pptx", 1, tmp_path / "uninstalled.pptx")
