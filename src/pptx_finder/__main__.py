@@ -46,6 +46,10 @@ if __name__ == "__main__":
         from pptx_finder.render_service import main as render_worker_main
         raise SystemExit(render_worker_main(sys.argv))
 
+    if "--materials2-selftest" in sys.argv:
+        from pptx_finder.materials2_selftest import run_materials2_selftest
+        raise SystemExit(run_materials2_selftest(sys.argv))
+
     # 图片转可编辑文字的无界面入口：
     #   `PPT-Doctor.exe --imgtext <图片> <输出.pptx>`
     # 既方便批量转换，也是打包后验证这条链路的唯一手段——GUI 里点不出退出码。

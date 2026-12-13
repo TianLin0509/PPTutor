@@ -26,7 +26,7 @@ class _Center:
         self.started = []
 
     def snapshot(self, key):
-        return dict(self.state)
+        return dict(self.state) if key == "materials" else {"phase": "idle", "status": {}}
 
     def busy(self, key):
         return self.state["phase"] in ("checking", "downloading", "installing")

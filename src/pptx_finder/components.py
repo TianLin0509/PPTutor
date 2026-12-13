@@ -31,7 +31,9 @@ OCR = ComponentInfo("ocr", "文字识别组件", "图片转可编辑文字、截
 FORMULA = ComponentInfo("formula", "公式识别组件", "截图识别公式（LaTeX / Word 公式）", 436)
 MATERIALS = ComponentInfo("materials", "团队素材包", "完整团队素材库：常用形状、箭头、图标、整页模板（主包已内置精选）", 5,
                           note="下载后直接可用，不需要 PowerPoint", in_full=False)
-ALL = (OCR, FORMULA, MATERIALS)
+MATERIALS2 = ComponentInfo("materials2", "团队素材库·第二期（可选）", "按综合分排序的精选形状", 1,
+                           note="不装不影响现有素材", in_full=False)
+ALL = (OCR, FORMULA, MATERIALS, MATERIALS2)
 BY_KEY = {c.key: c for c in ALL}
 
 
@@ -60,8 +62,8 @@ def _materials():
 def is_installed(key: str) -> bool:
     info(key)
     try:
-        if key == "materials":
-            return _materials().is_installed()
+        if key in ("materials", "materials2"):
+            return _materials().is_installed(kind=key)
         return bool(_ocr().is_installed() if key == "ocr" else _formula().is_installed())
     except Exception:  # noqa: BLE001 探测失败按未安装处理，界面给下载入口
         return False
@@ -70,7 +72,7 @@ def is_installed(key: str) -> bool:
 def bundled(key: str) -> bool:
     """组件是否随安装包内置（文字识别版 / 完整版）。内置的不需要联网下载。"""
     info(key)
-    if key == "materials":
+    if key in ("materials", "materials2"):
         return False
     try:
         return (_ocr().bundled_component_dir() if key == "ocr" else _formula().bundled_dir()) is not None
@@ -83,8 +85,8 @@ def installed_version(key: str) -> str:
     try:
         if key == "ocr":
             return _ocr().installed_version()
-        if key == "materials":
-            return _materials().installed_version()
+        if key in ("materials", "materials2"):
+            return _materials().installed_version(kind=key)
         return _formula().installed_version()
     except Exception:  # noqa: BLE001
         return ""
@@ -106,8 +108,8 @@ def _dir_size(root: Path) -> int:
 def installed_dir(key: str) -> Path:
     """本机解压后的组件目录（卸载删的就是它）。"""
     info(key)
-    if key == "materials":
-        return _materials().component_dir()
+    if key in ("materials", "materials2"):
+        return _materials().component_dir(kind=key)
     return _ocr().component_dir() if key == "ocr" else _formula().component_dir()
 
 
@@ -117,16 +119,16 @@ def disk_bytes(key: str) -> int:
     if key == "ocr":
         ocr = _ocr()
         return _dir_size(ocr.component_dir()) + _dir_size(ocr.component_dir().with_name("ocr-bundled"))
-    if key == "materials":
-        return _materials().disk_bytes()
+    if key in ("materials", "materials2"):
+        return _materials().disk_bytes(kind=key)
     return _dir_size(_formula().component_dir())
 
 
 def fetch_manifest(key: str) -> dict:
     """各源都问一遍清单，返回带 `_bases`（可用源）与 `_checks`（各源结果）的清单。"""
     info(key)
-    if key == "materials":
-        return _materials().fetch_manifest()
+    if key in ("materials", "materials2"):
+        return _materials().fetch_manifest(kind=key)
     return _ocr().fetch_component_manifest(timeout=15) if key == "ocr" else _formula().fetch_manifest()
 
 
@@ -134,7 +136,7 @@ def source_names(key: str) -> list[str]:
     from .netfetch import source_name
     info(key)
     sources = {"ocr": lambda: _ocr().component_sources(), "formula": lambda: _formula().sources(),
-               "materials": lambda: _materials().sources()}[key]()
+               "materials": lambda: _materials().sources(), "materials2": lambda: _materials().sources(key)}[key]()
     return [source_name(label) for label, _base in sources]
 
 
@@ -145,8 +147,8 @@ def install(key: str, manifest: dict | None, *, status=None, cancel=None) -> str
     或 {"attempts": [...]}（各源结果）。cancel：threading.Event，置位即取消，抛 InterruptedError。
     """
     info(key)
-    if key == "materials":
-        return _materials().install(manifest, status=status, cancel=cancel)
+    if key in ("materials", "materials2"):
+        return _materials().install(manifest, kind=key, status=status, cancel=cancel)
     if key == "ocr":
         # 识别会话常驻一个子进程（空闲 45 秒才退出）；它占着旧组件目录时 Windows 不让换目录
         from .ocr_session import session
@@ -193,8 +195,8 @@ def uninstall(key: str) -> int:
     这样要么整个挪走、要么原样不动，不会删一半留下坏组件。
     """
     info(key)
-    if key == "materials":
-        return _materials().uninstall()
+    if key in ("materials", "materials2"):
+        return _materials().uninstall(kind=key)
     if key == "ocr":
         from .ocr_session import session
         session.close()

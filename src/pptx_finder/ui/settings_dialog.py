@@ -1448,6 +1448,8 @@ class SettingsDialog(QDialog):
         # 素材包内容会单独更新：已装的顺带问一次有没有新版（每次运行只问一次）
         if components.is_installed("materials"):
             component_center().check_latest("materials")
+        if components.is_installed("materials2"):
+            component_center().check_latest("materials2")
         return page
 
     def _on_component_state(self, key: str) -> None:
@@ -1563,6 +1565,8 @@ class SettingsDialog(QDialog):
                           f"删除本机的{comp.name}" + (f"，释放约 {_format_size_text(size)}" if size else "")
                           + f"？\n之后再用{comp.purpose}时需要重新下载" + tail,
                           QMessageBox.NoButton, self)
+        if key == "materials2":
+            box.setText("卸载第二期素材？第一期素材和收藏不受影响。")
         ok_btn = box.addButton("卸载", QMessageBox.DestructiveRole)
         back_btn = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(back_btn)
