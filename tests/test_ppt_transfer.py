@@ -6,12 +6,14 @@ import pytest
 from pptx_finder import ppt_transfer as transfer
 
 _REAL_SETTLE = transfer._copy_settled
+_REAL_READY = transfer._native_ready
 
 
 @pytest.fixture(autouse=True)
 def _instant_copy(monkeypatch):
     """COM 替身的 Copy 不碰真剪贴板：跳过「等剪贴板稳定」，否则每条测试空等超时。"""
-    monkeypatch.setattr(transfer, "_copy_settled", lambda obj, **kw: obj.Copy())
+    monkeypatch.setattr(transfer, "_copy_settled", lambda obj, **kw: obj.Copy() or 1)
+    monkeypatch.setattr(transfer, "_native_ready", lambda seq: True)
 
 
 def app_with_decks(monkeypatch, decks):
@@ -125,7 +127,7 @@ class _Shapes:
 def _material_world(monkeypatch, tmp_path, *, windows=1, readonly=False, view_slide=True, selection=False,
                     source_pages=3, source_shapes=2):
     pasted = []
-    target_slide = SimpleNamespace(SlideIndex=5, Shapes=SimpleNamespace(
+    target_slide = SimpleNamespace(SlideIndex=5, Shapes=SimpleNamespace(Count=0,
         Paste=lambda: pasted.append(1) or SimpleNamespace(Count=2, Left=10.0, Top=10.0, Width=50.0,
                                                           Height=20.0, IncrementLeft=lambda d: None,
                                                           IncrementTop=lambda d: None)))
@@ -446,3 +448,50 @@ def test_copy_waits_until_clipboard_holds_native_format(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     _REAL_SETTLE(SimpleNamespace(Copy=lambda: copied.append(1)), timeout=5)
     assert copied == [1] and state["ticks"] >= 4
+
+
+@pytest.mark.parametrize("mode", ["timeout", "empty", "changed", "rejected", "unknown", "other", "partial", "retry"])
+def test_material_clipboard_guard(monkeypatch, mode):
+    import win32clipboard as cb
+    import time
+
+    calls = []
+    shapes = SimpleNamespace(Count=0)
+    slide = SimpleNamespace(Shapes=shapes)
+    error = RuntimeError("Shapes.Paste")
+    if mode != "unknown":
+        error.excepinfo = (0, "PowerPoint", "Clipboard", None, 0, -2147188160)
+
+    if mode == "other":
+        error.excepinfo = (0, "PowerPoint", "Invalid slide", None, 0, -2147188160)
+
+    def paste():
+        calls.append("paste")
+        if mode == "partial":
+            shapes.Count += 1
+        if mode == "retry" and calls.count("paste") == 2:
+            return "ok"
+        raise error
+
+    shapes.Paste = paste
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(transfer, "_copy_settled",
+                        lambda obj: calls.append("copy") or (None if mode == "timeout" else 7))
+    monkeypatch.setattr(transfer, "flush_clipboard", lambda: pytest.fail("不要强制触发延迟渲染"))
+    monkeypatch.setattr(transfer, "_native_ready", _REAL_READY)
+    monkeypatch.setattr(cb, "RegisterClipboardFormat", lambda name: 123)
+    monkeypatch.setattr(cb, "IsClipboardFormatAvailable", lambda fmt: mode != "empty")
+    monkeypatch.setattr(cb, "GetClipboardSequenceNumber", lambda: 8 if mode == "changed" else 7)
+    if mode == "retry":
+        assert transfer._paste_material(None, slide) == "ok"
+        assert calls == ["copy", "paste"] * 2
+    elif mode in ("partial", "unknown", "other"):
+        with pytest.raises(RuntimeError, match="Shapes.Paste"):
+            transfer._paste_material(None, slide)
+        assert calls == ["copy", "paste"]
+    else:
+        with pytest.raises(transfer.MaterialTransferError) as exc:
+            transfer._paste_material(None, slide)
+        assert exc.value.code == "clipboard_busy"
+        assert calls.count("copy") == 3
+        assert calls.count("paste") == (3 if mode == "rejected" else 0)

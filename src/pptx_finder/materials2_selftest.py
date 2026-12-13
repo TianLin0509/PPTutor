@@ -97,6 +97,7 @@ def _wait_owned_exit(pid):
 
 
 def _insert(path, page, output):
+    _require(Path(path).is_file(), f"{output.stem} 插入源文件不存在")
     from . import ppt_transfer, renderer
 
     def work():
@@ -133,9 +134,7 @@ def _paste_and_read(session, path, page, output):
             shapes = transfer._material_shapes(source, page)
             count = int(shapes.Count)
             expected = [int(shapes.Item(i).Type) for i in range(1, count + 1)]
-            transfer._copy_settled(shapes.Range())
-            transfer.flush_clipboard()
-            pasted = slide.Shapes.Paste()
+            pasted = transfer._paste_material(shapes.Range(), slide)
             transfer._keep_on_slide(target, pasted)
             _require(int(pasted.Count) == count == int(slide.Shapes.Count), "插入形状数和素材不符")
             materials._save_deck(target, output)
@@ -252,7 +251,9 @@ def _exercise(root, scenario):
             _require(not components.is_installed(_SECOND) and tab.phase2_btn.isEnabled()
                      and tab.phase2_btn.text() == "获取第二期（可选）"
                      and not any(e.source == "phase2" for e in tab._view), "入口未恢复未安装状态")
+            row["stage"] = "first_after_uninstall"
             _require(_first(tab, root, "uninstalled") == before, "卸载后第一期不可用")
+            row["stage"] = "favorite_after_uninstall"
             mine = [e for e in tab._view if e.source == "mine" and e.item == favorite]
             _require(len(mine) == 1, "卸载后收藏丢失")
             types = _insert(*tab._target(mine[0]), root / "favorite.pptx")

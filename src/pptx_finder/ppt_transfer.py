@@ -1,6 +1,6 @@
 """Explicit PowerPoint transfers. Own only temporary presentations, never user decks.
 
-All COM objects stay in one apartment. No retry of a mutating paste/insert: an
+All COM objects stay in one apartment. Only retry an explicitly rejected paste: an
 uncertain result must be reported, never duplicated by retrying the operation.
 """
 from __future__ import annotations
@@ -383,7 +383,7 @@ def _copy_settled(obj, timeout: float = 10.0, fmt_name: str | None = "Art::GVML 
         seq = win32clipboard.GetClipboardSequenceNumber()
         if seq != before and (not fmt or win32clipboard.IsClipboardFormatAvailable(fmt)):
             if seq == last:
-                return
+                return seq
             last = seq
         time.sleep(0.1)
     log.warning("clipboard did not settle within %.0fs after PowerPoint Copy", timeout)
@@ -587,6 +587,52 @@ def _active_target(apps):
     return app, pres, slide
 
 
+def _native_ready(sequence):
+    import win32clipboard as cb
+
+    fmt = cb.RegisterClipboardFormat("Art::GVML ClipFormat")
+    return (bool(sequence) and cb.IsClipboardFormatAvailable(fmt)
+            and cb.GetClipboardSequenceNumber() == sequence)
+
+
+def _paste_material(source_range, slide, app=None):
+    """仅在尚未粘贴或明确拒绝且目标未变时重新复制，结果不明时绝不重放。"""
+    import time
+
+    initial = int(slide.Shapes.Count)
+    undo_started = False
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.15 * attempt)
+        sequence = _copy_settled(source_range)
+        # 源稿在 Paste 返回前始终打开。无需像单独复制后关闭源稿那样强制读取
+        # OLE 格式，否则延迟渲染本身可能改变序号，导致误判为外部改写。
+        if not sequence or not _native_ready(sequence):
+            log.warning("material copy %d: native clipboard unavailable or changed", attempt + 1)
+            continue
+        if int(slide.Shapes.Count) != initial:
+            raise MaterialTransferError("busy")
+        if app is not None and not undo_started:
+            app.StartNewUndoEntry()
+            undo_started = True
+        if not _native_ready(sequence):
+            log.warning("material copy %d: clipboard changed before paste", attempt + 1)
+            continue
+        try:
+            return slide.Shapes.Paste()
+        except Exception as exc:
+            # PowerPoint 的空剪贴板错误在 COM 异常的 excepinfo 中，外层 HRESULT 不够具体。
+            info = getattr(exc, "excepinfo", None)
+            if (not isinstance(info, tuple) or len(info) != 6 or info[-1] != -2147188160
+                    or not any(word in str(info[2]).lower() for word in ("clipboard", "剪贴板"))
+                    or int(slide.Shapes.Count) != initial):
+                raise
+            log.warning("material paste %d: clipboard rejected, no shapes added", attempt + 1)
+            if attempt == 2:
+                raise MaterialTransferError("clipboard_busy") from exc
+    raise MaterialTransferError("clipboard_busy")
+
+
 def insert_material(pack_path: str | Path, slide_index: int) -> dict:
     """把素材包第 slide_index 页的形状贴到当前活动文稿的当前页。
 
@@ -610,10 +656,7 @@ def insert_material(pack_path: str | Path, slide_index: int) -> dict:
             with _source_snapshot(pack_path) as snapshot, temporary_presentations() as session:
                 app, pres, slide = _active_target(_find_apps())
                 source = session.open(snapshot)
-                _copy_settled(_material_shapes(source, slide_index).Range())
-                flush_clipboard()
-                app.StartNewUndoEntry()
-                pasted = slide.Shapes.Paste()
+                pasted = _paste_material(_material_shapes(source, slide_index).Range(), slide, app)
                 _keep_on_slide(pres, pasted)
                 return {"presentation": str(pres.Name), "slide": int(slide.SlideIndex),
                         "shapes": int(pasted.Count)}
