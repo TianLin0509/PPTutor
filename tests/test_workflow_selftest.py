@@ -108,6 +108,96 @@ def test_selftest_reports_incomplete_cleanup_even_when_jump_succeeded(monkeypatc
     assert not outcome["ok"] and "window changed" in outcome["error"]
 
 
+@pytest.mark.parametrize("case", ["quitting", "another_deck", "pid_changed", "hwnd_missing", "unknown"])
+def test_cold_jump_waits_for_visible_quitting_holder(monkeypatch, tmp_path, case):
+    """PowerPoint may still have a visible frame after Quit() has returned."""
+    import sys
+    from pptx_finder import actions, renderer
+
+    events = []
+    state = {"closing": False, "com": False}
+    deck = tmp_path / "deck.pptx"
+    deck.write_bytes(b"fake")
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(preview_selftest, "time", SimpleNamespace(
+        sleep=lambda *_: None, monotonic=preview_selftest.time.monotonic))
+    monkeypatch.setattr(renderer, "shutdown", lambda: None)
+    ids = iter([17, 99 if case == "pid_changed" else 17])
+    def document_frames(target):
+        assert target == actions._normalized_path(str(held_path[0]))
+        if case != "unknown":
+            yield 53, SimpleNamespace(Presentation=SimpleNamespace(FullName=held_path[0]))
+
+    held_path = []
+    monkeypatch.setattr(renderer, "_pid_for_app", lambda app: (
+        None if case in {"hwnd_missing", "unknown"} else next(ids)))
+    monkeypatch.setattr(actions, "_document_windows_with_frame", document_frames)
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda hwnd: (41, next(ids))))
+    monkeypatch.setattr(preview_selftest, "_render_pages", lambda r, path, tag: events.append(tag) or [])
+
+    def pids():
+        if state["closing"]:
+            assert not state["com"]
+            events.append("still visible")
+            state["closing"] = False
+            return {17}
+        return set()
+
+    def check(*args):
+        events.append("open")
+        assert not state["closing"] and not state["com"]
+        return {"ok": True}
+
+    def quit_app():
+        events.append("quit")
+        state["closing"] = True
+
+    def held(path, *args):
+        held_path.append(path)
+        return SimpleNamespace(FullName=path, Close=lambda: events.append("close"))
+
+    app = SimpleNamespace(Presentations=SimpleNamespace(Open=held, Count=int(case == "another_deck")),
+                          ProtectedViewWindows=SimpleNamespace(Count=0),
+                          Windows=SimpleNamespace(Count=0), Quit=quit_app)
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", pids)
+    monkeypatch.setattr(preview_selftest, "_open_at_page_check", check)
+    monkeypatch.setitem(sys.modules, "pythoncom", SimpleNamespace(
+        CoInitialize=lambda: state.update(com=True), CoUninitialize=lambda: state.update(com=False)))
+    client = SimpleNamespace(DispatchEx=lambda _: app)
+    monkeypatch.setitem(sys.modules, "win32com", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "win32com.client", client)
+    if case not in {"quitting", "hwnd_missing"}:
+        preview_selftest._render_with_holder(renderer, deck, deck)
+        assert events == ["borrowed", "close"]
+        assert not state["com"]
+        return
+    assert preview_selftest._run(str(deck))["all_pass"]
+    assert events == ["cold", "borrowed", "close", "quit", "still visible", "open"]
+
+
+def test_cold_start_never_continues_with_a_lingering_frame(monkeypatch):
+    monkeypatch.setattr(preview_selftest, "_powerpoint_running", lambda: True)
+    with pytest.raises(TimeoutError):
+        preview_selftest._wait_for_cold_start(timeout_sec=0)
+
+
+def test_failed_jump_keeps_original_cause_alongside_cleanup_error(monkeypatch, tmp_path):
+    from pptx_finder import actions
+
+    renderer = SimpleNamespace(shutdown=lambda: None, _powerpoint_process_ids=lambda: set(),
+                               wait_for_external_open_ready=lambda **kwargs: True)
+    monkeypatch.setattr(actions, "open_at_page", lambda *a: (True, False))
+
+    def cannot_close(*args):
+        raise RuntimeError("window changed")
+
+    monkeypatch.setattr(preview_selftest, "_close_opened_copy", cannot_close)
+    outcome = preview_selftest._open_at_page_check(renderer, str(tmp_path / "deck-open.pptx"))
+    assert not outcome["ok"]
+    assert "jumped=False" in outcome["error"] and "window changed" in outcome["error"]
+
+
 def test_stress_requires_every_requested_deck_state_and_round(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
     import green_preview_stress as stress
