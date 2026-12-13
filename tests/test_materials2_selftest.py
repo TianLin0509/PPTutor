@@ -7,8 +7,8 @@ import shutil
 import sys
 import urllib.request
 import zipfile
-from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -51,10 +51,10 @@ def test_hidden_workflow(monkeypatch, tmp_path, qapp):
     user = tmp_path / "user"
     user.mkdir()
     monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(user))
-    monkeypatch.setattr(team, "_started", False)
-    monkeypatch.setattr(team, "_started2", False)
+    monkeypatch.setenv("PPTX_FINDER_UPDATE_EXTERNAL", "1")
+    monkeypatch.setattr(team, "_started", True)
+    monkeypatch.setattr(team, "_started2", True)
     monkeypatch.setattr(smoke, "_FIRST_COUNT", 3)
-    monkeypatch.setattr(netfetch, "_BUF", 1024)
     requests = []
     inserts = []
     roots = []
@@ -68,7 +68,7 @@ def test_hidden_workflow(monkeypatch, tmp_path, qapp):
         requests.append(url)
         return io.BytesIO(packs[url][1])
 
-    def insert(session, path, page, output):
+    def insert(path, page, output):
         assert config.data_dir() in path.parents and output.parent == config.data_dir()
         inserts.append((output.stem, page))
         shutil.copyfile(path, output)
@@ -77,7 +77,6 @@ def test_hidden_workflow(monkeypatch, tmp_path, qapp):
     monkeypatch.setattr(imgtext_ocr, "_open_manifest", manifest)
     monkeypatch.setattr(imgtext_ocr, "archive_url", lambda base, version, name: base)
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(ppt_transfer, "temporary_presentations", nullcontext)
     monkeypatch.setattr(smoke, "_insert", insert)
     original = netfetch.download_file
     index = openx_source.INDEX
@@ -87,6 +86,7 @@ def test_hidden_workflow(monkeypatch, tmp_path, qapp):
     assert inserts == [("before", 1), ("second", 2), ("after", 1),
                        ("uninstalled", 1), ("favorite", 1)]
     assert netfetch.download_file is original and openx_source.INDEX is index
+    assert team._started and team._started2
     assert config.data_dir() == user and not list(user.iterdir())
     assert roots and all(not root.exists() for root in roots)
     results = report["results"]
@@ -109,14 +109,12 @@ def test_failure_report(monkeypatch, tmp_path, qapp):
 
 def test_fault_is_scoped_to_selftest(monkeypatch, tmp_path):
     payload = b"x" * 2048
-    monkeypatch.setattr(netfetch, "_BUF", 512)
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(payload))
     target = tmp_path / "bundle"
 
     def download():
         return netfetch.download_file("fixture", target, expect_size=len(payload),
-                                      expect_sha256=hashlib.sha256(payload).hexdigest(),
-                                      on_bytes=lambda n: None)
+                                      expect_sha256=hashlib.sha256(payload).hexdigest())
 
     with smoke._disconnect_halfway():
         with pytest.raises(ConnectionResetError):
@@ -149,9 +147,79 @@ def test_reopens_only_own_copy(tmp_path, monkeypatch, saved_type):
     monkeypatch.setattr(ppt_transfer, "flush_clipboard", lambda: None)
     monkeypatch.setattr(materials, "_save_deck", lambda pres, file: shutil.copyfile(path, file))
     if saved_type == 1:
-        assert smoke._insert(session, path, 1, output) == [1]
-        assert len(closed) == 3
+        assert smoke._paste_and_read(session, path, 1, output) == [1]
     else:
         with pytest.raises(RuntimeError, match="形状类型"):
-            smoke._insert(session, path, 1, output)
+            smoke._paste_and_read(session, path, 1, output)
+    assert len(closed) == 3
     assert opened == [tmp_path / "trial-source.pptx", output]
+
+
+def test_normal_launch_does_not_import_selftest(monkeypatch):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        assert "materials2_selftest" not in name
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    monkeypatch.setitem(sys.modules, "pptx_finder.app", SimpleNamespace(main=lambda: 0))
+    monkeypatch.setattr(sys, "argv", ["PPT-Doctor.exe"])
+    with pytest.raises(SystemExit) as result:
+        runpy.run_module("pptx_finder.__main__", run_name="__main__")
+    assert result.value.code == 0
+
+
+def test_borrowed_session_leaves_existing_decks_alone(monkeypatch, tmp_path):
+    from pptx_finder import renderer
+
+    app, existing = Mock(), Mock()
+    app.Presentations.Count = 1
+    app.Presentations.Item.return_value = existing
+    monkeypatch.setitem(sys.modules, "pythoncom", Mock())
+    monkeypatch.setattr(ppt_transfer, "_find_app", lambda: app)
+    monkeypatch.setattr(renderer, "_request_owned_powerpoint_exit", Mock())
+    monkeypatch.setattr(smoke, "_wait_owned_exit", Mock())
+    monkeypatch.setattr(smoke, "_paste_and_read", lambda session, *a: [1])
+    assert smoke._insert(tmp_path / "pack.pptx", 1, tmp_path / "out.pptx") == [1]
+    assert not existing.mock_calls and not app.mock_calls
+    renderer._request_owned_powerpoint_exit.assert_not_called()
+    smoke._wait_owned_exit.assert_not_called()
+
+
+def test_cleanup_timeout(monkeypatch):
+    from pptx_finder import renderer
+
+    worker = Mock()
+    worker.is_alive.return_value = True
+    center, tab = Mock(), Mock()
+    center._threads = {"materials2": worker}
+    with pytest.raises(RuntimeError, match="下载线程收尾超时"):
+        smoke._stop(center, tab)
+    worker.join.assert_called_once_with(timeout=10)
+    tab.shutdown.assert_called_once()
+
+    monkeypatch.setattr(renderer, "_powerpoint_process_ids", lambda: {42, 43})
+    clock = iter([0, 11])
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(RuntimeError, match="未退出"):
+        smoke._wait_owned_exit(42)
+
+
+def test_insert_timeout_is_reported(monkeypatch, tmp_path):
+    def timeout(fn, *, timeout):
+        assert timeout == 90
+        raise ppt_transfer.MaterialTransferError("timeout")
+
+    def exercise(root, scenario):
+        with scenario("first_before"):
+            smoke._insert(root / "source.pptx", 1, root / "target.pptx")
+
+    monkeypatch.setattr(ppt_transfer, "call_with_timeout", timeout)
+    monkeypatch.setattr(smoke, "_exercise", exercise)
+    report = tmp_path / "timeout.json"
+    assert smoke.run_materials2_selftest(["--materials2-selftest", str(report)]) == 1
+    data = json.loads(report.read_bytes())
+    assert not data["all_pass"] and "超时" in data["results"][0]["error"]
