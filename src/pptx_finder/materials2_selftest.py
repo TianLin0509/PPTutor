@@ -97,6 +97,7 @@ def _wait_owned_exit(pid):
 
 
 def _insert(path, page, output):
+    _require(Path(path).is_file(), f"{output.stem} 插入源文件不存在")
     from . import ppt_transfer, renderer
 
     def work():
@@ -122,7 +123,6 @@ def _paste_and_read(session, path, page, output):
     """不选择活动窗口。只向本次创建的隐藏空白页粘贴，保存、关闭、重开后核实。"""
     from . import materials, ppt_transfer as transfer
 
-    _require(Path(path).is_file(), f"{output.stem} 插入源文件不存在")
     snapshot = output.with_name(output.stem + "-source.pptx")
     shutil.copyfile(path, snapshot)
     materials.validate_pptx(snapshot)

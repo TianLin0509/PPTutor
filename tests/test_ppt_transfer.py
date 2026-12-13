@@ -450,7 +450,7 @@ def test_copy_waits_until_clipboard_holds_native_format(monkeypatch):
     assert copied == [1] and state["ticks"] >= 4
 
 
-@pytest.mark.parametrize("mode", ["timeout", "empty", "changed", "rejected", "unknown", "partial", "retry"])
+@pytest.mark.parametrize("mode", ["timeout", "empty", "changed", "rejected", "unknown", "other", "partial", "retry"])
 def test_material_clipboard_guard(monkeypatch, mode):
     import win32clipboard as cb
     import time
@@ -461,6 +461,9 @@ def test_material_clipboard_guard(monkeypatch, mode):
     error = RuntimeError("Shapes.Paste")
     if mode != "unknown":
         error.excepinfo = (0, "PowerPoint", "Clipboard", None, 0, -2147188160)
+
+    if mode == "other":
+        error.excepinfo = (0, "PowerPoint", "Invalid slide", None, 0, -2147188160)
 
     def paste():
         calls.append("paste")
@@ -474,7 +477,7 @@ def test_material_clipboard_guard(monkeypatch, mode):
     monkeypatch.setattr(time, "sleep", lambda _: None)
     monkeypatch.setattr(transfer, "_copy_settled",
                         lambda obj: calls.append("copy") or (None if mode == "timeout" else 7))
-    monkeypatch.setattr(transfer, "flush_clipboard", lambda: None)
+    monkeypatch.setattr(transfer, "flush_clipboard", lambda: pytest.fail("不要强制触发延迟渲染"))
     monkeypatch.setattr(transfer, "_native_ready", _REAL_READY)
     monkeypatch.setattr(cb, "RegisterClipboardFormat", lambda name: 123)
     monkeypatch.setattr(cb, "IsClipboardFormatAvailable", lambda fmt: mode != "empty")
@@ -482,7 +485,7 @@ def test_material_clipboard_guard(monkeypatch, mode):
     if mode == "retry":
         assert transfer._paste_material(None, slide) == "ok"
         assert calls == ["copy", "paste"] * 2
-    elif mode in ("partial", "unknown"):
+    elif mode in ("partial", "unknown", "other"):
         with pytest.raises(RuntimeError, match="Shapes.Paste"):
             transfer._paste_material(None, slide)
         assert calls == ["copy", "paste"]
