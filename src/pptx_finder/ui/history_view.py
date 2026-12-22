@@ -706,7 +706,7 @@ class HistoryPage(QWidget):
         self._dirty = False
         self._token += 1
         token, mgr = self._token, self._mgr
-        self._run(mgr.recent_history, lambda docs: self._loaded(token, docs), "history-docs")
+        self._run(lambda: mgr.recent_history(), lambda docs: self._loaded(token, docs), "history-docs")
 
     def note_saved(self, path: str) -> None:
         """刚留了一版：正看着就刷新，没在看就等下次进来。"""

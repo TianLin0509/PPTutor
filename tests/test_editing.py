@@ -161,6 +161,7 @@ def test_starting_the_service_neither_scans_nor_counts(manager, monkeypatch):
     from pptx_finder.versioning import capacity
     monkeypatch.setattr(capacity, "usage", lambda *a, **k: pytest.fail("启动时盘点了版本库"))
     monkeypatch.setattr(os, "scandir", lambda *a, **k: pytest.fail("启动时扫描了目录"))
+    monkeypatch.setattr("pptx_finder.actions.open_document_paths", lambda: [])
     manager.start(watch=False)
     names = {t.name for t in threading.enumerate()}
     assert "PptDoctor-VersionReconcile" not in names
@@ -180,7 +181,9 @@ def test_history_marks_what_is_on_disk_now(manager, tmp_path):
     ids = edited(manager, path, "一", "二")
     state = manager.history(str(path))
     assert state["current_id"] == ids[0] and state["exists"]
-    os.utime(path, (time.time() + 60,) * 2)
+    os.utime(path, (time.time() + 60,) * 2)          # 只动了时间，内容没变
+    assert manager.history(str(path))["current_id"] == ids[0]
+    deck(path, "没留过版的改动")
     assert manager.history(str(path))["current_id"] == ""
     path.unlink()
     assert manager.history(str(path)) | {"versions": []} == {"versions": [], "exists": False, "current_id": ""}
@@ -302,3 +305,88 @@ def test_preview_flips_pages_from_one_rebuilt_deck(manager, tmp_path, monkeypatc
     assert os.path.exists(held) and os.path.dirname(held) == str(vault.vault_dir() / "_tmp")
     manager.release_previews()
     assert not os.path.exists(held)
+
+
+def test_undo_point_survives_the_whole_file_cap(manager, tmp_path, monkeypatch):
+    """加密稿满 10 版后恢复旧版：刚留的「换之前」那版离得最近，也绝不能被挤掉。"""
+    from pptx_finder.versioning import manager as module
+    monkeypatch.setattr(module.actions, "document_in_use", lambda _p: False)
+    monkeypatch.setattr(module.actions, "release_document", lambda _p, save: {"state": "not_open", "page": 1})
+    path = tmp_path / "加密.pptx"
+    for i in range(module.WHOLE_FILE_KEEP + 1):
+        path.write_bytes(b"\xd0\xcf\x11\xe0" + os.urandom(3000 + i))
+        manager.snapshot_now(str(path))
+    latest = b"\xd0\xcf\x11\xe0" + os.urandom(5000)
+    path.write_bytes(latest)
+    oldest = manager.list_versions_details(str(path))[-1]["version_id"]
+    result = manager.switch_to(str(path), oldest)
+    assert result["ok"] and path.read_bytes() != latest
+    assert manager.switch_to(str(path), result["undo"])["ok"]
+    assert path.read_bytes() == latest
+
+
+def test_same_size_but_different_content_is_never_treated_as_duplicate(manager, tmp_path):
+    path = tmp_path / "同名同大小.pptx"
+    path.write_bytes(b"\xd0\xcf\x11\xe0" + b"a" * 4000)
+    only = manager.snapshot_now(str(path))
+    path.write_bytes(b"\xd0\xcf\x11\xe0" + b"b" * 4000)
+    os.utime(path, (1_700_000_000,) * 2)                      # 同步盘换进来的，时间还更早
+    assert manager.cleanup_unedited()["docs"] == 0
+    from pptx_finder import config
+    config.set_vault_max_mb(1)
+    manager._drop_duplicates_over_limit()
+    assert manager.get_version(only)
+    assert manager.history(str(path))["current_id"] == ""     # 也不能标成「现在」
+    opened(path)
+    manager.document_opened(str(path))                        # 打开时发现内容不同，先留一版
+    assert len(manager.list_versions_details(str(path))) == 2
+
+
+def test_reopening_within_minutes_starts_a_new_session(manager, tmp_path):
+    path = deck(tmp_path / "连开.pptx", "一")
+    lock = opened(path)
+    manager.document_opened(path)
+    os.unlink(lock)
+    deck(tmp_path / "连开.pptx", "同步盘换来的新内容")
+    (tmp_path / "占位").write_bytes(b"1")                      # 避免新标记复用同一个文件编号
+    opened(path)
+    manager.document_opened(path)
+    expected = vault.file_hash(path)
+    deck(tmp_path / "连开.pptx", "改后")
+    manager.document_saved(path)
+    first = manager.list_versions_details(path)[-1]
+    assert manager.get_version(first["version_id"])["content_hash"] == expected
+
+
+def test_renaming_an_open_deck_keeps_its_original(manager, tmp_path):
+    path = deck(tmp_path / "旧名.pptx", "原样")
+    opened(path)
+    manager.document_opened(path)
+    renamed = str(tmp_path / "新名.pptx")
+    os.rename(path, renamed)
+    manager.move_path(path, renamed)
+    deck(renamed, "改后")
+    assert manager.document_saved(renamed)
+    assert summaries(manager, renamed)[-1] == "打开时的样子"
+
+
+def test_decks_already_open_at_startup_are_adopted(manager, tmp_path, monkeypatch):
+    from pptx_finder.versioning import manager as module
+    path = deck(tmp_path / "早就开着.pptx", "原样")
+    opened(path)
+    monkeypatch.setattr(module.actions, "open_document_paths", lambda: [path])
+    monkeypatch.setattr(manager, "_watcher_policy_allows", lambda _p: True)
+    manager._adopt_open_documents()
+    deck(path, "改后")
+    manager.document_saved(path)
+    assert len(manager.list_versions_details(path)) == 2
+
+
+def test_two_same_named_decks_get_separate_view_copies(manager, tmp_path):
+    copies = []
+    for i in range(2):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        vid = edited(manager, folder / "汇报.pptx", f"内容 {i}")[0]
+        copies.append(manager.open_copy(str(folder / "汇报.pptx"), vid))
+    assert copies[0] != copies[1] and vault.file_hash(copies[0]) != vault.file_hash(copies[1])

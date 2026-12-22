@@ -86,6 +86,7 @@ def exercise(src: Path, sandbox: Path, *, idle_seconds: float = 15.0) -> dict:
         return list((vault.vault_dir() / "_tmp").glob(".pptdoctor-snapshot-open-*.pptx"))
 
     try:
+        need(not watcher._handler.skip_path(str(deck)), f"冒烟稿所在目录不在监听范围：{folder}")
         watcher.start()
         time.sleep(4)
         shutil.copy2(src, received)

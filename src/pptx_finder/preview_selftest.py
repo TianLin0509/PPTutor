@@ -259,7 +259,9 @@ def _check_workflow(deck_src: str) -> dict:
 def _check_history(deck_src: str) -> dict:
     from .history_selftest import exercise
 
-    with tempfile.TemporaryDirectory(prefix="pptd-history-", ignore_cleanup_errors=True) as tmp:
+    # 系统临时目录本来就不监听，冒烟稿要放在普通目录里
+    with tempfile.TemporaryDirectory(prefix="pptd-history-", dir=Path(deck_src).resolve().parent,
+                                     ignore_cleanup_errors=True) as tmp:
         os.environ["PPTX_FINDER_DATA_DIR"] = str(Path(tmp) / "data")
         os.environ["PPTX_FINDER_OPENX"] = "0"
         return exercise(Path(deck_src), Path(tmp))

@@ -98,6 +98,7 @@ def exercise(src: Path, sandbox: Path) -> dict:
         first = timeline.selected_id()
         with zipfile.ZipFile(deck, "a") as package:      # 当作用户又改了一次并保存
             package.writestr("docProps/smoke-edit.txt", "edited")
+        second = _parts(deck)
         versions.snapshot_now(path, notify=False)
         timeline.show_document(path)
         _wait(app, lambda: timeline.selected_id() not in ("", first), "第二版出现", 15)
@@ -112,7 +113,7 @@ def exercise(src: Path, sandbox: Path) -> dict:
         _wait(app, lambda: win._active_heavy_op is None, "恢复收尾", 10)
         timeline.notice_btn.click()
         _wait(app, lambda: win._active_heavy_op is None and "已换好" in timeline.notice.text()
-              and _parts(src) != _parts(deck), "撤销恢复", 40)
+              and _parts(deck) == second, "撤销恢复", 40)
         return {"scenario": "workflow", "ok": True, "new_file_sec": found,
                 "pages": [1, 2, 1], "tray_resumed": True, "recovered": True}
     finally:

@@ -212,3 +212,51 @@ def test_catalog_sees_files_added_after_the_first_search(conn):
 def test_cancelled_search_stops_spreading(conn):
     _add(conn, r"D:\w\季度汇报.pptx", ["MSG 外推"])
     assert search.search(conn, "MSG 汇报", cancel=lambda: True) == []
+
+
+# ---------- 审查发现的常见路径 ----------
+
+def test_words_scattered_over_pages_do_not_mix_with_same_page_hits(conn):
+    _add(conn, r"D:\a\alpha 方案.pptx", ["beta only", "gamma only"])
+    _add(conn, r"D:\a\同页.pptx", ["alpha beta gamma"])
+    assert _names(search.search(conn, "alpha beta gamma")) == ["同页.pptx"]
+
+
+def test_unspaced_query_finds_words_apart_on_one_page(conn):
+    _add(conn, r"D:\a\分开.pptx", ["AI 项目 人才 盘点"])
+    _add(conn, r"D:\a\连着.pptx", ["AI人才 计划"])
+    rows = {r.name: r for r in search.search(conn, "AI人才")}
+    assert set(rows) == {"分开.pptx", "连着.pptx"}
+    assert rows["分开.pptx"].relaxed_kind == "split" and not rows["连着.pptx"].relaxed
+
+
+def test_quoted_phrase_is_never_split(conn):
+    _add(conn, r"D:\a\无线 规划.pptx", ["资源 调度"])
+    assert search.search(conn, '"无线调度"') == [] or all(
+        r.relaxed for r in search.search(conn, '"无线调度"'))
+    assert not [r for r in search.search(conn, '"无线调度"', exact_match=True)]
+
+
+def test_exact_mode_widens_only_when_empty_and_says_so(conn):
+    _add(conn, r"D:\a\MSG 时延.pptx", ["MSG 正文"])
+    (row,) = search.search(conn, "MSG 胶片", exact_match=True)
+    assert row.relaxed and row.relaxed_missing == "胶片"
+    _add(conn, r"D:\a\MSG 全.pptx", ["MSG 胶片 要求"])
+    assert _names(search.search(conn, "MSG 胶片", exact_match=True)) == ["MSG 全.pptx"]
+
+
+def test_scope_does_not_leak_into_sibling_folder(conn):
+    _add(conn, r"D:\test\甲 star.pptx", ["正文"])
+    _add(conn, r"D:\testold\乙 star.pptx", ["正文"])
+    assert _names(search.search(conn, "star", scope=r"D:\test")) == ["甲 star.pptx"]
+    assert _names(search.search(conn, "star 正文", scope="D:\\test\\")) == ["甲 star.pptx"]
+
+
+def test_folded_copies_keep_their_paths_when_folder_hits_join(conn):
+    body = "star " + "同一份稿子的正文 " * 40
+    _add(conn, r"D:\a\方案.pptx", [body])
+    _add(conn, r"D:\b\方案(1).pptx", [body])
+    _add(conn, r"D:\star\别的.pptx", ["无关内容"])
+    rows = search.search(conn, "star")
+    folded = next(r for r in rows if "方案" in r.name)
+    assert len(folded.duplicate_paths) == 2 and sum("方案" in r.name for r in rows) == 1

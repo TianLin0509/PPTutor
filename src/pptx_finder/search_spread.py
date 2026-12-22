@@ -54,6 +54,7 @@ class SpreadHit:
     name_share: float
     mtime: float = 0.0
     missing: tuple[str, ...] = ()
+    one_page: bool = False             # 名字里没有的词，在正文同一页里找齐了
     pages: list = field(default_factory=list)   # [(page_no, 命中词数, raw, raw_norm)]
 
 
@@ -202,6 +203,13 @@ class TextIndex:
         return found
 
 
+def in_scope(path: str, scope: str) -> bool:
+    """path 在 scope 目录里；``D:\\test`` 不算上旁边的 ``D:\\testold``。"""
+    base = os.path.normcase(scope).rstrip("\\/")
+    full = os.path.normcase(path)
+    return full == base or full.startswith(base + os.sep)
+
+
 def find(
     conn: sqlite3.Connection,
     units: list[Unit],
@@ -234,6 +242,8 @@ def find(
     dir_masks = [0] * len(catalog.dir_texts)
     df: list[int] = []
     for bit, unit in enumerate(required):
+        if deadline.hit():
+            return []
         flag = 1 << bit
         count = 0
         for fid in text_sets[bit]:
@@ -261,7 +271,6 @@ def find(
     weights = [math.log(1.0 + total / (1 + count)) for count in df]
     weight_sum = sum(weights) or 1.0
     full = (1 << len(required)) - 1
-    scope_norm = os.path.normcase(scope) if scope else ""
     out: list[SpreadHit] = []
     for pos in candidates:
         fid = catalog.ids[pos]
@@ -279,7 +288,7 @@ def find(
                 continue
         if skip is not None and skip(fid):
             continue
-        if scope_norm and not os.path.normcase(catalog.paths[pos]).startswith(scope_norm):
+        if scope and not in_scope(catalog.paths[pos], scope):
             continue
         out.append(SpreadHit(
             file_id=fid, in_name=name_mask, in_dir=dir_mask, in_text=text_mask, covered=covered,
@@ -303,6 +312,7 @@ def attach_pages(
     """给排在前面的文件找出最相关的几页，并用原文核验掉字级召回的假命中。"""
     required = [u for u in units if not u.optional]
     patterns = [exact_word_pattern(u.norm) if whole_word else None for u in required]
+    full = (1 << len(required)) - 1
     kept: list[SpreadHit] = []
     opened = 0
     for hit in hits[:_MAX_LISTED]:
@@ -313,6 +323,8 @@ def attach_pages(
             opened += 1
         found = 0
         pages = []
+        outside = hit.in_name | hit.in_dir
+        hit.one_page = outside == full
         if hit.in_text:
             for row in conn.execute(
                 "SELECT page_no, raw_text FROM pages_raw WHERE file_id=? ORDER BY page_no", (hit.file_id,)
@@ -336,6 +348,7 @@ def attach_pages(
                         mask |= 1 << bit
                 if mask:
                     found |= mask
+                    hit.one_page = hit.one_page or (mask | outside) == full
                     pages.append((row["page_no"], mask.bit_count(), raw, text))
         real = hit.in_name | hit.in_dir | found
         claimed = hit.in_name | hit.in_dir | hit.in_text

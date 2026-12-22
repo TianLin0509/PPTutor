@@ -16,7 +16,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import ext_path
@@ -30,6 +30,7 @@ GRACE_SEC = 120.0
 SWEEP_SEC = 300.0
 #: 打开前的副本最多备多大的稿子；更大的只从第一次保存开始留。
 MAX_BASELINE_BYTES = 300 * 1024 * 1024
+_BASELINE_WAIT_SEC = 15.0
 _MAX_TRACKED = 200
 
 
@@ -66,8 +67,18 @@ class Baseline:
 class _Session:
     path: str
     seen_at: float
+    lock_id: tuple = ()          # 占用标记的身份：关掉再打开会换一个新的
     released_at: float = 0.0
     baseline: Baseline | None = None
+    ready: threading.Event = field(default_factory=threading.Event)   # 原样已经备好（或备不了）
+
+
+def _lock_identity(path: str) -> tuple:
+    try:
+        info = os.stat(ext_path(lock_path(path)))
+    except OSError:
+        return ()
+    return (info.st_ctime_ns, info.st_ino)
 
 
 class EditSessions:
@@ -90,23 +101,32 @@ class EditSessions:
     def opened(self, path: str, *, want_baseline: Callable[[], bool]) -> bool:
         """占用标记出现。返回 True 表示这是一次新的打开（而不是同一次打开的重复事件）。"""
         key = self._key(path)
+        identity = _lock_identity(path)
+        stale = None
         with self._lock:
             if self._stopped:
                 return False
             session = self._sessions.get(key)
             if session is not None:
                 session.released_at = 0.0
+                if not identity or identity == session.lock_id:
+                    return False
+                stale = session.baseline   # 关掉又打开：上一次没保存过，那份原样作废
+            elif len(self._sessions) >= _MAX_TRACKED:
                 return False
-            if len(self._sessions) >= _MAX_TRACKED:
-                return False
-            session = self._sessions[key] = _Session(os.path.abspath(path), self._clock())
+            session = self._sessions[key] = _Session(os.path.abspath(path), self._clock(), identity)
             self._arm_locked()
-        baseline = self._copy_baseline(path) if want_baseline() else None
-        if baseline is not None:
-            with self._lock:
-                if self._sessions.get(key) is session:
-                    session.baseline = baseline
-                    baseline = None
+        self.discard(stale)
+        baseline = None
+        try:
+            baseline = self._copy_baseline(path) if want_baseline() else None
+            if baseline is not None:
+                with self._lock:
+                    if session in self._sessions.values():
+                        session.baseline = baseline
+                        baseline = None
+        finally:
+            session.ready.set()
         if baseline is not None:
             self._discard(baseline)
         return True
@@ -121,10 +141,24 @@ class EditSessions:
         """第一次保存时取走；调用方用完负责 discard。"""
         with self._lock:
             session = self._sessions.get(self._key(path))
-            if session is None:
-                return None
+        if session is None:
+            return None
+        session.ready.wait(_BASELINE_WAIT_SEC)   # 大稿子刚打开就保存：等原样备完
+        with self._lock:
             baseline, session.baseline = session.baseline, None
             return baseline
+
+    def moved(self, src: str, dest: str) -> None:
+        """开着的稿子被改名 / 搬走：原样和「正在编辑」跟着走。"""
+        with self._lock:
+            session = self._sessions.pop(self._key(src), None)
+            if session is None:
+                return
+            session.path = os.path.abspath(dest)
+            replaced = self._sessions.get(self._key(dest))
+            self._sessions[self._key(dest)] = session
+            stale = replaced.baseline if replaced is not None else None
+        self.discard(stale)
 
     def discard(self, baseline: Baseline | None) -> None:
         if baseline is not None:
@@ -189,6 +223,15 @@ class EditSessions:
                 self._arm_locked()
 
     def _copy_baseline(self, path: str) -> Baseline | None:
+        # 刚打开的那一刻文件常被短暂占用，多试两次；备不到就只能从第一次保存开始留
+        for pause in (0.4, 1.0, 0.0):
+            baseline = self._try_copy_baseline(path)
+            if baseline is not None or not pause:
+                return baseline
+            time.sleep(pause)
+        return None
+
+    def _try_copy_baseline(self, path: str) -> Baseline | None:
         try:
             before = os.stat(ext_path(path))
             if before.st_size <= 0 or before.st_size > MAX_BASELINE_BYTES:

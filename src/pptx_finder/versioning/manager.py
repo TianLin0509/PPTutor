@@ -26,9 +26,10 @@ from ..config import (
     set_version_vault_dir,
     set_vault_max_mb,
 )
-from ..path_policy import explicit_project_output_roots, is_project_output_path
+from ..path_policy import IndexPathPolicy, explicit_project_output_roots, is_project_output_path
+from ..scanner import fixed_drives as default_roots
 from . import capacity, store, vault
-from .editing import EditSessions, thin
+from .editing import EditSessions, is_open_for_editing, thin
 
 SESSION_GAP_SEC = 30 * 60
 KEEP_PER_DOC = 100
@@ -182,6 +183,7 @@ class VersionManager:
         self._storage_cache_root = ""
         self._storage_last_error = ""
         self._storage_checked_at = 0.0
+        self._reclaim_due = 0.0
 
     # ---------- Snapshot identity ----------
     def snapshot_now(
@@ -259,12 +261,22 @@ class VersionManager:
             return
         if latest is None:
             return
-        try:
-            changed = os.path.getmtime(ext_path(path)) > float(latest["ts"] or 0) + 0.5
-        except OSError:
-            return
-        if changed:
+        # 比内容而不是比时间：同步盘换进来的稿子，修改时间可能更早
+        if vault.file_hash(path) != str(latest["content_hash"] or ""):
             self.snapshot_now(path)
+
+    def _adopt_open_documents(self) -> None:
+        """程序比 PowerPoint 晚启动：把已经开着的稿子登记上，第一次保存就有「打开时的样子」。"""
+        for path in actions.open_document_paths():
+            if self._watcher_policy_allows(path) and is_open_for_editing(path):
+                try:
+                    self.document_opened(path)
+                except Exception:  # noqa: BLE001 一份备不了不影响其它
+                    logging.getLogger(__name__).info("open document not adopted", exc_info=True)
+
+    def _watcher_policy_allows(self, path: str) -> bool:
+        policy = IndexPathPolicy(self._index_roots or default_roots(), exclude_roots=(data_dir(),))
+        return _is_pptx(path) and not policy.skip(path)
 
     def document_saved(self, path: str) -> str | None:
         """保存事件的唯一入口：收到、下载、同步来的稿子一律不留。"""
@@ -342,7 +354,9 @@ class VersionManager:
             return None
         now = time.monotonic()
         if self._storage_checked_at and now - self._storage_checked_at < _RECLAIM_MIN_INTERVAL_SEC:
+            self._reclaim_due = self._storage_checked_at + _RECLAIM_MIN_INTERVAL_SEC   # 到点再看一次
             return None
+        self._reclaim_due = 0.0
         self._storage_checked_at = now
         if self._measure_storage()['saved_bytes'] < limit:
             return None
@@ -407,6 +421,7 @@ class VersionManager:
 
     def apply_storage_limit(self) -> dict:
         """Apply a changed limit now, independently of weekly maintenance."""
+        self._drop_duplicates_over_limit()
         with self._vault_location_lock, self._lock:
             return self._apply_storage_limit_locked()
 
@@ -414,9 +429,9 @@ class VersionManager:
         """Serialize config changes with captures; settings call this off UI."""
         if int(max_mb) < 0:
             raise ValueError('容量上限不能为负数')
-        with self._vault_location_lock, self._lock, vault._VAULT_MIGRATION_LOCK:
+        with self._vault_location_lock, self._lock:
             set_vault_max_mb(int(max_mb))
-            return self._apply_storage_limit_locked()
+        return self.apply_storage_limit()
 
     def move_path(self, src_path: str, dest_path: str) -> bool:
         """Bind a filesystem move/rename to the existing doc id when possible."""
@@ -431,6 +446,7 @@ class VersionManager:
             return False
         if os.path.exists(src_path):
             return False
+        self._sessions.moved(src_path, dest_path)
         with self._lock:
             doc = store.get_doc_by_path(self._conn, src_path)
             if not doc:
@@ -798,7 +814,7 @@ class VersionManager:
         except OSError:
             result["exists"] = False
             return result
-        if latest and info.st_size == latest["size"] and info.st_mtime <= float(latest["ts"]) + 2.0:
+        if latest and info.st_size == latest["size"] and vault.file_hash(path) == latest["content_hash"]:
             result["current_id"] = latest["version_id"]
         return result
 
@@ -822,15 +838,54 @@ class VersionManager:
 
     def cleanup_unedited(self, *, include_missing: bool = False) -> dict:
         """用户点了才跑：清掉从没改过的旧留底。原件不在了的默认保留。"""
-        with self._vault_maintenance_lock, self._vault_location_lock, self._lock:
-            before = self._measure_storage()["saved_bytes"]
-            result = vault.drop_unedited_docs(
-                self._conn, before=self._edited_only_since(self._conn),
-                include_missing=include_missing)
-            if result["docs"]:
-                result["db"] = vault.maintain_db(self._conn)
-            result["freed_bytes"] = max(0, before - self._measure_storage()["saved_bytes"])
-            return result
+        with self._vault_maintenance_lock:
+            rows = self._verified_unedited(include_missing=include_missing)
+            with self._vault_location_lock, self._lock:
+                before = self._measure_storage()["saved_bytes"]
+                result = vault.drop_unedited_docs(self._conn, rows)
+                if result["docs"]:
+                    result["db"] = vault.maintain_db(self._conn)
+                result["freed_bytes"] = max(0, before - self._measure_storage()["saved_bytes"])
+                return result
+
+    def _verified_unedited(self, *, include_missing: bool = False, enough_bytes: int = 0) -> list[dict]:
+        """逐份比过内容、确实和原件一样的旧留底。要读原文件，绝不持锁；读一会儿歇一会儿。"""
+        with self._detail_connection() as conn:
+            rows = vault.unedited_versions(conn, before=self._edited_only_since(conn))
+        verified, claimed = [], 0
+        for row in rows:
+            if row["missing"]:
+                if include_missing:
+                    verified.append(row)
+                continue
+            began = time.monotonic()
+            try:
+                same = vault.same_content(row)
+            except OSError:
+                same = False
+            if same:
+                verified.append(row)
+                claimed += row["size"]
+                if enough_bytes and claimed >= enough_bytes:
+                    break
+            if enough_bytes and self._vault_maintenance_stop.wait(min(0.5, time.monotonic() - began)):
+                break
+        return verified
+
+    def _drop_duplicates_over_limit(self) -> None:
+        """超出上限时先腾「和原件一模一样」的旧留底，真正的历史最后才动。"""
+        limit = int(get_vault_max_mb()) * 1024**2
+        if not limit:
+            return
+        with self._vault_location_lock, self._lock:
+            over = self._measure_storage()["saved_bytes"] - limit
+        if over < 0:
+            return
+        rows = self._verified_unedited(enough_bytes=max(1, over + limit // 20))
+        if rows:
+            with self._vault_location_lock, self._lock:
+                vault.drop_unedited_docs(self._conn, rows)
+                self._storage_estimate = None
 
     def list_docs_details(self) -> list[dict]:
         with self._detail_connection() as conn:
@@ -888,6 +943,7 @@ class VersionManager:
                 "ts": r["ts"],
                 "page_count": r["page_count"],
                 "size": int(r["size"] or 0),
+                "content_hash": str(r["content_hash"] or ""),
                 "changed": r["changed"],
                 "first_page": first_changed_page(r["changed"]),
                 "thumb_path": r["thumb_path"],
@@ -997,8 +1053,8 @@ class VersionManager:
         folder.mkdir(parents=True, exist_ok=True)
         self._sweep_opened_copies(folder)
         stem = os.path.splitext(os.path.basename(path))[0][:80]
-        when = datetime.datetime.fromtimestamp(float(version["ts"] or 0)).strftime("%m-%d %H.%M.%S")
-        dest = folder / f"{stem}（{when} 的版本）.pptx"
+        when = datetime.datetime.fromtimestamp(float(version["ts"] or 0)).strftime("%m-%d %H.%M")
+        dest = folder / f"{stem}（{when} 的版本 {version_id[-6:]}）.pptx"
         if not dest.exists() and not self.export(path, version_id, str(dest)):
             return ""
         os.chmod(dest, stat.S_IREAD)
@@ -1008,9 +1064,13 @@ class VersionManager:
     def _sweep_opened_copies(folder: Path) -> None:
         for entry in folder.glob("*.pptx"):
             try:
-                if time.time() - entry.stat().st_mtime > 86400 and actions.free_to_replace(str(entry)):
-                    os.chmod(entry, stat.S_IWRITE)
+                if time.time() - entry.stat().st_ctime < 86400:
+                    continue
+                os.chmod(entry, stat.S_IWRITE)
+                try:
                     entry.unlink()
+                except OSError:              # 还开着：保持只读，下次再收
+                    os.chmod(entry, stat.S_IREAD)
             except OSError:
                 continue
 
@@ -1082,17 +1142,17 @@ class VersionManager:
             before_replace=lambda: not actions.document_in_use(target),
         )
         if ok and same_target:
-            self._record_restored(path, float(version["ts"] or 0))
+            self._record_restored(path, float(version["ts"] or 0), {version_id, self._replaced_version_id})
         return ok
 
-    def _record_restored(self, path: str, ts: float) -> None:
+    def _record_restored(self, path: str, ts: float, keep: set[str]) -> None:
         """换回来的样子也记一版：时间线最上面永远是「现在」。内容早就在库里，几乎不占地方。"""
         when = datetime.datetime.fromtimestamp(ts)
         note = f"换回 {when.month} 月 {when.day} 日 {when:%H:%M} 的版本"
         try:
             content_hash = vault.file_hash(path)
             with self._lock, vault._VAULT_MIGRATION_LOCK:
-                self._commit_snapshot(path, path, content_hash, note=note)
+                self._commit_snapshot(path, path, content_hash, keep, note=note)
                 doc = store.get_doc_by_path(self._conn, path)
                 if doc:
                     store.set_status(self._conn, doc["doc_id"], "active")
@@ -1322,6 +1382,7 @@ class VersionManager:
             if not store.get_meta(self._conn, _EDITED_ONLY_SINCE, ""):
                 store.set_meta(self._conn, _EDITED_ONLY_SINCE, str(_now()))
                 self._conn.commit()
+        threading.Thread(target=self._adopt_open_documents, name="PptDoctor-AdoptOpen", daemon=True).start()
         if watch:
             self._start_watcher()
         self._start_vault_maintenance()
@@ -1357,7 +1418,9 @@ class VersionManager:
         self.run_vault_maintenance()
         due = time.monotonic() + interval
         while interval > 0:
-            woke = wake.wait(max(0.0, due - time.monotonic()))
+            next_look = min(due, self._reclaim_due or due)
+            woke = wake.wait(max(0.0, next_look - time.monotonic()))
+            woke = woke or bool(self._reclaim_due and time.monotonic() >= self._reclaim_due)
             if event.is_set():
                 return
             if woke:
@@ -1476,6 +1539,8 @@ class VersionManager:
                     if probe_conn is not None:
                         probe_conn.close()
 
+            if heavy_due:
+                self._drop_duplicates_over_limit()
             with self._lock:
                 if heavy_due:
                     # 幽灵收割带宽限期：先补记本轮新观察到的缺失，再收割已到期的。

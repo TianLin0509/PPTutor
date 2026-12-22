@@ -2175,16 +2175,17 @@ def _tree_size_bytes(root: Path) -> int:
 
 
 def unedited_versions(conn, *, before: float = float("inf")) -> list[dict]:
-    """从没改过的旧留底：整份稿子只有这一版，原件还在且没变过，或原件已经不在了。
+    """从没改过的旧留底（初筛）：整份稿子只有这一版，原件看着没变过，或原件已经不在了。
 
     旧版给硬盘上出现过的每份 PPT 都整份留底，这些稿子占了版本库的绝大部分，却没有任何
-    「历史」可言。原件还在又没变 → 留底是纯粹的重复；原件不在（``missing``）→ 留底是
+    「历史」可言。原件还在又没变 → 留底是纯粹的重复（大小和时间只是初筛，删之前必须用
+    ``still_unedited`` 比过内容）；原件不在（``missing``）→ 留底是
     最后一份，只有用户明确要求才动。原件变过的不算：那一版真的能救急。
     """
     bases = _branch_base_ids(conn)
     result = []
     for row in conn.execute(
-        """SELECT v.version_id, v.doc_id, v.ts, v.size, d.path
+        """SELECT v.version_id, v.doc_id, v.ts, v.size, v.content_hash, d.path
            FROM versions AS v JOIN managed_docs AS d ON d.doc_id=v.doc_id
            WHERE COALESCE(v.health,'ok')='ok'
              AND NOT EXISTS(SELECT 1 FROM doc_branches AS b WHERE b.doc_id=v.doc_id)
@@ -2198,27 +2199,44 @@ def unedited_versions(conn, *, before: float = float("inf")) -> list[dict]:
         except FileNotFoundError:
             if not os.path.isdir(ext_path(os.path.splitdrive(str(row["path"]))[0] + os.sep)):
                 continue   # 盘没挂上，说不清原件在不在
-            missing = True
+            missing, mtime_ns = True, 0
         except OSError:
             continue
         else:
-            missing = False
+            missing, mtime_ns = False, info.st_mtime_ns
             if info.st_size != int(row["size"] or 0) or info.st_mtime > float(row["ts"] or 0) + 2.0:
                 continue
         result.append({"version_id": str(row["version_id"]), "doc_id": str(row["doc_id"]),
-                       "size": int(row["size"] or 0), "missing": missing})
+                       "size": int(row["size"] or 0), "missing": missing, "mtime_ns": mtime_ns,
+                       "path": str(row["path"]), "content_hash": str(row["content_hash"] or "")})
     return result
 
 
-def drop_unedited_docs(conn, *, before: float, include_missing: bool) -> dict:
-    """删掉 ``unedited_versions`` 列出的留底，再回收对象。调用方持有库锁。"""
+def same_content(row: dict) -> bool:
+    """原件此刻的内容与这份留底逐部件一致（整份读一遍，不持锁时调用）。"""
+    return bool(row["content_hash"]) and file_hash(row["path"]) == row["content_hash"]
+
+
+def _unchanged_since_probe(row: dict) -> bool:
+    try:
+        info = os.stat(ext_path(row["path"]))
+    except FileNotFoundError:
+        return bool(row["missing"])
+    except OSError:
+        return False
+    return not row["missing"] and (info.st_size, info.st_mtime_ns) == (row["size"], row["mtime_ns"])
+
+
+def drop_unedited_docs(conn, rows: list[dict]) -> dict:
+    """删掉已核对过内容的 ``rows``，再回收对象。调用方持有库锁；删前逐份复核没有变化。"""
     result = {"docs": 0, "gc": None, "aborted": False}
     # 与容量回收同一道闸：先确认库结构没问题，再做第一笔删除
     preflight = collect_garbage(conn, dry_run=True)
     if preflight.get("aborted") or int(preflight.get("errors", 0) or 0):
         return result | {"aborted": True, "gc": preflight}
-    doomed = [row["doc_id"] for row in unedited_versions(conn, before=before)
-              if include_missing or not row["missing"]]
+    alone = {row["version_id"] for row in unedited_versions(conn)}
+    doomed = [row["doc_id"] for row in rows
+              if row["version_id"] in alone and _unchanged_since_probe(row)]
     if not doomed:
         return result
     for doc_id in doomed:
@@ -2259,9 +2277,7 @@ def survivor_version_ids(conn, keep_per_active_doc: int = _SIZE_BUDGET_KEEP_PER_
     for versions in by_doc.values():
         versions.sort(reverse=True)  # ts 新→旧，同 ts 用 version_id 兜底定序
         survivors.update(vid for _ts, vid in versions[:keep_per_active_doc])
-    # 原件就在旁边、一个字节没变的孤版不是「找回点」，只是重复。旧实现连它们也保底：
-    # 3,600 多份收件把上限占满，谁都删不得，真正的历史反而存不进来。
-    return survivors - {row["version_id"] for row in unedited_versions(conn) if not row["missing"]}
+    return survivors
 
 
 def enforce_size_budget(
@@ -2358,14 +2374,11 @@ def enforce_size_budget(
         )
         candidates: list[tuple[str, str, str]] = []
         claimed = 0
-        redundant = {row["version_id"] for row in unedited_versions(conn) if not row["missing"]}
-        rows = conn.execute(
+        for row in conn.execute(
             """SELECT version_id, doc_id, size, thumb_path FROM versions
                WHERE COALESCE(health,'ok')='ok'
                ORDER BY ts ASC, version_id ASC"""
-        ).fetchall()
-        # 先腾重复的孤版（稳定排序，各自仍是旧的在前），真正的历史最后才动
-        for row in sorted(rows, key=lambda r: str(r["version_id"]) not in redundant):
+        ).fetchall():
             vid = str(row["version_id"])
             if vid in protected:
                 continue

@@ -612,7 +612,7 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
         row = rows.get(fid)
         if row is None:
             continue
-        if scope and not row["path"].lower().startswith(scope.lower()):
+        if scope and not search_spread.in_scope(row["path"], scope):
             continue
         if ext_filter is not None and (row["ext"] or "").lower() not in ext_filter:
             continue
@@ -758,6 +758,10 @@ def _is_exact_hash(value: str) -> bool:
     return bool(value and value.startswith("sha256:") and len(value) == len("sha256:") + 64)
 
 
+def _member_ids(rows) -> tuple[int, ...]:
+    return tuple(dict.fromkeys(i for r in rows for i in (r.file_id, *getattr(r, "_dup_ids", ()))))
+
+
 def _collapse_exact_duplicates(results: list[FileResult]) -> list[FileResult]:
     """Collapse byte-identical PPTX copies into the first-ranked result.
 
@@ -771,9 +775,10 @@ def _collapse_exact_duplicates(results: list[FileResult]) -> list[FileResult]:
             by_hash[r.content_hash].append(r)
 
     duplicate_sets = {h: rs for h, rs in by_hash.items() if len(rs) > 1}
-    if not duplicate_sets:
-        for r in results:
+    for r in results:
+        if not getattr(r, "_dup_ids", ()):   # 前一轮已经折叠出来的位置要留着
             r.duplicate_paths = []
+    if not duplicate_sets:
         return results
 
     seen: set[str] = set()
@@ -781,14 +786,15 @@ def _collapse_exact_duplicates(results: list[FileResult]) -> list[FileResult]:
     for r in results:
         group = duplicate_sets.get(r.content_hash)
         if not group:
-            r.duplicate_paths = []
             collapsed.append(r)
             continue
         if r.content_hash in seen:
             continue
         seen.add(r.content_hash)
         ordered = [r] + [x for x in group if x is not r]
-        r.duplicate_paths = [x.path for x in ordered]
+        r.duplicate_paths = list(dict.fromkeys(
+            path for x in ordered for path in (x.duplicate_paths or [x.path])))
+        r._dup_ids = _member_ids(ordered)
         collapsed.append(r)
     return collapsed
 
@@ -818,12 +824,10 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
       4. 还是很少：只找到其中大部分词的，标明缺了哪个。
     """
     deadline = search_spread.Deadline(search_spread.TIME_BUDGET_SEC, cancel)
-    units, _split = search_terms.literal_units(query)
+    units, joined = search_terms.literal_units(query)
     if not units or len(units) > search_terms.MAX_UNITS:
         return strict
-    seen = {row.file_id for row in strict}
-    for row in strict:
-        seen.update(getattr(row, "_dup_ids", ()))
+    seen = set(_member_ids(strict))
     normalizer = lambda raw: _normalized_for_verify(raw, case_sensitive=False)  # noqa: E731
     found: list[FileResult] = []
     text_index = search_spread.TextIndex(conn)
@@ -836,6 +840,9 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
             hits = [h for h in hits if keep(h, len([u for u in stage_units if not u.optional]))]
         hits = search_spread.attach_pages(
             conn, hits, stage_units, normalizer=normalizer, whole_word=exact_match, deadline=deadline)
+        if kind in ("cross", "split"):
+            # 不在名字里的词必须同一页找齐；散在几页的是「词在不同页」，只在一条都没有时补
+            hits = [h for h in hits if h.one_page]
         if cap:
             hits = hits[:cap]
         if not hits:
@@ -867,24 +874,33 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
     marked = search_terms.mark_fillers(units)
     # 只打了一个词（或没加空格）而结果已经够多时，说明原样就搜得到，不必再花时间
     if len(query.split()) > 1 or total() < _RELAX_TRIGGER_MAX_STRICT:
-        stage(units, kind="cross", keep=anchored)
-    if any(u.optional for u in marked) and '"' not in query:
+        # 「AI人才」这种连写：正文同一页里分开出现也算，用户自己分开的词同页命中严格层已给全
+        stage(units, kind="cross", keep=None if joined else anchored)
+    # 引号 = 逐字连续；精确匹配 = 先严格，只有一条都没有时才放宽
+    quoted = '"' in query
+    widen_below = _SCARCE_TRIGGER if exact_match else _SEGMENT_TRIGGER
+    if (any(u.optional for u in marked) and not quoted and not deadline.hit()
+            and (not exact_match or total() < widen_below)):
         # 「MSG 胶片」「关于节能的材料」：去掉顺口带上的词，等于直接搜剩下的词
         core = " ".join(u.norm for u in marked if not u.optional)
         for row in _search_strict(
                 conn, core, scope=scope, limit=limit, exts=exts, group_similar=group_similar,
                 exact_match=exact_match):
             if row.file_id not in seen:
-                seen.add(row.file_id)
+                seen.update(_member_ids([row]))
+                if exact_match:
+                    row.relaxed, row.relaxed_kind, row.match_kind = True, "loose", "spread_loose"
+                    row.relaxed_query = core
+                    row.relaxed_missing = " ".join(u.norm for u in marked if u.optional)
                 found.append(row)
-        if total() < _SEGMENT_TRIGGER:
+        if total() < widen_below:
             stage(marked, kind="cross", keep=anchored)
     segmented = marked
-    if total() < _SEGMENT_TRIGGER and not deadline.hit():
+    if total() < widen_below and not quoted and not deadline.hit():
         counter = search_spread.CorpusCounter(conn, deadline)
         segmented = search_terms.segmented_units(marked, counter, total=counter.total)
         if segmented is not marked:
-            stage(segmented, kind="split", keep=anchored)
+            stage(segmented, kind="split")
     if total() < _SCARCE_TRIGGER and len([u for u in segmented if not u.optional]) > 1:
         stage(segmented, kind="pages")
         if total() < _SCARCE_TRIGGER and not exact_match:
@@ -897,6 +913,8 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
 
 def _spread_result(record, hit, required, full, *, kind, newest, query, case_sensitive) -> FileResult:
     all_in_name = hit.in_name == full
+    if kind == "cross" and not (hit.in_name or hit.in_dir):
+        kind = "split"                      # 连写的词在正文同一页里是分开的
     snippet_needles = sorted((u.norm for u in required), key=len, reverse=True)
     shown = [
         SearchHit(page_no, _snippet_from_raw(raw, snippet_needles, raw_norm=raw_norm))
@@ -1035,7 +1053,7 @@ def _collapse_copies(conn, results: list[FileResult]) -> list[FileResult]:
                     if path not in paths:
                         paths.append(path)
             head.duplicate_paths = paths
-            head._dup_ids = tuple(r.file_id for r in group)
+            head._dup_ids = _member_ids(group)
         out.append(head)
     return out
 
@@ -1195,7 +1213,7 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
             log.debug("query suggestion fallback failed", exc_info=True)
             suggestions = []
     relaxations = search_relax.automatic_relaxations(query, suggestions)
-    seen = {row.file_id for row in strict}
+    seen = set(_member_ids(strict))
     # ``name_limit`` is a public candidate cap used by the legacy SQLite
     # filename path.  Automatic relaxation must not silently bypass it by
     # issuing several independent strict searches (or by using fuzzy anchors).

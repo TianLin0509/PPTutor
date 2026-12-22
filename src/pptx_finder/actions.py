@@ -319,9 +319,37 @@ def free_to_replace(path: str) -> bool:
 
 
 def document_in_use(path: str) -> bool:
-    """覆盖前的最后一问：正开着，或说不清又确实被占着。"""
-    state = presentation_open_state(path)
-    return bool(state) or (state is None and not free_to_replace(path))
+    """覆盖前的最后一问：PowerPoint 开着它，或 WPS 等别的程序占着它。"""
+    return bool(presentation_open_state(path)) or not free_to_replace(path)
+
+
+def open_document_paths() -> list[str]:
+    """用户此刻在 PowerPoint 里开着的稿子（只读查询，没开 PowerPoint 就是空）。"""
+    if os.name != "nt":
+        return []
+    pythoncom = None
+    initialized = False
+    paths: list[str] = []
+    try:
+        import pythoncom as _pythoncom  # type: ignore
+
+        pythoncom = _pythoncom
+        pythoncom.CoInitialize()
+        initialized = True
+        for window in _document_windows_via_accessibility(None):
+            full = str(window.Presentation.FullName)
+            if os.path.isfile(full) and full not in paths:
+                paths.append(full)
+    except Exception:  # noqa: BLE001 问不到就算了，保存时仍会照常留版
+        log.debug("open documents unavailable", exc_info=True)
+    finally:
+        window = None
+        if initialized and pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass
+    return paths
 
 
 def release_document(path: str, *, save: bool = False, timeout_sec: float = 8.0) -> dict:
@@ -374,6 +402,9 @@ def release_document(path: str, *, save: bool = False, timeout_sec: float = 8.0)
                 result["state"] = "unsaved"
                 return result
             pres.Save()
+            if not bool(pres.Saved) or _normalized_path(pres.FullName) != target:
+                result["state"] = "busy"      # 插件或对话框把保存拦下了：不关，改动还在窗口里
+                return result
         pres.Close()
         pres = window = app = None
         deadline = time.monotonic() + max(0.0, timeout_sec)

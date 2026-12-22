@@ -6076,10 +6076,12 @@ class MainWindow(QMainWindow):
             else:
                 self._show_preview_pending()
             self._schedule_detail_update()
+            self._sync_detail_timeline()
             return
         self._cancel_auto_preview()
         self._request_preview()
         self._schedule_detail_update()
+        self._sync_detail_timeline()
 
     def _toggle_facet(self) -> None:
         """「+ 筛选」chip 呼出/收起 facet 浮层（Qt.Popup：点外面自动关闭）。"""
@@ -6211,6 +6213,7 @@ class MainWindow(QMainWindow):
                 except Exception:  # noqa: BLE001
                     self.detail_panel.set_outline([])
                 self._set_ops_enabled(True)
+                self._sync_detail_timeline()
             return
         self._detail_update_token += 1
         self._detail_update_force = self._detail_update_force or force
@@ -6425,6 +6428,17 @@ class MainWindow(QMainWindow):
 
         def _after(result):
             result = result if isinstance(result, dict) else {}
+            name = os.path.basename(path)
+            if os.path.normcase(timeline.path()) != os.path.normcase(path):
+                # 等的时候已经换看别的稿子：结果不写到那份上面去
+                self._end_version_op(timeline, "")
+                timeline.hide_notice()
+                if result.get("ok"):
+                    self._index_file_live(path)
+                    self._toast(f"「{name}」已换好，换之前的样子也留着")
+                else:
+                    self._toast(f"「{name}」没有换成，原文件没有动。回到它的历史里可以再试")
+                return
             self._end_version_op(timeline, path if result.get("ok") else "")
             reason = str(result.get("reason") or "")
             if result.get("ok"):
@@ -6487,7 +6501,8 @@ class MainWindow(QMainWindow):
 
         def _after(ok):
             self._end_version_op(timeline, "")
-            timeline.show_notice("已另开一份只读副本，原来的稿子没有动" if ok else "没打开，请再试一次")
+            if os.path.normcase(timeline.path()) == os.path.normcase(path):
+                timeline.show_notice("已另开一份只读副本，原来的稿子没有动" if ok else "没打开，请再试一次")
 
         if not self._run_bg(_work, _after, "open"):
             self._end_version_op(timeline, "")
