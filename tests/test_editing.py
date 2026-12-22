@@ -128,6 +128,14 @@ def test_thin_keeps_recent_saves_and_spreads_old_ones():
     assert len(editing.thin(recent, now=now, limit=5)) == 5
 
 
+def test_autosave_burst_does_not_push_out_last_week():
+    now = 1_800_000_000.0
+    burst = [(f"a{i}", now - i * 10) for i in range(300)]                      # 自动保存：10 秒一次
+    days = [(f"d{i}", now - (i + 2) * editing.DAY) for i in range(5)]
+    keep = editing.thin(burst + days, now=now, limit=100)
+    assert len(keep) == 100 and {vid for vid, _ in days} <= keep and "a0" in keep
+
+
 def test_lock_file_events_report_the_document_not_the_lock(tmp_path):
     path = deck(tmp_path / "稿子.pptx", "正文")
     lock = opened(path)

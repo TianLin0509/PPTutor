@@ -224,14 +224,15 @@ class EditSessions:
 
 DAY = 86400.0
 #: (版本年龄上限, 每多长时间留一版)。越近越密，越久越疏；最新一版和第一版永远留。
-KEEP_STEPS = ((DAY, 0.0), (7 * DAY, 3600.0), (60 * DAY, DAY), (float("inf"), 7 * DAY))
+KEEP_STEPS = ((3600.0, 0.0), (DAY, 600.0), (7 * DAY, 3600.0), (60 * DAY, DAY), (float("inf"), 7 * DAY))
 
 
 def thin(versions: list[tuple[str, float]], *, now: float, limit: int = 0) -> set[str]:
     """给一份稿子选出该留的版本。``versions`` 为 (id, 时间) 新→旧。
 
-    一天内的每次保存都在；一周内每小时一版；两个月内每天一版；更早每周一版。同一时段里
-    留最后保存的那版。``limit`` 是总数上限（0 = 不限），超出时先舍最旧的，但保住第一版。
+    一小时内的每次保存都在；一天内每十分钟一版；一周内每小时一版；两个月内每天一版；更早
+    每周一版。同一时段里留最后保存的那版。``limit`` 是总数上限（0 = 不限），超出时先舍离
+    下一版最近的——开着自动保存的稿子一小时能存上百次，不能因此把上周的历史挤掉。
     """
     if not versions:
         return set()
@@ -249,5 +250,10 @@ def thin(versions: list[tuple[str, float]], *, now: float, limit: int = 0) -> se
     if first not in keep:
         keep.append(first)
     if limit > 0 and len(keep) > limit:
-        keep = keep[: max(1, limit - 1)] + ([first] if limit > 1 else [])
+        when = dict(versions)
+        while len(keep) > max(2, limit):
+            closest = min(range(1, len(keep) - 1), key=lambda i: when[keep[i - 1]] - when[keep[i]])
+            del keep[closest]
+        if limit == 1:
+            keep = keep[:1]
     return set(keep)

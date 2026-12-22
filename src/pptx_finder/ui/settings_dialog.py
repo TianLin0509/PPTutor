@@ -752,7 +752,7 @@ class SettingsDialog(QDialog):
     # ---------- 版本库：保留数 / 容量 / 位置 / 清理 ----------
     def _build_vault_page(self) -> QWidget:
         outer, lay = self._page(
-            "历史版本", "一天内的每次保存都留着，越早的留得越稀；第一版和最新一版一直在。")
+            "历史版本", "最近一小时的每次保存都留着，越早的留得越稀；第一版和最新一版一直在。")
         # 功能关着时就近给开启入口，不让用户自己去左栏找「功能」页
         self._version_enable_link = QPushButton("现在是关闭的，去「功能」开启 →")
         self._version_enable_link.setObjectName("ghost")
