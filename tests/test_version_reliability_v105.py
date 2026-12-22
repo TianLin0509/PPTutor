@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 import fixtures_gen as fx
 import pytest
@@ -9,7 +10,6 @@ import pytest
 from pptx_finder import app
 from pptx_finder.config import DEFAULT_VERSION_KEEP_PER_DOC
 from pptx_finder.parser import parse_pptx
-from pptx_finder.text_tokenize import tokenize
 from pptx_finder.versioning import store, vault
 from pptx_finder.versioning.manager import VersionManager
 from pptx_finder.versioning.watcher import _Handler
@@ -50,28 +50,6 @@ def test_autostart_sync_removes_stale_link_when_preference_is_off(monkeypatch):
     assert writes == [False]
 
 
-def test_reconcile_cursor_eventually_checks_document_after_first_batch(tmp_path):
-    conn = store.connect(tmp_path / "versions.db")
-    store.init_db(conn)
-    paths: list[str] = []
-    for i in range(201):
-        path = tmp_path / f"deck-{i:03}.pptx"
-        path.write_bytes(b"placeholder")
-        paths.append(str(path))
-        store.upsert_doc(conn, f"doc-{i:03}", str(path), float(10_000 - i))
-    conn.commit()
-
-    manager = VersionManager(conn)
-    manager._reconcile_batch_docs = 200
-    checked: list[str] = []
-    manager.snapshot_now = lambda path, notify=True: checked.append(path) or None
-
-    manager.reconcile_known_docs(scan_new_files=False)
-    manager.reconcile_known_docs(scan_new_files=False)
-
-    assert set(paths) <= set(checked)
-
-
 def test_deleted_event_calls_version_status_callback():
     indexed: list[str] = []
     removed: list[str] = []
@@ -89,35 +67,6 @@ def test_deleted_event_calls_version_status_callback():
 
     assert indexed == [Event.src_path]
     assert removed == [Event.src_path]
-
-
-def test_history_details_orders_newest_match_first(tmp_path):
-    conn = store.connect(tmp_path / "versions.db")
-    store.init_db(conn)
-    doc_id = "doc"
-    store.upsert_doc(conn, doc_id, str(tmp_path / "deck.pptx"), 1)
-    for version_id, ts in (("old", 10.0), ("new", 20.0)):
-        store.add_version(conn, version_id, doc_id, ts, "s", 1, 1, version_id)
-        store.index_pages(
-            conn,
-            doc_id,
-            version_id,
-            [(1, tokenize("needle content"))],
-        )
-    store.set_version_health(conn, "old", "invalid", "bad object")
-    conn.commit()
-
-    result = VersionManager._search_history_details_on_conn(
-        conn,
-        "needle",
-        "needle",
-        200,
-    )
-
-    assert [row["ts"] for row in result["rows"]] == [20.0, 10.0]
-    assert result["rows"][0]["health"] == "ok"
-    assert result["rows"][1]["health"] == "invalid"
-    assert result["rows"][1]["health_error"] == "bad object"
 
 
 def test_snapshot_reads_one_stable_copy_when_source_changes_mid_capture(
@@ -451,26 +400,11 @@ def test_unchanged_file_rebuilds_healthy_baseline_after_quarantine(tmp_path):
     assert store.get_version(manager._conn, replacement)["health"] == "ok"
 
 
-def test_clean_reconcile_cycle_clears_stale_error():
-    manager = VersionManager()
-    manager._reconcile_last_error = "old transient failure"
-
-    assert manager.reconcile_known_docs(limit=1, scan_new_files=False) == 0
-
-    line = next(
-        row for row in manager.diagnostic_lines()
-        if row.startswith("version_reconcile:")
-    )
-    assert "error=-" in line
-
-
-def test_reconcile_reactivates_deleted_path_recreated_while_app_was_off(
+def test_opening_reactivates_deleted_path_recreated_while_app_was_off(
     tmp_path,
     monkeypatch,
 ):
     source = tmp_path / "recreated.pptx"
-    monkeypatch.setenv("PPTUTOR_VERSION_RECONCILE_DIRS", str(tmp_path))
-    monkeypatch.setenv("PPTUTOR_VERSION_RECONCILE_COMMON_DIRS", "0")
     manager = VersionManager()
     fx.make_pptx(source, [{"body": "before delete"}])
     assert manager.snapshot_now(str(source))
@@ -478,14 +412,10 @@ def test_reconcile_reactivates_deleted_path_recreated_while_app_was_off(
     source.unlink()
     assert manager.mark_deleted(str(source)) is True
     fx.make_pptx(source, [{"body": "recreated while offline"}])
+    os.utime(source, (time.time() + 5,) * 2)
 
-    created = manager.reconcile_known_docs(
-        limit=1,
-        notify=False,
-        scan_new_files=True,
-    )
+    manager.document_opened(str(source))      # 下次打开它时补上
 
-    assert created == 1
     assert store.get_doc(manager._conn, doc_id)["status"] == "active"
     assert len(store.list_versions(manager._conn, doc_id)) == 2
 
@@ -496,7 +426,7 @@ def test_default_retention_matches_settings_recommendation():
     assert manager._keep_per_doc == DEFAULT_VERSION_KEEP_PER_DOC == 100
 
 
-def test_retention_preserves_session_milestones_before_dense_recent_saves():
+def test_retention_keeps_first_version_when_thinning():
     conn = store.connect(":memory:")
     store.init_db(conn)
     manager = VersionManager(conn)
@@ -508,7 +438,7 @@ def test_retention_preserves_session_milestones_before_dense_recent_saves():
         ("new-1", 2, "new-session"),
         ("new-2", 3, "new-session"),
         ("new-3", 4, "new-session"),
-        ("new-4", 5, "new-session"),
+        ("new-4", time.time(), "new-session"),
     ):
         store.add_version(
             conn, version_id, doc_id, ts, session_id, 1, 10, version_id
@@ -518,9 +448,8 @@ def test_retention_preserves_session_milestones_before_dense_recent_saves():
     manager._enforce_quota(doc_id)
 
     kept = {row["version_id"] for row in store.list_versions(conn, doc_id)}
-    assert len(kept) == 3
-    assert "new-4" in kept
-    assert "old-milestone" in kept
+    # 很久以前同一时段的连存只留最后一次，外加永远保留的第一版和最新版
+    assert kept == {"new-4", "new-3", "old-milestone"}
 
 
 def test_quarantined_versions_do_not_consume_healthy_retention_budget():

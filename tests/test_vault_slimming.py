@@ -385,32 +385,6 @@ def test_verify_temp_staged_in_vault_tmp(tmp_path, monkeypatch):
     assert calls[0]["prefix"] == ".pptdoctor-verify-"
 
 
-def test_preview_temp_staged_in_vault_tmp(tmp_path, monkeypatch):
-    import pptx_finder.versioning.manager as manager_mod
-
-    p = tmp_path / "a.pptx"
-    fx.make_pptx(p, [{"body": "v1"}])
-    manager = VersionManager(store.connect(tmp_path / "preview.db"))
-    assert manager.snapshot_now(str(p))
-    version_id = manager.list_versions(str(p))[0]["version_id"]
-    fake_png = tmp_path / "fake.png"
-    monkeypatch.setattr(
-        "pptx_finder.versioning.manager.renderer.render_page_once",
-        lambda *a, **k: (fake_png.write_bytes(b"png"), str(fake_png))[1],
-    )
-    calls = []
-    real_mkstemp = manager_mod.tempfile.mkstemp
-
-    def spy(*args, **kwargs):
-        calls.append(kwargs)
-        return real_mkstemp(*args, **kwargs)
-
-    monkeypatch.setattr(manager_mod.tempfile, "mkstemp", spy)
-    assert manager.ensure_version_preview(version_id) == str(fake_png)
-    assert calls[0]["dir"].endswith("_tmp")
-    assert calls[0]["prefix"] == ".pptdoctor-preview-"
-
-
 def test_sweep_covers_verify_preview_restore_temps(tmp_path):
     tmp_dir = vault.vault_dir() / "_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -515,6 +489,7 @@ def test_maintain_db_vacuums_when_thresholds_crossed(tmp_path):
 
 def test_vault_maintenance_loop_runs_periodically_and_stops(tmp_path, monkeypatch):
     monkeypatch.setenv("PPTUTOR_VAULT_HEAVY_MAINTENANCE_SEC", "0.15")
+    monkeypatch.setattr("pptx_finder.versioning.manager._MAINTENANCE_START_DELAY_SEC", 0.0)
     manager = VersionManager()
     calls = []
     real_run = manager.run_vault_maintenance
@@ -566,7 +541,7 @@ def test_settings_vault_size_label_measures_in_background(qtbot, tmp_path):
     qtbot.addWidget(dlg)
     dlg._refresh_vault_size()
     qtbot.waitUntil(
-        lambda: "测量" not in dlg._vault_size_label.text(),
+        lambda: "统计" not in dlg._vault_size_label.text(),
         timeout=3000,
     )
     assert "0 MB" in dlg._vault_size_label.text()  # 隔离环境无 vault 目录 → 0

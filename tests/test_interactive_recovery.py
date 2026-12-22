@@ -310,9 +310,10 @@ def test_pending_quit_prevents_restore_dialog_and_export_picker(window, monkeypa
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (dialogs.append("export"), ""))
     window._storage_quit_pending = True
     try:
-        window._act_restore_version("deck.pptx", "first")
-        window._begin_restore_with_diff("deck.pptx", "first", None)
-        window._act_export_version("deck.pptx", "first")
+        timeline = window.detail_panel.timeline
+        window._act_switch_version(timeline, "deck.pptx", "first")
+        window._act_view_version(timeline, "deck.pptx", "first")
+        window._act_export_version(timeline, "deck.pptx", "first")
         assert not dialogs
     finally:
         window._storage_quit_pending = False

@@ -79,11 +79,11 @@ def test_dashboard_labels_real_rollback_count_not_managed_doc_count(qtbot, tmp_p
 
     assert payload["kpi_vals"][1] == (
         "99",
-        "可回退 PPT",
-        "已留版 3,865 · 共 4,079 版",
+        "有历史版本",
+        "改过的稿子，能回到之前",
     )
-    assert "3865 份" in payload["week_shield_text"]
-    assert "99 份可回退" in payload["week_shield_text"]
+    assert "3865" not in payload["week_shield_text"]      # 只留过一份底的不算「能回去」
+    assert "99 份稿子能回到之前的版本" in payload["week_shield_text"]
 
 
 def test_dashboard_scheduled_refresh_coalesces(qtbot, monkeypatch):

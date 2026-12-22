@@ -377,17 +377,6 @@ def latest_version(conn, doc_id: str):
     ).fetchone()
 
 
-def previous_version(conn, doc_id: str, ts: float, version_id: str):
-    return conn.execute(
-        """SELECT * FROM versions
-           WHERE doc_id=?
-             AND (ts < ? OR (ts = ? AND version_id < ?))
-           ORDER BY ts DESC, version_id DESC
-           LIMIT 1""",
-        (doc_id, ts, ts, version_id),
-    ).fetchone()
-
-
 def version_pages(conn, version_id: str):
     """取某一版的全部页文本。走侧表 -> rowid，不扫全表（见 version_page_rows 的注释）。"""
     return conn.execute(

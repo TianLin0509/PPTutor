@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from pptx_finder import db, indexer, inventory_overlay, namestore, path_policy, scanner
-from pptx_finder.versioning import manager, usn_feed
+from pptx_finder.versioning import usn_feed
 
 
 def test_full_scan_applies_repo_worktree_wechat_and_explicit_policy(tmp_path):
@@ -215,35 +215,6 @@ def test_fts_migration_updates_and_purge_keep_maps_in_transaction(tmp_path):
         conn.execute("ROLLBACK TO trial")
         _assert_fts_maps(conn)
         assert conn.execute("SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'updated'").fetchone()[0] == 1
-
-
-def test_storage_incremental_cache_and_near_limit_exact(tmp_path, monkeypatch):
-    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(manager, "get_vault_max_mb", lambda: 1024)
-    obj = manager.VersionManager()
-    calls = []
-    measure = obj._measure_storage
-    monkeypatch.setattr(obj, "_measure_storage", lambda: (calls.append(True), measure())[1])
-    clock = manager.time.monotonic
-    try:
-        obj._check_storage_admission()
-        assert len(calls) == 1
-        before = obj._storage_data_bytes
-        obj._storage_measured_at = clock() - 31
-        obj._accept_snapshot_storage("doc", "version", {"bytes": 512, "unknown": False})
-        obj._check_storage_admission()
-        assert obj._storage_data_bytes == before + 512
-        assert len(calls) == 1
-        obj._storage_data_bytes = 1000 * 1024**2
-        obj._check_storage_admission()
-        assert len(calls) == 2
-        obj._storage_measured_at = clock() - 3601
-        obj._check_storage_admission()
-        assert len(calls) == 3
-    finally:
-        obj.stop()
-        obj._read_conn.close()
-        obj._conn.close()
 
 
 def test_fts_downgrade_write_and_reupgrade_repairs_drift_without_wrongful_delete(tmp_path):

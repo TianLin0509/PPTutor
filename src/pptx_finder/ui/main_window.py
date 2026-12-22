@@ -6414,9 +6414,18 @@ class MainWindow(QMainWindow):
             return
         self._begin_version_op(timeline, "正在换成这一版…")
 
+        def again(**flags):
+            # 问完用户再来一次：上一次的收尾排在回调后面，等它放开「同一时刻只做一件文件操作」
+            if self._closing:
+                return
+            if self._active_heavy_op is not None:
+                QTimer.singleShot(30, lambda: again(**flags))
+                return
+            self._act_switch_version(timeline, path, version_id, **flags)
+
         def _after(result):
-            self._end_version_op(timeline, path)
             result = result if isinstance(result, dict) else {}
+            self._end_version_op(timeline, path if result.get("ok") else "")
             reason = str(result.get("reason") or "")
             if result.get("ok"):
                 undo = str(result.get("undo") or "")
@@ -6431,14 +6440,12 @@ class MainWindow(QMainWindow):
                 timeline.hide_notice()
                 if self._confirm_restore("这份稿子正开着，有改动还没保存",
                                          "先保存并留一版，再换成选中的版本。", "保存并换版本"):
-                    self._act_switch_version(timeline, path, version_id, save_open=True,
-                                             allow_unbacked=allow_unbacked)
+                    again(save_open=True, allow_unbacked=allow_unbacked)
             elif reason == "unbacked":
                 timeline.hide_notice()
                 if self._confirm_restore("现在这份文件已经损坏，没法先留一版",
                                          "继续的话，现在这份会被选中的版本直接覆盖，不能撤销。", "继续恢复"):
-                    self._act_switch_version(timeline, path, version_id, save_open=save_open,
-                                             allow_unbacked=True)
+                    again(save_open=save_open, allow_unbacked=True)
             else:
                 timeline.show_notice(self._version_failure_text(reason))
 

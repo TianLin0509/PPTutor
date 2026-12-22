@@ -68,7 +68,6 @@ from ..config import (
     get_smart_grouping_enabled,
     get_vault_max_mb,
     get_version_management_enabled,
-    get_version_keep_per_doc,
     get_version_vault_dir,
     sanitize_font_family,
     set_autostart,
@@ -80,7 +79,6 @@ from ..config import (
     set_smart_grouping_enabled,
     set_vault_max_mb,
     set_version_management_enabled,
-    set_version_keep_per_doc,
     validate_index_root,
     validate_version_vault_dir,
 )
@@ -127,8 +125,8 @@ def _diagnostic_summary_lines(lines: list[str]) -> list[str]:
                 issues.append(f"渲染子进程异常：crashes={crashes:.0f}，timeouts={timeouts:.0f}")
         elif line.startswith("renderer_ipc_last_error:") and not line.rstrip().endswith("-"):
             issues.append("最近一次渲染错误：" + line.split(":", 1)[1].strip())
-        elif line.startswith("version_reconcile:") and "error=-" not in line:
-            issues.append("版本兜底巡检异常：" + line)
+        elif line.startswith("version_history: diagnostic_error"):
+            issues.append("历史版本状态读不到：" + line)
         elif (
             line.startswith("version_snapshots:")
             and _diag_number(line, "failures") > 0
@@ -330,10 +328,9 @@ class SettingsDialog(QDialog):
         self._index_roots_inflight = False
         self._autostart_toggle_token = 0
         self._autostart_toggle_inflight = False
-        self._retention_update_token = 0
-        self._retention_update_inflight = False
         self._vault_size_inflight = False
         self._vault_size_generation = 0
+        self._vault_size_measured = False
         self._closing = False
         self.setObjectName("settingsWin")
         self.setWindowTitle("设置 · PPT Doctor")
@@ -360,7 +357,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_general_page(), "常规", "settings")
         self.tabs.addTab(self._build_appearance_page(), "外观", "theme")
         self.tabs.addTab(self._build_features_page(), "功能", "dashboard")
-        self.tabs.addTab(self._build_vault_page(), "版本库", "version")
+        self.tabs.addTab(self._build_vault_page(), "历史版本", "version")
         self.tabs.addTab(self._build_roots_page(), "索引范围", "folder")
         self.tabs.addTab(self._build_components_tab(), "组件", "plus")
         self.tabs.addTab(self._build_health_tab(), "健康诊断", "health")
@@ -721,13 +718,13 @@ class SettingsDialog(QDialog):
             "基础模式始终开启：全盘 PPT 检索 + PPT 统计。下面三项默认关闭，"
             "只在你确实需要时才占用额外 CPU、磁盘和后台线程。")
         card = self._card(lay)
-        self.version_feature = QCheckBox("PPT 版本管理（自动留历史版本）")
+        self.version_feature = QCheckBox("历史版本（保存时自动留一版）")
         self.version_feature.setChecked(get_version_management_enabled())
-        self.version_feature.setToolTip("开启后才启动全盘保存监听、离线补拍和版本库维护。")
+        self.version_feature.setToolTip("用 PowerPoint 或 WPS 打开、修改、保存的稿子才会留版；收到和下载的不留。")
         self.version_feature.toggled.connect(
             lambda on: self._toggle_feature("version_management", on)
         )
-        self._row(card, self.version_feature, "改存即自动留一版，随时回到旧版本；会启动全盘保存监听与版本库维护。")
+        self._row(card, self.version_feature, "改完保存就自动留一版，随时换回之前的样子。不定时扫盘，平时不占 CPU。")
 
         self.document_feature = QCheckBox("Word / PDF 内容搜索")
         self.document_feature.setChecked(get_document_search_enabled())
@@ -754,34 +751,15 @@ class SettingsDialog(QDialog):
 
     # ---------- 版本库：保留数 / 容量 / 位置 / 清理 ----------
     def _build_vault_page(self) -> QWidget:
-        outer, lay = self._page("版本库", "PPT 历史版本存放在哪里、留多少。需要先在「功能」里开启版本管理。")
-        self.stat = self._note("正在读取守护状态…", "setPageDesc")
-        lay.addWidget(self.stat)
-        # 版本管理关着时就近给开启入口，不让用户自己去左栏找「功能」页
-        self._version_enable_link = QPushButton("去「功能」开启 →")
+        outer, lay = self._page(
+            "历史版本", "一天内的每次保存都留着，越早的留得越稀；第一版和最新一版一直在。")
+        # 功能关着时就近给开启入口，不让用户自己去左栏找「功能」页
+        self._version_enable_link = QPushButton("现在是关闭的，去「功能」开启 →")
         self._version_enable_link.setObjectName("ghost")
         self._version_enable_link.clicked.connect(lambda: self.show_tab("功能"))
         self._version_enable_link.hide()
         lay.addWidget(self._version_enable_link, 0, Qt.AlignLeft)
         card = self._card(lay)
-        self.retention = QComboBox()
-        for label, value in (
-            ("50 版", 50),
-            ("100 版（推荐）", 100),
-            ("200 版", 200),
-            ("不限", 0),
-        ):
-            self.retention.addItem(label, value)
-        current_limit = get_version_keep_per_doc()
-        index = self.retention.findData(current_limit)
-        if index < 0:
-            self.retention.addItem(f"{current_limit} 版", current_limit)
-            index = self.retention.count() - 1
-        self.retention.setCurrentIndex(index)
-        self.retention.currentIndexChanged.connect(self._apply_retention)
-        self.retention.setMinimumWidth(170)
-        self._row(card, "每份 PPT 最多保留", "超出后自动清理最旧的版本，受保护的恢复点除外。", self.retention)
-
         self.vault_max = QComboBox()
         for label, value in (
             ("2 GB", 2048),
@@ -797,13 +775,10 @@ class SettingsDialog(QDialog):
             self.vault_max.addItem(f"{current_max} MB", current_max)
             index = self.vault_max.count() - 1
         self.vault_max.setCurrentIndex(index)
-        self.vault_max.setToolTip(
-            "立即检查容量并清理可回收旧版；受保护的恢复点仍超限时暂停新增留版。"
-        )
         self.vault_max.currentIndexChanged.connect(self._apply_vault_max)
         self.vault_max.setMinimumWidth(170)
-        self._vault_size_label = self._note("当前版本库占用：打开对话框时测量…", "setRowDesc")
-        self._row(card, "版本库容量上限", self._vault_size_label, self.vault_max)
+        self._vault_size_label = self._note("", "setRowDesc")
+        self._row(card, "最多占用", self._vault_size_label, self.vault_max)
 
         vault_dir_row = QHBoxLayout()
         vault_dir_row.setSpacing(8)
@@ -820,14 +795,14 @@ class SettingsDialog(QDialog):
         vault_apply.clicked.connect(self._apply_vault_dir)
         vault_dir_row.addWidget(vault_apply)
         self._vault_dir_result = self._note()
-        self._row(card, "存储位置", "可以放到空间更大的磁盘；修改时可选择把已有版本一起迁移过去。",
+        self._row(card, "存放位置", "可以换到空间更大的磁盘，已有的历史能一起搬过去。",
                   below=[vault_dir_row, self._vault_dir_result])
 
-        self._ghost_btn = QPushButton("清理…")
-        self._ghost_btn.setToolTip("清理失效版本（源文件已删除的留底）")
-        self._ghost_btn.clicked.connect(self._reap_ghost_docs)
-        self._row(card, "清理失效版本", "源文件已经删除、只剩版本留底的记录，确认后可一并清掉，释放空间。",
-                  self._ghost_btn)
+        self._cleanup_btn = QPushButton("清理…")
+        self._cleanup_btn.clicked.connect(self._start_cleanup)
+        self._cleanup_label = self._note(
+            "旧版给没改过的稿子也留了底。清掉它们，改过的稿子不受影响。", "setRowDesc")
+        self._row(card, "清理旧备份", self._cleanup_label, self._cleanup_btn)
         lay.addStretch(1)
         return outer
 
@@ -1027,47 +1002,79 @@ class SettingsDialog(QDialog):
                 return
         self._vault_dir_result.setText(note)
 
-    def _reap_ghost_docs(self) -> None:
-        import sqlite3
+    # ---------- 清理旧备份 ----------
+    def _run_cleanup_step(self, fn, done, busy_text: str) -> None:
+        self._cleanup_btn.setEnabled(False)
+        self._cleanup_label.setText(busy_text)
 
-        try:
-            dry = self._mgr.preview_ghost_cleanup()
-            if not dry["ghost_docs"]:
-                self._vault_dir_result.setText("没有失效版本（所有登记路径仍存在）。")
+        def work():
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001 库正忙 / 磁盘出错都原样告诉用户
+                logging.getLogger(__name__).warning("history cleanup failed", exc_info=True)
+                return str(exc) or type(exc).__name__
+
+        def ready(result):
+            if not self._ui_alive():
                 return
-            ret = QMessageBox.question(
-                self,
-                "清理失效版本",
-                f"发现 {dry['ghost_docs']} 份源文件已删除的文档，共 {dry['ghost_versions']} 个版本。\n"
-                f"清理将删除这些留底并回收对象池空间，不可恢复。继续？",
-            )
-            if ret != QMessageBox.Yes:
-                return
-            # The source may have reappeared while the confirmation was open;
-            # the manager re-probes under the same locks used by snapshots.
-            res = self._mgr.reap_ghost_docs_now()
-            gc = res.get("gc") or {}
-            mb = int(gc.get("bytes_reclaimed", 0) or 0) / 1048576
-            self._vault_dir_result.setText(
-                f"✓ 已清理 {res['ghost_docs']} 份文档 / {res['ghost_versions']} 个版本；"
-                f"回收对象 {gc.get('objects_removed', 0)} 个、约 {mb:.0f} MB。"
-            )
-            self._refresh_vault_size()
-        except sqlite3.OperationalError:
-            # 与周维护并发时，第二连接 busy_timeout 8s 后抛 OperationalError——
-            # 友好提示而不是让异常直接抛出 slot。
-            self._vault_dir_result.setText("版本库正忙，请稍后重试。")
+            self._cleanup_btn.setEnabled(True)
+            if isinstance(result, dict):
+                done(result)
+            else:
+                self._cleanup_label.setText(f"没清理成：{result}。什么都没有删，稍后可以再试")
+
+        task = BackgroundTask(work, "history-cleanup", None)
+        self._track_diag_task(task)
+        task.done.connect(ready)
+        task.finished.connect(lambda: self._forget_diag_task(task))
+        task.start()
+
+    def _start_cleanup(self) -> None:
+        self._run_cleanup_step(lambda: self._mgr.cleanup_preview(), self._confirm_cleanup,
+                               "正在核对哪些稿子从没改过…")
+
+    def _confirm_cleanup(self, found: dict) -> None:
+        if not found["docs"] and not found["missing_docs"]:
+            self._cleanup_label.setText("没有要清理的旧备份")
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("清理旧备份")
+        box.setText(f"有 {found['docs']:,} 份备份和原文件一模一样（原文件共 {_format_size_text(found['bytes'])}）")
+        box.setInformativeText("清掉它们不影响原文件，也不影响改过的稿子的历史。删除后不能恢复。")
+        also = None
+        if found["missing_docs"]:
+            also = QCheckBox(f"原文件已经找不到的 {found['missing_docs']:,} 份"
+                             f"（{_format_size_text(found['missing_bytes'])}）也清掉")
+            also.setToolTip("这些备份是最后一份，清掉就找不回来了")
+            box.setCheckBox(also)
+        yes = box.addButton("清理", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        include_missing = bool(also is not None and also.isChecked())
+        if box.clickedButton() is not yes or not (found["docs"] or include_missing):
+            self._cleanup_label.setText("没有清理，备份都还在")
+            return
+        self._run_cleanup_step(lambda: self._mgr.cleanup_unedited(include_missing=include_missing),
+                               self._cleanup_done, "正在清理，文件多时要几分钟，可以关掉这个窗口…")
+
+    def _cleanup_done(self, result: dict) -> None:
+        if result.get("aborted"):
+            self._cleanup_label.setText("没清理成：备份里有对不上的数据。什么都没有删，可先到「健康诊断」深度检查")
+            return
+        self._cleanup_label.setText(
+            f"已清理 {result['docs']:,} 份，腾出 {_format_size_text(result['freed_bytes'])}")
+        self._refresh_vault_size()
 
     def _apply_vault_max(self, _index: int) -> None:
         limit = int(self.vault_max.currentData() or 0)
-        from .vault_storage_dialog import supports_storage, storage_summary
-        if not supports_storage(self._mgr):
+        if not _supports_storage(self._mgr):
             set_vault_max_mb(limit)
             return
         self._vault_limit_inflight = True
         self._vault_size_generation += 1
         self._sync_feature_controls()
-        self._vault_size_label.setText('正在按新上限检查容量…')
+        self._vault_size_label.setText('正在按新上限检查…')
         def apply_limit():
             try:
                 return {'ok': True, 'state': self._mgr.set_storage_limit(limit)}
@@ -1080,9 +1087,9 @@ class SettingsDialog(QDialog):
             if not self._ui_alive():
                 return
             if not isinstance(result, dict) or not result.get('ok'):
-                self._vault_size_label.setText('容量检查未完成：' + str((result or {}).get('error', '任务未完成')))
+                self._vault_size_label.setText('没检查完：' + str((result or {}).get('error', '任务未完成')))
             else:
-                self._vault_size_label.setText(storage_summary(result['state']))
+                self._vault_size_label.setText(_storage_summary(result['state']))
         def finished():
             self._forget_diag_task(task)
             self._vault_limit_inflight = False
@@ -1096,10 +1103,10 @@ class SettingsDialog(QDialog):
         if self._vault_size_inflight:
             return
         self._vault_size_inflight = True
-        from .vault_storage_dialog import supports_storage
+        self._vault_size_label.setText("正在统计占用…")
         token = self._vault_size_generation
         def read_size():
-            if supports_storage(self._mgr):
+            if _supports_storage(self._mgr):
                 return self._mgr.storage_status()
             return _vault_size_bytes_off_ui()
         task = BackgroundTask(read_size, "vault-size-measure", None)
@@ -1114,13 +1121,12 @@ class SettingsDialog(QDialog):
         if not self._ui_alive() or not _qt_is_valid(getattr(self, "_vault_size_label", None)):
             return
         if isinstance(result, dict):
-            from .vault_storage_dialog import storage_summary
-            self._vault_size_label.setText(storage_summary(result))
+            self._vault_size_label.setText(_storage_summary(result))
             return
         if not isinstance(result, int):
-            self._vault_size_label.setText("当前版本库占用：暂不可用")
+            self._vault_size_label.setText("暂时统计不出占用")
             return
-        self._vault_size_label.setText(f"当前版本库占用：{_format_size_text(result)}")
+        self._vault_size_label.setText(f"已用 {_format_size_text(result)}")
 
     def _finish_vault_size(self, task) -> None:
         self._forget_diag_task(task)
@@ -1277,12 +1283,6 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def _toggle_feature(self, key: str, enabled: bool) -> None:
-        if key == 'version_management' and enabled:
-            from .vault_storage_dialog import VaultStorageDialog, supports_storage
-            if supports_storage(self._mgr):
-                if VaultStorageDialog(self._mgr, self).exec() != QDialog.Accepted:
-                    self.apply_runtime_feature_state(key, False)
-                    return
         setters = {
             "version_management": set_version_management_enabled,
             "document_search": set_document_search_enabled,
@@ -1296,14 +1296,8 @@ class SettingsDialog(QDialog):
 
     def _sync_feature_controls(self) -> None:
         version_on = bool(getattr(self, "version_feature", None) and self.version_feature.isChecked())
-        if hasattr(self, "retention"):
-            self.retention.setEnabled(
-                version_on and not self._retention_update_inflight
-            )
         if hasattr(self, "vault_max"):
             self.vault_max.setEnabled(version_on and not getattr(self, '_vault_limit_inflight', False))
-        if hasattr(self, "stat") and not version_on:
-            self.stat.setText("版本管理已关闭；已有历史数据不会删除。")
         link = getattr(self, "_version_enable_link", None)
         if link is not None:
             link.setVisible(not version_on)
@@ -1616,6 +1610,10 @@ class SettingsDialog(QDialog):
         if self.tabs.tabText(index) == "组件" and not self._components_measured:
             self._components_measured = True
             self._measure_components()
+        # 占用要把版本库数一遍，同样切到这一页才量
+        if self.tabs.tabText(index) == "历史版本" and not self._vault_size_measured:
+            self._vault_size_measured = True
+            self._refresh_vault_size()
 
     def show_tab(self, name: str) -> None:
         for i in range(self.tabs.count()):
@@ -1701,11 +1699,6 @@ class SettingsDialog(QDialog):
         lay.addStretch(1)
         return page
 
-    def _version_stat_text(self, n: int | None = None) -> str:
-        if n is None:
-            return "当前守护状态暂不可用"
-        return f"当前已在守护 {n} 个你改过的文件。"
-
     def _toggle_auto(self, on: bool) -> None:
         set_autostart(on)
         self._autostart_toggle_token += 1
@@ -1739,42 +1732,6 @@ class SettingsDialog(QDialog):
         self._diag_operation_lines[kind] = line
         self.diagnostic_text.appendPlainText(line)
         self._rerender_diag_summary()
-
-    def _apply_retention(self, _index: int) -> None:
-        limit = int(self.retention.currentData() or 0)
-        set_version_keep_per_doc(limit)
-        self._retention_update_token += 1
-        token = self._retention_update_token
-        self._retention_update_inflight = True
-        self.retention.setEnabled(False)
-
-        def apply_limit() -> bool:
-            # ``self._mgr`` may be the lazy proxy used by the basic tier.
-            # Resolving this attribute can open/migrate versions.db and must
-            # happen inside the worker, not in the combo-box callback.
-            fn = getattr(self._mgr, "set_retention_limit", None)
-            if not callable(fn):
-                return False
-            fn(limit)
-            return True
-
-        task = BackgroundTask(
-            apply_limit,
-            "version-retention-update",
-            None,
-        )
-        self._track_diag_task(task)
-        task.done.connect(
-            lambda _ok, token=token: self._on_retention_update_done(token)
-        )
-        task.finished.connect(lambda task=task: self._forget_diag_task(task))
-        task.start()
-
-    def _on_retention_update_done(self, token: int) -> None:
-        if not self._ui_alive() or token != self._retention_update_token:
-            return
-        self._retention_update_inflight = False
-        self._sync_feature_controls()
 
     def schedule_diagnostics_refresh(self, *, delay_ms: int = 0) -> None:
         if not self._ui_alive():
@@ -1976,10 +1933,8 @@ class SettingsDialog(QDialog):
             return
         if isinstance(result, dict):
             lines = list(result.get("lines") or [])
-            guarded_docs = result.get("guarded_docs")
         else:
             lines = ["diagnostics: unavailable"]
-            guarded_docs = None
         if self._diag_extra_lines:
             lines.extend(self._diag_extra_lines)
             self._diag_extra_lines.clear()
@@ -1987,12 +1942,6 @@ class SettingsDialog(QDialog):
         lines = self._with_latest_vault_audit(lines)
         self.diagnostic_text.setPlainText("\n".join(lines))
         self._render_diag_summary(lines, self._vault_audit_note)
-        if get_version_management_enabled():
-            self.stat.setText(
-                self._version_stat_text(guarded_docs if isinstance(guarded_docs, int) else None)
-            )
-        else:
-            self.stat.setText("版本管理已关闭；已有历史数据不会删除。")
 
     def _track_diag_task(self, task) -> None:
         self._diag_tasks.append(task)
@@ -2117,11 +2066,6 @@ class SettingsDialog(QDialog):
         self.powerpoint_btn.setEnabled(True)
         self.powerpoint_status.setText(str(result or "检测失败，请查看日志。"))
 
-    def showEvent(self, event):  # noqa: N802
-        # 版本库体积测量（rglob 全目录）只在对话框真正打开时惰性触发，放后台线程
-        super().showEvent(event)
-        self._refresh_vault_size()
-
     def closeEvent(self, event):  # noqa: N802
         if not self._confirm_close_with_unsaved_roots():
             event.ignore()
@@ -2137,10 +2081,24 @@ class SettingsDialog(QDialog):
         self._index_roots_inflight = False
         self._autostart_toggle_token += 1
         self._autostart_toggle_inflight = False
-        self._retention_update_token += 1
-        self._retention_update_inflight = False
         self._vault_size_inflight = False
         super().closeEvent(event)
+
+
+def _supports_storage(manager) -> bool:
+    probe = getattr(type(manager), "supports", None)   # 惰性后端：不为了问一句就把库打开
+    if callable(probe):
+        return bool(probe(manager, "set_storage_limit"))
+    return callable(getattr(type(manager), "set_storage_limit", None))
+
+
+def _storage_summary(state: dict) -> str:
+    text = f"已用 {_format_size_text(state['saved_bytes'])}"
+    if state.get("over_limit"):
+        text += "，超过上限，会在后台腾地方；新的保存照样留版"
+    elif state.get("last_error"):
+        text += f"。{state['last_error']}"
+    return text
 
 
 def _vault_size_bytes_off_ui() -> int:

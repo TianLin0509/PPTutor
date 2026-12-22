@@ -656,8 +656,6 @@ class DashboardView(QWidget):
         enabled_fn = getattr(self._win, "_version_feature_enabled", None)
         version_enabled = bool(enabled_fn()) if callable(enabled_fn) else version_mgr is not None
         version_summary = _version_summary(version_mgr if version_enabled else None)
-        protected = int(version_summary["protected_docs"])
-        total_versions = int(version_summary["total_versions"])
         rollback_docs = int(version_summary["rollback_docs"])
         version_available = bool(version_summary["available"])
 
@@ -695,8 +693,8 @@ class DashboardView(QWidget):
             "health": health_summary,
             "kpi_vals": [
                 (f"{file_count:,}", "PPT 文档", "全文可搜"),
-                (f"{rollback_docs:,}" if version_available else "—", "可回退 PPT",
-                 f"已留版 {protected:,} · 共 {total_versions:,} 版" if version_available else
+                (f"{rollback_docs:,}" if version_available else "—", "有历史版本",
+                 "改过的稿子，能回到之前" if version_available else
                  ("暂时读不到版本记录 · 点击查看" if version_enabled else "未开启 · 点击去设置开启")),
                 (f"{page_count:,}", "PPT 页", "命中即定位"),
                 (f"{recent_week:,}", "本周改动", "周一至今"),
@@ -706,7 +704,7 @@ class DashboardView(QWidget):
             "topics": age_buckets or top_folders,
             "week": week if any(week) else [0] * 7,
             "week_shield_text": (
-                f"已留版 {protected} 份 · {rollback_docs} 份可回退" if version_available
+                f"{rollback_docs} 份稿子能回到之前的版本" if version_available
                 else ("暂时读不到版本记录，请点击上方卡片查看" if version_enabled else
                       "版本管理未开启 · 开启后，每次保存可自动留存历史版本")),
             "recent": recents,
@@ -731,8 +729,6 @@ class DashboardView(QWidget):
         vm = getattr(self._win, "_version_mgr", None)
         version_enabled = self._version_is_enabled()
         version_summary = _version_summary(vm if version_enabled else None)
-        protected = int(version_summary["protected_docs"])
-        total_versions = int(version_summary["total_versions"])
         rollback_docs = int(version_summary["rollback_docs"])
         version_available = bool(version_summary["available"])
 
@@ -762,8 +758,8 @@ class DashboardView(QWidget):
         # KPI 数值
         self._kpi_vals = [
             (f"{file_count:,}", "PPT 文档", "全文可搜"),
-            (f"{rollback_docs:,}" if version_available else "—", "可回退 PPT",
-             f"已留版 {protected:,} · 共 {total_versions:,} 版" if version_available else
+            (f"{rollback_docs:,}" if version_available else "—", "有历史版本",
+             "改过的稿子，能回到之前" if version_available else
              ("暂时读不到版本记录 · 点击查看" if version_enabled else "未开启 · 点击去设置开启")),
             (f"{page_count:,}", "PPT 页", "命中即定位"),
             (f"{recent_week:,}", "本周改动", "周一至今"),
@@ -773,7 +769,7 @@ class DashboardView(QWidget):
         self._topics = top_folders
         self._week = week if any(week) else [0] * 7
         self._week_shield_text = (
-            f"已留版 {protected} 份 · {rollback_docs} 份可回退" if version_available
+            f"{rollback_docs} 份稿子能回到之前的版本" if version_available
             else ("暂时读不到版本记录，请点击上方卡片查看" if version_enabled else
                   "版本管理未开启 · 开启后，每次保存可自动留存历史版本"))
 
@@ -789,7 +785,7 @@ class DashboardView(QWidget):
                 # 方案 D：不显示孤零零的破折号——未开启时整张卡就是「开启版本留存」的行动入口
                 enabled = self._version_is_enabled()
                 num = "读取中" if enabled else "开启版本留存"
-                lab = "可回退 PPT" if enabled else "改坏了也能找回"
+                lab = "有历史版本" if enabled else "改坏了也能找回"
                 sub = sub if enabled else "每次保存自动留一版 · 点击开启"
                 self._kpi_nums[i].setObjectName("kpiAction")
             elif i == 1:
@@ -965,7 +961,7 @@ class _RecentRow(QFrame):
         menu.addAction("在搜索页预览", lambda: win.preview_path_in_search(self.path))
         menu.addAction("打开所在文件夹", lambda: win._open_folder_path(self.path))
         if getattr(win, "_version_mgr", None) is not None:
-            menu.addAction("查看版本历史", lambda: win._open_version_window_for(path=self.path))
+            menu.addAction("查看历史版本", lambda: win._open_version_window_for(path=self.path))
         menu.addSeparator()
         menu.addAction("复制文件（可粘贴到邮件 / 聊天）", lambda: win._copy_file_with_toast(self.path))
         menu.addAction("复制完整路径", lambda: (QApplication.clipboard().setText(self.path),

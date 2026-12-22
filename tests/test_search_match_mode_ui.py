@@ -81,24 +81,6 @@ def test_fuzzy_mode_zero_results_does_not_offer_switch(qtbot, tmp_path, saved):
     assert win._sugg_btns["fuzzy"].isHidden()
 
 
-def test_exact_mode_suppresses_unverifiable_history_hint(qtbot, tmp_path, saved):
-    """历史版本补搜没有原文可做整词核验，精确模式下会冒出 brand 之类的假命中，宁可不提示。"""
-    class _HistoryManager:
-        def search_history_details(self, _query: str, limit: int = 200):
-            raise AssertionError("exact mode must not run substring-only history FTS")
-
-    conn = db.connect(tmp_path / "h.db")
-    db.init_db(conn)
-    win = MainWindow(conn=conn, render_worker=_Stub(), version_mgr=_HistoryManager(), do_index=False)
-    qtbot.addWidget(win)
-    win.match_mode_combo.setCurrentText("精确匹配")
-
-    win._kick_history_search("RAN")
-
-    assert win._history_hint_pending_query == ""
-    assert not win._history_hint_timer.isActive()
-
-
 def test_remembered_exact_mode_is_restored_on_startup(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(main_window_mod, "get_search_exact_match", lambda: True)
     monkeypatch.setattr(main_window_mod, "set_search_exact_match", lambda _v: None)

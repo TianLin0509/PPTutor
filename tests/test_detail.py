@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import fixtures_gen as fx
 import pptx_finder.ui.main_window as main_window_mod
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QFileDialog, QLabel, QPushButton, QWidget
-from test_ui import PendingSearchWorker, StubRender, _index
+from PySide6.QtWidgets import QLabel, QWidget
+from test_ui import StubRender, _index
 
 from pptx_finder import db, indexer
 from pptx_finder.models import FileResult
@@ -25,7 +23,7 @@ class StubVerMgr:
         self._v = versions or []
         self._m = managed
 
-    def list_versions(self, path):
+    def list_versions_details(self, path):
         return self._v
 
     def is_managed(self, path):
@@ -54,7 +52,7 @@ def test_page_titles(tmp_path):
 def test_detail_meta_shows_pages(qtbot):
     dp = DetailPanel(theme.tok("raycast"))
     qtbot.addWidget(dp)
-    dp.update_for(_fr(page_count=12), versions=[])
+    dp.update_for(_fr(page_count=12), versions=0)
     assert "12" in dp._meta_label.text()
 
 
@@ -63,7 +61,7 @@ def test_detail_slim_button_emits_selected_path(qtbot):
     qtbot.addWidget(dp)
     fired = []
     dp.slim_requested.connect(lambda path: fired.append(path))
-    dp.update_for(_fr(path="C:/deck-a.pptx"), versions=[])
+    dp.update_for(_fr(path="C:/deck-a.pptx"), versions=0)
 
     dp._slim_btn.click()
 
@@ -77,7 +75,7 @@ def test_detail_slim_button_follows_file_action_enabled(qtbot):
     qtbot.addWidget(dp)
     fired = []
     dp.slim_requested.connect(lambda path: fired.append(path))
-    dp.update_for(_fr(path="C:/deck-a.pptx"), versions=[])
+    dp.update_for(_fr(path="C:/deck-a.pptx"), versions=0)
 
     dp.set_file_actions_enabled(False)
     assert dp._slim_btn.isEnabled() is False
@@ -89,219 +87,9 @@ def test_detail_slim_button_follows_file_action_enabled(qtbot):
     dp._slim_btn.click()
     assert fired == ["C:/deck-a.pptx"]
 
-    dp.update_for(_fr(path="C:/deck-a.pdf"), versions=[])
+    dp.update_for(_fr(path="C:/deck-a.pdf"), versions=0)
     dp.set_file_actions_enabled(True)
     assert dp._slim_btn.isEnabled() is False
-
-
-def test_detail_version_nodes(qtbot):
-    dp = DetailPanel(theme.tok("raycast"))
-    qtbot.addWidget(dp)
-    versions = [{"version_id": "v3", "ts": 3000, "page_count": 24},
-                {"version_id": "v2", "ts": 2000, "page_count": 22}]
-    dp.update_for(_fr(), versions)
-    assert len(dp._version_nodes) == 2
-
-
-def test_detail_version_node_shows_summary_preview_and_emits_request(qtbot, tmp_path):
-    image = tmp_path / "version.png"
-    pm = QPixmap(48, 27)
-    pm.fill(Qt.red)
-    assert pm.save(str(image))
-
-    dp = DetailPanel(theme.tok("raycast"))
-    qtbot.addWidget(dp)
-    fired = []
-    dp.preview_requested.connect(lambda version_id: fired.append(version_id))
-
-    dp.update_for(
-        _fr(),
-        [{"version_id": "v9", "ts": 3000, "page_count": 24, "changed": "summary-one", "thumb_path": str(image)}],
-    )
-
-    assert any("summary-one" in label.text() for label in dp.findChildren(QLabel, "verChanged"))
-    preview_labels = dp.findChildren(QLabel, "verPreview")
-    assert len(preview_labels) == 1
-    pixmap = preview_labels[0].pixmap()
-    assert pixmap is not None and not pixmap.isNull()
-
-    buttons = dp.findChildren(QPushButton, "verPreviewBtn")
-    assert len(buttons) == 1
-    buttons[0].click()
-    assert fired == ["v9"]
-
-
-def test_detail_no_version_no_nodes(qtbot):
-    dp = DetailPanel(theme.tok("raycast"))
-    qtbot.addWidget(dp)
-    dp.update_for(_fr(), versions=[])
-    assert len(dp._version_nodes) == 0
-    # 新文案：无版本提示「改存即留」，不再提「在设置里加目录」
-    assert "无需任何设置" in dp._version_box.itemAt(0).widget().text()
-
-
-def test_main_window_version_export_appends_pptx_extension(qtbot, tmp_path, monkeypatch):
-    calls = []
-    queued = []
-
-    class ExportMgr(StubVerMgr):
-        def export(self, p, v, d):
-            calls.append((p, v, d))
-            return True
-
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(),
-                     version_mgr=ExportMgr(), do_index=False)
-    qtbot.addWidget(win)
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: ("C:/detail-export", ""))
-
-    def fake_run_bg(fn, on_done=None, label=""):
-        queued.append((fn, on_done, label))
-        return True
-
-    monkeypatch.setattr(win, "_run_bg", fake_run_bg)
-
-    win._act_export_version("C:/deck-a.pptx", "v1")
-
-    assert queued and queued[-1][2] == "export"
-    assert queued[-1][0]() is True
-    assert calls == [("C:/deck-a.pptx", "v1", "C:/detail-export.pptx")]
-
-
-def test_main_window_version_export_skips_save_dialog_when_heavy_op_active(qtbot, tmp_path, monkeypatch):
-    dialogs = []
-    queued = []
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(),
-                     version_mgr=StubVerMgr(), do_index=False)
-    qtbot.addWidget(win)
-    win._active_heavy_op = "open"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: dialogs.append(args) or ("C:/out", ""))
-    monkeypatch.setattr(win, "_run_bg", lambda *args, **kwargs: queued.append((args, kwargs)) or False)
-
-    win._act_export_version("C:/deck-a.pptx", "v1")
-
-    assert dialogs == []
-    assert queued == []
-
-
-def test_main_window_version_export_skips_save_dialog_when_search_pending(qtbot, tmp_path, monkeypatch):
-    dialogs = []
-    queued = []
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(),
-                     version_mgr=StubVerMgr(), do_index=False)
-    qtbot.addWidget(win)
-    win._search_pending_req = 42
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: dialogs.append(args) or ("C:/out", ""))
-    monkeypatch.setattr(win, "_run_bg", lambda *args, **kwargs: queued.append((args, kwargs)) or False)
-
-    win._act_export_version("C:/deck-a.pptx", "v1")
-
-    assert dialogs == []
-    assert queued == []
-
-
-def test_main_window_version_restore_skips_confirm_when_search_pending(qtbot, tmp_path, monkeypatch):
-    confirms = []
-    queued = []
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(),
-                     version_mgr=StubVerMgr(), do_index=False)
-    qtbot.addWidget(win)
-    win._search_pending_req = 42
-    monkeypatch.setattr(win, "_confirm_restore", lambda: confirms.append("confirm") or True)
-    monkeypatch.setattr(win, "_run_bg", lambda *args, **kwargs: queued.append((args, kwargs)) or True)
-
-    win._act_restore_version("C:/deck-a.pptx", "v1")
-
-    assert confirms == []
-    assert queued == []
-
-
-def test_main_window_version_restore_loads_diff_before_confirm(qtbot, tmp_path, monkeypatch):
-    tasks = []
-    confirms = []
-    queued = []
-    calls = []
-    diff = {"lines": ["文本改动 1 页：P1。"]}
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-        def emit(self, value=None):
-            for callback in list(self.callbacks):
-                if value is None:
-                    callback()
-                else:
-                    callback(value)
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class DiffMgr(StubVerMgr):
-        def describe_version_diff(self, version_id):
-            calls.append(("diff", version_id))
-            return diff
-
-        def restore_to(self, p, v, dest=None):
-            calls.append(("restore", p, v, dest))
-            return True
-
-    monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(), version_mgr=DiffMgr(), do_index=False)
-    qtbot.addWidget(win)
-    monkeypatch.setattr(win, "_confirm_restore", lambda got=None: confirms.append(got) or True)
-    monkeypatch.setattr(win, "_run_bg", lambda fn, on_done=None, label="": queued.append((fn, on_done, label)) or True)
-    tasks.clear()
-
-    win._act_restore_version("C:/deck-a.pptx", "v1")
-
-    assert len(tasks) == 1
-    assert tasks[0].label == "version-restore-diff"
-    result = tasks[0].fn()
-    tasks[0].done.emit(result)
-    assert confirms == [diff]
-    assert queued and queued[-1][2] == "restore"
-    assert queued[-1][0]() is True
-    tasks[0].finished.emit()
-    assert ("C:/deck-a.pptx", "v1") not in win._restore_diff_inflight
-    assert calls == [("diff", "v1"), ("restore", "C:/deck-a.pptx", "v1", None)]
-
-
-def test_detail_version_actions_disabled_during_search_pending(qtbot, tmp_path):
-    vm = StubVerMgr(versions=[{"version_id": "v1", "ts": 1000, "page_count": 5}], managed=True)
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(), version_mgr=vm, do_index=False)
-    qtbot.addWidget(win)
-    win.search_box.setText("昇腾")
-    win._do_search()
-    win.result_list.setCurrentRow(0)
-    qtbot.waitUntil(lambda: len(win.detail_panel._version_nodes) >= 1, timeout=1000)
-    buttons = [
-        b for b in win.detail_panel.findChildren(QPushButton)
-        if b.text() in ("恢复", "导出")
-    ]
-    assert buttons and all(b.isEnabled() for b in buttons)
-
-    pending = PendingSearchWorker()
-    win._search_worker = pending
-    win.search_box.setText("new-query")
-    win._do_search()
-
-    assert pending.requests
-    assert all(not b.isEnabled() for b in buttons)
-    req_id, query, _mode = pending.requests[-1]
-
-    win._on_search_done(req_id, query, [], 12.0, "boom")
-
-    assert all(b.isEnabled() for b in buttons)
 
 
 def test_detail_outline_click_emits_page(qtbot):
@@ -320,7 +108,7 @@ def test_mainwindow_detail_embedded_tabs_load_on_select(qtbot, tmp_path):
     qtbot.addWidget(win)
     tabs = win.detail_panel.tabs
     assert tabs.objectName() == "detailTabs"
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["预览", "大纲", "版本", "详情"]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["预览", "大纲", "历史", "详情"]
     # 预览内容平移进 Tab1，objectName 与行为不变
     assert tabs.widget(0).findChild(QLabel, "previewImage") is win.image_label
 
@@ -457,143 +245,7 @@ def test_mainwindow_select_updates_detail(qtbot, tmp_path):
     win.search_box.setText("昇腾")
     win._do_search()
     win.result_list.setCurrentRow(0)
-    qtbot.waitUntil(lambda: len(win.detail_panel._version_nodes) >= 1, timeout=1000)
-
-
-def test_mainwindow_version_preview_runs_in_background_and_dedupes(qtbot, tmp_path, monkeypatch):
-    image = tmp_path / "preview.png"
-    pm = QPixmap(48, 27)
-    pm.fill(Qt.blue)
-    assert pm.save(str(image))
-    tasks = []
-    calls = []
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-        def emit(self, value=None):
-            for callback in list(self.callbacks):
-                if value is None:
-                    callback()
-                else:
-                    callback(value)
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class PreviewMgr(StubVerMgr):
-        def ensure_version_preview(self, version_id):
-            calls.append(version_id)
-            return str(image)
-
-    monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
-
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(), version_mgr=PreviewMgr(), do_index=False)
-    qtbot.addWidget(win)
-    win._cur = _fr(path="C:/deck-a.pptx")
-    win.detail_panel.update_for(win._cur, [{"version_id": "v1", "ts": 1000, "page_count": 5}])
-    tasks.clear()
-
-    win._request_version_preview("v1")
-    win._request_version_preview("v1")
-
-    assert len(tasks) == 1
-    assert tasks[0].label == "version-preview"
-    result = tasks[0].fn()
-    tasks[0].done.emit(result)
-    pixmap = win.detail_panel._version_preview_labels["v1"].pixmap()
-    assert pixmap is not None and not pixmap.isNull()
-    tasks[0].finished.emit()
-    assert calls == ["v1"]
-    assert "v1" not in win._version_preview_inflight
-
-
-def test_mainwindow_version_preview_does_not_resolve_lazy_backend_on_ui_thread(
-    qtbot, tmp_path, monkeypatch
-):
-    tasks = []
-    resolved = []
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class LazyManager:
-        def supports(self, name):
-            return name == "ensure_version_preview"
-
-        def __getattr__(self, name):
-            resolved.append(name)
-            if name == "ensure_version_preview":
-                return lambda _version_id: None
-            raise AttributeError(name)
-
-    monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
-    manager = LazyManager()
-    win = MainWindow(
-        conn=_index(tmp_path), render_worker=StubRender(), version_mgr=manager, do_index=False
-    )
-    qtbot.addWidget(win)
-    win._cur = _fr(path="C:/deck-a.pptx")
-
-    win._request_version_preview("v1")
-
-    assert resolved == []
-    task = next(task for task in tasks if task.label == "version-preview")
-    task.fn()
-    assert resolved == ["ensure_version_preview"]
-
-
-def test_history_hint_capability_check_does_not_resolve_lazy_backend_on_ui_thread(
-    qtbot, tmp_path
-):
-    resolved = []
-
-    class LazyManager:
-        def supports(self, name):
-            return name == "search_history_details"
-
-        def __getattr__(self, name):
-            resolved.append(name)
-            if name == "search_history_details":
-                return lambda _query, limit=200: {"total": 0, "rows": []}
-            raise AttributeError(name)
-
-    manager = LazyManager()
-    win = MainWindow(
-        conn=_index(tmp_path), render_worker=StubRender(), version_mgr=manager, do_index=False
-    )
-    qtbot.addWidget(win)
-    win.search_box.setText("AI")
-
-    win._kick_history_search("AI")
-
-    assert resolved == []
-    assert win._history_hint_timer.isActive()
+    qtbot.waitUntil(lambda: "页" in win.detail_panel._meta_label.text(), timeout=1000)
 
 
 def test_mainwindow_detail_update_loads_versions_in_background(qtbot, tmp_path, monkeypatch):
@@ -625,8 +277,8 @@ def test_mainwindow_detail_update_loads_versions_in_background(qtbot, tmp_path, 
             tasks.append(self)
 
     class CountingVersions:
-        def list_versions(self, path):
-            calls.append(("list_versions", path))
+        def list_versions_details(self, path):
+            calls.append(("list_versions_details", path))
             return [{"version_id": "v1", "ts": 1000, "page_count": 5}]
 
     monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
@@ -649,8 +301,8 @@ def test_mainwindow_detail_update_loads_versions_in_background(qtbot, tmp_path, 
     tasks[-1].done.emit(result)
     tasks[-1].finished.emit()
 
-    assert calls == [("list_versions", "C:/deck-a.pptx"), ("page_titles", 1)]
-    assert len(win.detail_panel._version_nodes) == 1
+    assert calls == [("list_versions_details", "C:/deck-a.pptx"), ("page_titles", 1)]
+    assert win.detail_panel.tabs.tabText(2) == "历史"
 
 
 def test_mainwindow_detail_update_reuses_inflight_same_file(qtbot, tmp_path, monkeypatch):
@@ -682,8 +334,8 @@ def test_mainwindow_detail_update_reuses_inflight_same_file(qtbot, tmp_path, mon
             tasks.append(self)
 
     class CountingVersions:
-        def list_versions(self, path):
-            calls.append(("list_versions", path))
+        def list_versions_details(self, path):
+            calls.append(("list_versions_details", path))
             return [{"version_id": "v1", "ts": 1000, "page_count": 5}]
 
     monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
@@ -708,7 +360,7 @@ def test_mainwindow_detail_update_reuses_inflight_same_file(qtbot, tmp_path, mon
     detail_tasks[0].done.emit(result)
     detail_tasks[0].finished.emit()
 
-    assert calls == [("list_versions", "C:/deck-a.pptx"), ("page_titles", 1)]
+    assert calls == [("list_versions_details", "C:/deck-a.pptx"), ("page_titles", 1)]
 
     win._update_detail()
 
@@ -769,7 +421,7 @@ def test_mainwindow_selection_clear_resets_detail_panel(qtbot, tmp_path):
     win._cur = current
     win.detail_panel.update_for(
         current,
-        [{"version_id": "v1", "ts": 1000, "page_count": 12}],
+        1,
     )
     win.detail_panel.set_outline([(1, "cover")])
 
@@ -777,7 +429,7 @@ def test_mainwindow_selection_clear_resets_detail_panel(qtbot, tmp_path):
 
     assert win._cur is None
     assert win.detail_panel._path is None
-    assert win.detail_panel._version_nodes == []
+    assert win.detail_panel.timeline.path() == ""
     assert "12" not in win.detail_panel._meta_label.text()
 
 
@@ -861,38 +513,3 @@ def test_mainwindow_detail_update_force_supersedes_same_file_inflight(qtbot, tmp
 
     detail_tasks = [task for task in tasks if task.label == "detail-load"]
     assert [task.label for task in detail_tasks] == ["detail-load", "detail-load"]
-
-
-def test_version_tab_dot_matches_detail_has_versions(qtbot, tmp_path):
-    """红点语义迁到「版本」Tab 标题：出现规则与 _detail_has_versions 一致；
-    已在看「版本」Tab 时红点隐去（对应原"面板已开则不显点"）。"""
-    vm = StubVerMgr(versions=[{"version_id": "v1", "ts": 1000, "page_count": 5}])
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(), version_mgr=vm, do_index=False)
-    qtbot.addWidget(win)
-    win.search_box.setText("昇腾")
-    win._do_search()
-    win.result_list.setCurrentRow(0)
-
-    assert win._detail_has_versions(win._cur.path, vm) is True
-    qtbot.waitUntil(lambda: not win._detail_dot.isHidden(), timeout=8000)  # 有版本 → 版本 Tab 红点
-    # 红点挂在 Tab 条上，指向「版本」Tab
-    assert win._detail_dot.parentWidget() is win.detail_panel.tabs.tabBar()
-
-    win.detail_panel.tabs.setCurrentIndex(win.detail_panel.version_tab_index())
-    assert win._detail_dot.isHidden()            # 已在看版本 → 红点隐去
-
-    win.detail_panel.tabs.setCurrentIndex(0)
-    assert not win._detail_dot.isHidden()        # 离开版本 Tab → 红点回来（复用缓存，不重复查库）
-
-
-def test_version_tab_dot_hidden_without_versions(qtbot, tmp_path):
-    vm = StubVerMgr(versions=[])
-    win = MainWindow(conn=_index(tmp_path), render_worker=StubRender(), version_mgr=vm, do_index=False)
-    qtbot.addWidget(win)
-    win.search_box.setText("昇腾")
-    win._do_search()
-    win.result_list.setCurrentRow(0)
-
-    assert win._detail_has_versions(win._cur.path, vm) is False
-    qtbot.wait(2 * win._DETAIL_DOT_DELAY_MS + 120)  # 给红点后台检查足够时间
-    assert win._detail_dot.isHidden()            # 无版本 → 无红点

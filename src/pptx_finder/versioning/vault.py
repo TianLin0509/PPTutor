@@ -679,27 +679,6 @@ def _part_bucket(name: str) -> str:
     return "other"
 
 
-def manifest_diff(doc_id: str, old_version_id: str | None, new_version_id: str) -> dict:
-    new_parts = dict(manifest_for(doc_id, new_version_id).get("parts") or {})
-    old_parts = dict(manifest_for(doc_id, old_version_id).get("parts") or {}) if old_version_id else {}
-    old_names = set(old_parts)
-    new_names = set(new_parts)
-    added = new_names - old_names
-    removed = old_names - new_names
-    changed = {name for name in (old_names & new_names) if old_parts.get(name) != new_parts.get(name)}
-    buckets: dict[str, dict[str, int]] = {}
-    for kind, names in (("added", added), ("removed", removed), ("changed", changed)):
-        for name in names:
-            row = buckets.setdefault(_part_bucket(name), {"added": 0, "removed": 0, "changed": 0})
-            row[kind] += 1
-    return {
-        "added_parts": len(added),
-        "removed_parts": len(removed),
-        "changed_parts": len(changed),
-        "buckets": buckets,
-    }
-
-
 def _raw_file_hash(path: str) -> str:
     h = xxhash.xxh64()
     with open(ext_path(path), "rb") as f:

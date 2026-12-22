@@ -25,7 +25,6 @@ from ..config import (
     get_vault_max_mb,
     set_version_vault_dir,
     set_vault_max_mb,
-    validate_version_vault_dir,
 )
 from ..path_policy import explicit_project_output_roots, is_project_output_path
 from . import capacity, store, vault
@@ -42,7 +41,6 @@ _EDITED_ONLY_SINCE = "edited_only_since"
 _MIN_FREE_DISK_BYTES = 1024**3
 _RECLAIM_MIN_INTERVAL_SEC = 6 * 3600.0
 _MAINTENANCE_START_DELAY_SEC = 600.0
-_DIFF_SAMPLE_LIMIT = 6
 _DEFAULT_VAULT_HEAVY_MAINTENANCE_INTERVAL_SEC = 7 * 24 * 60 * 60
 _DEFAULT_GHOST_GRACE_SEC = 30 * 24 * 60 * 60
 _DEFAULT_QUARANTINE_KEEP_PER_DOC = 10
@@ -98,80 +96,6 @@ def first_changed_page(changed) -> int:
     """「改了第 3、5 页」→ 3；说不清改在哪一页就从第 1 页看起。"""
     match = re.search(r"第\s*(\d+)", str(changed or ""))
     return int(match.group(1)) if match else 1
-
-
-def _token_set(text: str) -> set[str]:
-    return {tok for tok in str(text or "").split() if tok.strip()}
-
-
-def _page_text_diff(old_pages, new_pages) -> dict:
-    old = {int(r["page_no"]): str(r["content"] or "") for r in old_pages}
-    new = {int(r["page_no"]): str(r["content"] or "") for r in new_pages}
-    old_keys = set(old)
-    new_keys = set(new)
-    added_pages = sorted(new_keys - old_keys)
-    removed_pages = sorted(old_keys - new_keys)
-    changed_pages = []
-    added_terms: list[str] = []
-    removed_terms: list[str] = []
-    for page in sorted(old_keys & new_keys):
-        if old.get(page) == new.get(page):
-            continue
-        changed_pages.append(page)
-        old_terms = _token_set(old.get(page, ""))
-        new_terms = _token_set(new.get(page, ""))
-        for tok in sorted(new_terms - old_terms):
-            if tok not in added_terms:
-                added_terms.append(tok)
-        for tok in sorted(old_terms - new_terms):
-            if tok not in removed_terms:
-                removed_terms.append(tok)
-    return {
-        "added_pages": added_pages,
-        "removed_pages": removed_pages,
-        "changed_pages": changed_pages,
-        "added_terms": added_terms[:_DIFF_SAMPLE_LIMIT],
-        "removed_terms": removed_terms[:_DIFF_SAMPLE_LIMIT],
-    }
-
-
-def _diff_summary(version, previous, text_diff: dict, package_diff: dict) -> list[str]:
-    lines: list[str] = []
-    if previous is None:
-        lines.append("首个版本，可作为恢复基线。")
-    page_delta = int(version["page_count"] or 0) - (int(previous["page_count"] or 0) if previous else 0)
-    if page_delta > 0:
-        lines.append(f"新增 {page_delta} 页。")
-    elif page_delta < 0:
-        lines.append(f"减少 {abs(page_delta)} 页。")
-    changed_pages = text_diff.get("changed_pages") or []
-    if changed_pages:
-        sample = ", ".join(f"P{p}" for p in changed_pages[:8])
-        lines.append(f"文本改动 {len(changed_pages)} 页：{sample}。")
-    if text_diff.get("added_pages"):
-        lines.append("新增页面：" + ", ".join(f"P{p}" for p in text_diff["added_pages"][:8]) + "。")
-    if text_diff.get("removed_pages"):
-        lines.append("删除页面：" + ", ".join(f"P{p}" for p in text_diff["removed_pages"][:8]) + "。")
-    buckets = package_diff.get("buckets") or {}
-    media = buckets.get("media") or {}
-    if any(media.get(k, 0) for k in ("added", "removed", "changed")):
-        lines.append(
-            "图片/媒体变化："
-            f"+{media.get('added', 0)} -{media.get('removed', 0)} 改{media.get('changed', 0)}。"
-        )
-    charts = buckets.get("charts") or {}
-    if any(charts.get(k, 0) for k in ("added", "removed", "changed")):
-        lines.append(
-            "图表变化："
-            f"+{charts.get('added', 0)} -{charts.get('removed', 0)} 改{charts.get('changed', 0)}。"
-        )
-    if not lines:
-        changed_parts = int(package_diff.get("changed_parts") or 0)
-        if changed_parts:
-            lines.append(f"结构/样式微调：{changed_parts} 个内部部件变化。")
-        else:
-            lines.append("未检测到明显文本或页面变化。")
-    return lines[:6]
 
 
 class VersionManager:
@@ -493,23 +417,6 @@ class VersionManager:
         with self._vault_location_lock, self._lock, vault._VAULT_MIGRATION_LOCK:
             set_vault_max_mb(int(max_mb))
             return self._apply_storage_limit_locked()
-
-    def configure_storage(self, path: str, max_mb: int, *, migrate=True, progress_cb=None) -> dict:
-        from ..config import data_dir
-        if int(max_mb) < 0:
-            raise ValueError('容量上限不能为负数')
-        raw = str(path or '').strip()
-        destination = Path(os.path.abspath(raw or str(data_dir()/'vault')))
-        error = validate_version_vault_dir(str(destination))
-        if error:
-            raise ValueError(error)
-        current = Path(self._db_path).parent if self._db_path else vault._vault_dir_no_create()
-        if os.path.normcase(str(destination)) != os.path.normcase(str(current)):
-            if migrate:
-                self.migrate_vault_dir(destination, progress_cb=progress_cb, config_value=raw)
-            else:
-                self.switch_vault_dir(destination, config_value=raw)
-        return self.set_storage_limit(max_mb)
 
     def move_path(self, src_path: str, dest_path: str) -> bool:
         """Bind a filesystem move/rename to the existing doc id when possible."""
@@ -871,26 +778,6 @@ class VersionManager:
         with self._detail_connection() as conn:
             return store.summary_stats(conn)
 
-    def preview_ghost_cleanup(self) -> dict:
-        """Return the current manual-cleanup impact without racing a snapshot."""
-        with self._vault_maintenance_lock:
-            with self._vault_location_lock:
-                with self._lock:
-                    return vault.reap_ghost_docs(self._conn, dry_run=True)
-
-    def reap_ghost_docs_now(self) -> dict:
-        """Manually remove expired/missing documents under all vault locks.
-
-        GC must not inspect the object pool between a snapshot writing its
-        objects and committing the referencing DB row.  The old settings-page
-        implementation used an independent SQLite connection and could delete
-        those in-flight objects as apparent orphans.
-        """
-        with self._vault_maintenance_lock:
-            with self._vault_location_lock:
-                with self._lock:
-                    return vault.reap_ghost_docs(self._conn, dry_run=False)
-
     def recent_history(self, limit: int = 200) -> list[dict]:
         """改过的稿子，最近的在前。从没改过、只有孤零零一版的旧留底不列。"""
         with self._detail_connection() as conn:
@@ -1068,50 +955,6 @@ class VersionManager:
         """历史页关掉后调用：不留临时文件，也不占着 PowerPoint。"""
         with self._preview_lock:
             self._drop_preview_deck()
-
-    def describe_version_diff(self, version_id: str) -> dict:
-        with self._vault_location_lock:
-            if self._db_path is None:
-                with self._lock:
-                    return self._describe_version_diff_on_conn(self._conn, version_id)
-            conn = store.connect(self._db_path)
-            try:
-                conn.isolation_level = None
-                return self._describe_version_diff_on_conn(conn, version_id)
-            finally:
-                conn.close()
-
-    @staticmethod
-    def _describe_version_diff_on_conn(conn, version_id: str) -> dict:
-        version = store.get_version(conn, version_id)
-        if not version:
-            return {"version_id": version_id, "ok": False, "lines": ["版本不存在或已被清理。"]}
-        previous = store.previous_version(
-            conn,
-            version["doc_id"],
-            float(version["ts"] or 0),
-            version["version_id"],
-        )
-        old_pages = store.version_pages(conn, previous["version_id"]) if previous is not None else []
-        new_pages = store.version_pages(conn, version_id)
-        text_diff = _page_text_diff(old_pages, new_pages)
-        package_diff = vault.manifest_diff(
-            version["doc_id"],
-            previous["version_id"] if previous is not None else None,
-            version_id,
-        )
-        lines = _diff_summary(version, previous, text_diff, package_diff)
-        return {
-            "version_id": version_id,
-            "ok": True,
-            "previous_version_id": previous["version_id"] if previous is not None else "",
-            "page_count": int(version["page_count"] or 0),
-            "previous_page_count": int(previous["page_count"] or 0) if previous is not None else 0,
-            "changed": str(version["changed"] or ""),
-            "text": text_diff,
-            "package": package_diff,
-            "lines": lines,
-        }
 
     # ---------- Restore / export ----------
     def last_restore_error(self) -> str:
@@ -1391,7 +1234,7 @@ class VersionManager:
             and str(version["health"] or "ok") != "ok"
         }
         keep_limit = self._keep_per_doc
-        if keep_limit <= 0 or len(vers) <= 2:
+        if keep_limit <= 0 or len(vers) <= 1:
             return   # 0 = 用户明确选了「全部保留」
         if self._stores_whole_file(vers[0]):
             keep_limit = min(keep_limit, WHOLE_FILE_KEEP)
