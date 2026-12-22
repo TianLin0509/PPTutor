@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .. import actions, renderer, db as search_db
 from ..config import (
+    ext_path,
     PPTX_EXT,
     get_version_keep_per_doc,
     get_version_vault_dir,
