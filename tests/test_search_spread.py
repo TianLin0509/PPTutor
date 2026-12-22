@@ -260,3 +260,14 @@ def test_folded_copies_keep_their_paths_when_folder_hits_join(conn):
     rows = search.search(conn, "star")
     folded = next(r for r in rows if "方案" in r.name)
     assert len(folded.duplicate_paths) == 2 and sum("方案" in r.name for r in rows) == 1
+
+
+def test_numbers_joined_by_hyphen_stay_together():
+    """「3-7」是一个编号：拆成 3 和 7 会把「7-3」也当成命中。"""
+    def norms(query):
+        return [u.norm for u in search_terms.literal_units(query)[0]]
+
+    assert norms("report 3-7") == ["report", "3-7"]
+    assert norms("1-6月经营") == ["1-6", "月经营"]
+    assert norms("AI-人才") == ["ai", "人才"]
+    assert norms("5g-6g") == ["5g", "6g"]

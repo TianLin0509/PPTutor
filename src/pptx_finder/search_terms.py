@@ -25,7 +25,8 @@ FILLER_WORDS = frozenset({
     "关于", "有关", "相关", "那个", "这个", "那份", "这份", "一份", "一下", "最新", "最新版",
 })
 
-_RUN_RE = re.compile(rf"[0-9a-z]+(?:[._+][0-9a-z]+)*|[{CJK_RANGES}]+|[^\W_]+", re.IGNORECASE)
+#: 数字之间的连字符属于这个数（「3-7」「2026-12」），拆开会把「7-3」也当成命中。
+_RUN_RE = re.compile(rf"[0-9a-z]+(?:(?:[._+]|(?<=[0-9])-(?=[0-9]))[0-9a-z]+)*|[{CJK_RANGES}]+|[^\W_]+", re.IGNORECASE)
 _CJK_RE = re.compile(rf"[{CJK_RANGES}]")
 #: 中文长串里几乎不可能是词内成分的虚字，直接当分隔。
 _HARD_SPLIT_RE = re.compile(r"[的和与及]")
