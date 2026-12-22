@@ -1,6 +1,7 @@
 """检索：FTS5 内容命中 + 文件名命中，按相关度+修改时间排序，生成高亮片段。"""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -12,7 +13,7 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 from functools import lru_cache
 
-from . import cluster, namequery, search_relax
+from . import cluster, namequery, search_relax, search_spread, search_terms
 from .models import FileResult, SearchHit
 from .ranking import (
     result_sort_key,
@@ -27,6 +28,14 @@ log = logging.getLogger(__name__)
 # 排序权重
 W_REL = 0.60      # 内容相关度（bm25）
 W_RECENCY = 0.25  # 修改时间（越新越高）
+#: 时间新鲜度按半衰期衰减，以本次结果里最新的一份为基准。原先按「最旧→最新」线性
+#: 归一化：库里只要有一份十年前的稿子，近两年的新旧就几乎分不出差别——真实库里搜
+#: 「新员工」，2022 年的稿子排在 2026 年 12 月的前面。
+RECENCY_HALF_LIFE_SEC = 180 * 86400.0
+W_NAME_RECENCY = 0.60   # 都在文件名里命中时，用户几乎总是要最近那份
+W_TITLE = 0.35          # 封面 / 页标题命中：说明这份稿子就是讲这个的
+W_SPREAD_PAGES = 0.15   # 命中页数（饱和）：通篇在讲，胜过顺带一提
+JUNK_NAME_PENALTY = 0.20
 NAME_BONUS = 0.50  # 文件名命中加分
 MAX_HITS_PER_FILE = 10
 # 「任意文件名」模式的文件名 FTS 候选上限：全盘盘点后 3000 会稳定截断召回
@@ -57,10 +66,12 @@ def _case_rank_needles(query: str) -> list[str]:
     not affect a case comparison.
     """
     normalized = unicodedata.normalize("NFKC", query or "")
+    # 全小写多半是图省事，不代表「只要小写」：搜 ai bp 不该让 AI BP.pptx 排到后面。
+    # 用户特意按了 Shift 才算大小写信号。
     return [
         token
         for token in _ASCII_CASE_TOKEN_RE.findall(normalized)
-        if any(ch.isalpha() for ch in token)
+        if any(ch.isupper() for ch in token)
     ]
 
 
@@ -333,6 +344,37 @@ def _first_verified_page(conn, fid: int, clause: str, nw: str) -> int | None:
     return None
 
 
+def _text_contains(raw_norm: str, needle: str, *, exact_match: bool) -> bool:
+    """原文核验。中文词允许被排版拆开（标题里手动换行、字间加空格），其余逐字比对。"""
+    if exact_match:
+        if contains_exact_word(raw_norm, needle):
+            return True
+    elif needle in raw_norm:
+        return True
+    pattern = _layout_break_pattern(needle)
+    return pattern is not None and pattern.search(raw_norm) is not None
+
+
+@lru_cache(maxsize=256)
+def _layout_break_pattern(needle: str) -> re.Pattern[str] | None:
+    """「智能调度方案」要能找到标题里写成「智能调度⏎方案」的那页。
+
+    只放行空白，不放行标点；而且只在挨着中文的位置放行，英文单词和型号数字
+    （3.5G / 35G、AI RAN / AIRAN）仍旧必须原样连续。
+    """
+    compact = _WS_RE.sub("", needle)
+    if len(compact) < 2 or compact.isascii():
+        return None
+    parts = [re.escape(compact[0])]
+    for left, right in zip(compact, compact[1:]):
+        if not (left.isascii() and right.isascii()):
+            parts.append(r"\s*")
+        parts.append(re.escape(right))
+    head = r"(?<![0-9A-Za-z])" if compact[0].isascii() and compact[0].isalnum() else ""
+    tail = r"(?![0-9A-Za-z])" if compact[-1].isascii() and compact[-1].isalnum() else ""
+    return re.compile(head + "".join(parts) + tail)
+
+
 def _recall(
     conn,
     words: list[str],
@@ -396,10 +438,7 @@ def _recall(
             fid, pg = r["file_id"], r["page_no"]
             raw = r["raw_text"] or ""
             raw_norm = _normalized_for_verify(raw, case_sensitive=case_sensitive)
-            if all(
-                contains_exact_word(raw_norm, nw) if exact_match else nw in raw_norm
-                for nw in nws
-            ):
+            if all(_text_contains(raw_norm, nw, exact_match=exact_match) for nw in nws):
                 content.setdefault(fid, []).append((pg, r["rank"], raw, raw_norm))
     except sqlite3.OperationalError as e:
         db_error = str(e).casefold()
@@ -416,6 +455,37 @@ def _recall(
     return content
 
 
+def _recency(mtime: float, newest: float) -> float:
+    return 0.5 ** (max(0.0, newest - mtime) / RECENCY_HALF_LIFE_SEC)
+
+
+_JUNK_NAME_RE = re.compile(r"^(?:tmp[0-9a-z_]{6,}|~.*|[0-9a-f]{16,}|\d{1,4}|[0-9a-f-]{32,40})$")
+
+
+def _is_junk_name(name: str) -> bool:
+    """tmp9zepzltz.pptx、046.pptx 这类名字说明不了内容：同等条件下让位给有名字的那份。"""
+    return _JUNK_NAME_RE.match(_stem_name(name).casefold()) is not None
+
+
+def _title_strength(pages, needles: list[str]) -> float:
+    """命中落在封面 → 1.0，落在某页标题 → 0.6，只在正文里 → 0。
+
+    解析时没有单独存标题，用「该页第一行非空文字」近似；封面通常字少，整页都算。
+    """
+    best = 0.0
+    for page_no, _rank, _raw, raw_norm in pages[:40]:
+        text = raw_norm.strip()
+        if page_no == 1 and len(text) <= 400:
+            head, value = text, 1.0
+        else:
+            head, value = text.split("\n", 1)[0][:80], 0.6
+        if value > best and all(n in head for n in needles):
+            best = value
+            if best >= 1.0:
+                break
+    return best
+
+
 def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = None,
                    limit: int = 200, exts: tuple[str, ...] | None = None,
                    case_sensitive: bool = False,
@@ -429,6 +499,8 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
     terms, phrases = parse_query(query)
     if not terms and not phrases:
         return []
+    # 「AI & 最优化」里的 & 不含任何可检索的字，不能要求它必须出现
+    terms = [t for t in terms if char_match(t)] or terms
     needles = [
         normalize(x, case_sensitive=case_sensitive)
         for x in (phrases + terms)
@@ -463,13 +535,20 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
     # 文件名命中：索引期维护 name_norm + file_names_fts。查询先走 FTS 收窄候选，再用
     # name_norm 字面子串做最终验证，避免每次搜索都把 files 全表拉到 Python 逐行 normalize。
     name_hits: set[int] = set()
-    nterms = [
-        normalize(t, case_sensitive=case_sensitive)
-        for t in (terms + phrases)
-        if t.strip()
-    ]
+    # 文件名按「中英文交界也算分词」核验：搜「AI人才」要能找到《AI范式下组织人才建设》，
+    # 和用户手动加空格搜「AI 人才」一致；引号里的短语仍旧要求连续。
+    name_units, _split = search_terms.literal_units(query)
+    if case_sensitive:
+        nterms = [
+            normalize(t, case_sensitive=True) for t in (terms + phrases) if t.strip()
+        ]
+    else:
+        nterms = [u.norm for u in name_units]
     if nterms:
-        clauses = [c for c in (char_match(t) for t in (terms + phrases)) if c]
+        clauses = (
+            [c for c in (char_match(t) for t in (terms + phrases)) if c]
+            if case_sensitive else [u.clause for u in name_units]
+        )
         if clauses:
             match = " AND ".join(clauses)
             try:
@@ -550,8 +629,7 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
 
     ranks = [item[3] for item in raw_items if item[3] is not None]
     rmin, rmax = (min(ranks), max(ranks)) if ranks else (0.0, 0.0)
-    mtimes = [item[0]["mtime"] for item in raw_items]
-    mmin, mmax = min(mtimes), max(mtimes)
+    mmax = max(item[0]["mtime"] for item in raw_items)
 
     def rel_norm(b: float | None) -> float:
         if b is None:
@@ -561,18 +639,18 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
         return (rmax - b) / (rmax - rmin)
 
     def rec_norm(m: float) -> float:
-        if mmax == mmin:
-            return 1.0
-        return (m - mmin) / (mmax - mmin)
+        return _recency(m, mmax)
 
     def name_bonus(name: str, name_norm: str | None = None) -> float:
-        """文件名命中质量分级：完全匹配 > 前缀 > 普通包含（让搜 b.pptx 时 b.pptx 居首）。"""
+        """文件名命中质量：完全匹配绝对优先（搜 b.pptx 时 b.pptx 居首），其余看占比。
+
+        不再给「以查询词开头」单独加分：公司稿子的名字常以日期、项目名开头，词在前在后
+        说明不了什么，却足以盖过两年的新旧差别。
+        """
         nstem = _stem_name(name_norm or normalize(name))
         if q_stem and nstem == q_stem:
-            return 2.0   # 文件名完全匹配 → 绝对优先（盖过 内容0.6+时间0.25+包含0.5=1.35）
-        if q_stem and nstem.startswith(q_stem):
-            return 1.0   # 前缀匹配
-        return NAME_BONUS  # 普通包含（0.50）
+            return 2.0
+        return NAME_BONUS + 0.05 * min(1.0, len(q_stem) / max(1, len(nstem)))
 
     query_exact = _compact_normalized(query, case_sensitive=case_sensitive)
     results: list[FileResult] = []
@@ -630,11 +708,21 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
                 )
                 for _page_no, _rank, raw, _raw_norm in pages
             )
-        score = (
-            W_REL * rel_norm(best_rank)
-            + W_RECENCY * rec_norm(row["mtime"])
-            + (name_bonus(row["name"], normalized_name) if name_hit else 0.0)
-        )
+        if name_hit:
+            score = (
+                name_bonus(row["name"], normalized_name)
+                + W_NAME_RECENCY * rec_norm(row["mtime"])
+                + 0.03 * rel_norm(best_rank)
+            )
+        else:
+            score = (
+                W_REL * rel_norm(best_rank)
+                + W_RECENCY * rec_norm(row["mtime"])
+                + W_TITLE * _title_strength(pages, needles)
+                + W_SPREAD_PAGES * min(1.0, len(pages) / 8)
+            )
+        if _is_junk_name(row["name"]):
+            score -= JUNK_NAME_PENALTY
         results.append(FileResult(
             file_id=row["id"], path=row["path"], name=row["name"], ext=row["ext"],
             mtime=row["mtime"], size=row["size"], page_count=row["page_count"],
@@ -663,7 +751,7 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
         sort_keys or ("relevance",),
         descending=bool(descending),
     )
-    return _collapse_exact_duplicates(ordered)[:limit]
+    return _collapse_copies(conn, ordered[:max(limit * 2, limit + 50)])[:limit]
 
 
 def _is_exact_hash(value: str) -> bool:
@@ -709,6 +797,259 @@ _RELAX_TRIGGER_MAX_STRICT = 40
 #: 模糊（编辑距离）比别名贵好几个量级，只在严格几乎没结果时才兜底。
 _FUZZY_TRIGGER_MAX_STRICT = 3
 _RELAX_VARIANT_LIMIT = 4
+#: 严格结果少于这么多时，才把中文长串继续拆词去找。
+_SEGMENT_TRIGGER = 15
+#: 结果少于这么多时，才补「词散落在不同页」和「只找到其中几个词」的稿子。
+_SCARCE_TRIGGER = 1
+_LOOSE_MIN_COVER = 0.55
+_LOOSE_LIMIT = 30
+
+
+def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, group_similar,
+                 sort_keys, descending, exact_match, cancel) -> list[FileResult]:
+    """在严格结果之上补「词分散在文件名 / 文件夹 / 正文」的稿子。
+
+    四步，越往后越宽，前面够用就不往后走：
+      1. 用户自己分开的词（含中英文交界）在文件名、文件夹、正文里合起来找齐 —— 每个词都
+         原样命中，视同正常结果参与排序；
+      2. 中文长串按用户自己的语料拆词，再找齐；
+      3. 词都有，但散在同一份稿子的不同页（2026-06 定过「多词只认同页」以免结果太多，
+         所以只在结果很少时补，且排在最后）；
+      4. 还是很少：只找到其中大部分词的，标明缺了哪个。
+    """
+    deadline = search_spread.Deadline(search_spread.TIME_BUDGET_SEC, cancel)
+    units, _split = search_terms.literal_units(query)
+    if not units or len(units) > search_terms.MAX_UNITS:
+        return strict
+    seen = {row.file_id for row in strict}
+    for row in strict:
+        seen.update(getattr(row, "_dup_ids", ()))
+    normalizer = lambda raw: _normalized_for_verify(raw, case_sensitive=False)  # noqa: E731
+    found: list[FileResult] = []
+    text_index = search_spread.TextIndex(conn)
+
+    def stage(stage_units, *, kind: str, min_cover: float = 1.0, keep=None, cap: int = 0) -> None:
+        hits = search_spread.find(
+            conn, stage_units, text_index=text_index, exts=exts, scope=scope, whole_word=exact_match,
+            min_cover=min_cover, skip=seen.__contains__, deadline=deadline)
+        if keep is not None:
+            hits = [h for h in hits if keep(h, len([u for u in stage_units if not u.optional]))]
+        hits = search_spread.attach_pages(
+            conn, hits, stage_units, normalizer=normalizer, whole_word=exact_match, deadline=deadline)
+        if cap:
+            hits = hits[:cap]
+        if not hits:
+            return
+        newest = max([h.mtime for h in hits] + [r.mtime for r in strict])
+        required = [u for u in stage_units if not u.optional]
+        full = (1 << len(required)) - 1
+        ids = [h.file_id for h in hits]
+        records = {r["id"]: r for r in conn.execute(
+            f"SELECT * FROM files WHERE id IN ({','.join('?' * len(ids))})", ids)}
+        for hit in hits:
+            record = records.get(hit.file_id)
+            if record is None:
+                continue
+            seen.add(hit.file_id)
+            found.append(_spread_result(
+                record, hit, required, full, kind=kind, newest=newest,
+                query=query, case_sensitive=case_sensitive))
+
+    def total() -> int:
+        return len(strict) + len(found)
+
+    def anchored(hit, _n) -> bool:
+        return bool(hit.in_name or hit.in_dir)
+
+    # 大小写敏感是用户明确要的「逐字一致」，这里的核验不区分大小写，不能掺进去
+    if case_sensitive:
+        return strict
+    marked = search_terms.mark_fillers(units)
+    # 只打了一个词（或没加空格）而结果已经够多时，说明原样就搜得到，不必再花时间
+    if len(query.split()) > 1 or total() < _RELAX_TRIGGER_MAX_STRICT:
+        stage(units, kind="cross", keep=anchored)
+    if any(u.optional for u in marked) and '"' not in query:
+        # 「MSG 胶片」「关于节能的材料」：去掉顺口带上的词，等于直接搜剩下的词
+        core = " ".join(u.norm for u in marked if not u.optional)
+        for row in _search_strict(
+                conn, core, scope=scope, limit=limit, exts=exts, group_similar=group_similar,
+                exact_match=exact_match):
+            if row.file_id not in seen:
+                seen.add(row.file_id)
+                found.append(row)
+        if total() < _SEGMENT_TRIGGER:
+            stage(marked, kind="cross", keep=anchored)
+    segmented = marked
+    if total() < _SEGMENT_TRIGGER and not deadline.hit():
+        counter = search_spread.CorpusCounter(conn, deadline)
+        segmented = search_terms.segmented_units(marked, counter, total=counter.total)
+        if segmented is not marked:
+            stage(segmented, kind="split", keep=anchored)
+    if total() < _SCARCE_TRIGGER and len([u for u in segmented if not u.optional]) > 1:
+        stage(segmented, kind="pages")
+        if total() < _SCARCE_TRIGGER and not exact_match:
+            stage(segmented, kind="loose", min_cover=_LOOSE_MIN_COVER, cap=_LOOSE_LIMIT)
+    if not found:
+        return strict
+    return _collapse_copies(conn, _core_sort_results(
+        strict + found, sort_keys or ("relevance",), descending=bool(descending)))[:max(1, int(limit))]
+
+
+def _spread_result(record, hit, required, full, *, kind, newest, query, case_sensitive) -> FileResult:
+    all_in_name = hit.in_name == full
+    snippet_needles = sorted((u.norm for u in required), key=len, reverse=True)
+    shown = [
+        SearchHit(page_no, _snippet_from_raw(raw, snippet_needles, raw_norm=raw_norm))
+        for page_no, _count, raw, raw_norm in hit.pages[:MAX_HITS_PER_FILE]
+    ]
+    pages = [(page_no, 0.0, raw, raw_norm) for page_no, _count, raw, raw_norm in hit.pages]
+    # 词在文件夹名里最弱（一个目录会带出一整批），在文件名里最强
+    score = (
+        0.60 * hit.name_share
+        + W_NAME_RECENCY * _recency(record["mtime"], newest)
+        + W_TITLE * _title_strength(pages, [u.norm for u in required if u.norm not in hit.missing][:1])
+        + W_SPREAD_PAGES * min(1.0, len(hit.pages) / 8)
+        + 0.60 * (hit.covered - 1.0)
+        - (JUNK_NAME_PENALTY if _is_junk_name(record["name"]) else 0.0)
+    )
+    result = FileResult(
+        file_id=record["id"], path=record["path"], name=record["name"], ext=record["ext"],
+        mtime=record["mtime"], size=record["size"], page_count=record["page_count"],
+        status=record["status"], score=score, name_hit=False, hits=shown,
+        match_kind="partial", case_exact=True, content_hash=record["content_hash"] or "",
+    )
+    if kind == "cross" and all_in_name:
+        result.name_hit = True              # 「AI人才」→《AI范式下组织人才建设》：词都在名字里
+        result.score += NAME_BONUS
+    elif kind == "cross":
+        # 有词在文件名里 → 和「同页命中」同档按分数比；只靠文件夹名凑齐的排其后
+        result.match_kind = "cross_name" if hit.in_name else "cross_folder"
+    else:
+        result.relaxed = True
+        result.relaxed_kind = kind
+        result.relaxed_query = " ".join(u.norm for u in required if u.norm not in hit.missing)
+        result.match_kind = f"spread_{kind}"
+        if hit.missing:
+            result.relaxed_missing = " ".join(hit.missing)
+        result.name_hit = all_in_name
+    return result
+
+
+_COPY_MARK_RE = re.compile(
+    r"^(?:\d{8}[-_]\d{6}[-_])+|(?:\s*[(（]\d{1,3}[)）]|\s*-\s*副本(?:\s*[(（]\d+[)）])?|\s*-\s*copy)+$",
+    re.IGNORECASE)
+_COPY_MIN_TEXT = 200
+
+
+def _copy_family(name: str) -> str:
+    """去掉「(1)」「- 副本」和转存时加的时间戳前缀后的名字。"""
+    stem = _stem_name(name).casefold()
+    return _COPY_MARK_RE.sub("", stem).strip() or stem
+
+
+_DIGEST_CACHE: dict[tuple[int, str], str] = {}
+
+
+def _deck_text_digest(conn, file_id: int, fingerprint: str = "") -> str:
+    key = (file_id, fingerprint)
+    cached = _DIGEST_CACHE.get(key) if fingerprint else None
+    if cached is not None:
+        return cached
+    value = _read_text_digest(conn, file_id)
+    if fingerprint:
+        if len(_DIGEST_CACHE) >= 8192:
+            _DIGEST_CACHE.clear()
+        _DIGEST_CACHE[key] = value
+    return value
+
+
+def _read_text_digest(conn, file_id: int) -> str:
+    digest = hashlib.sha256()
+    size = 0
+    for (raw,) in conn.execute(
+            "SELECT raw_text FROM pages_raw WHERE file_id=? ORDER BY page_no", (file_id,)):
+        text = raw or ""
+        size += len(text)
+        digest.update(text.encode("utf-8", "surrogatepass") + b"\x00")
+    # 图片为主、几乎没字的稿子，文字相同说明不了是同一份
+    return digest.hexdigest() if size >= _COPY_MIN_TEXT else ""
+
+
+def _collapse_copies(conn, results: list[FileResult]) -> list[FileResult]:
+    """同一份稿子的多个拷贝合成一条，其余位置放进 duplicate_paths。
+
+    字节完全一致的早就合并了；收发、转存过的拷贝字节会变，旧逻辑照单全列——真实库里
+    搜「P2E」，前七条是同一份稿子。这里要求逐页文字完全一致、页数一致，并且名字只差
+    「(1)」「副本」「时间戳前缀」或其中一个是临时名，才认定是拷贝。
+    """
+    results = _collapse_exact_duplicates(results)
+    buckets: dict[int, list[FileResult]] = defaultdict(list)
+    for row in results:
+        if row.page_count and row.status == "ok":
+            buckets[row.page_count].append(row)
+    head_of: dict[int, FileResult] = {}
+    for rows in buckets.values():
+        families = {id(r): _copy_family(r.name) for r in rows}
+        junk = [r for r in rows if _is_junk_name(r.name)]
+        by_family: dict[str, list[FileResult]] = defaultdict(list)
+        for r in rows:
+            by_family[families[id(r)]].append(r)
+        suspects = rows if junk and len(rows) > 1 else [
+            r for group in by_family.values() if len(group) > 1 for r in group]
+        if len(suspects) < 2:
+            continue
+        by_text: dict[str, list[FileResult]] = defaultdict(list)
+        for r in suspects:
+            digest = _deck_text_digest(conn, r.file_id, r.content_hash)
+            if not digest and r.content_hash:
+                # 几乎没字的稿子：大小和修改时间都一样（内容指纹相同）才算拷贝
+                digest = f"stat:{r.content_hash}:{families[id(r)]}"
+            if digest:
+                by_text[digest].append(r)
+        for group in by_text.values():
+            named = [r for r in group if not _is_junk_name(r.name)]
+            for family_rows in _copy_groups(group, named, families):
+                if len(family_rows) > 1:
+                    head = next((r for r in family_rows if r in named), family_rows[0])
+                    for r in family_rows:
+                        head_of[r.file_id] = head
+    if not head_of:
+        return results
+    out: list[FileResult] = []
+    emitted: set[int] = set()
+    members: dict[int, list[FileResult]] = defaultdict(list)
+    for r in results:
+        head = head_of.get(r.file_id)
+        if head is not None:
+            members[head.file_id].append(r)
+    for r in results:
+        head = head_of.get(r.file_id, r)
+        if head.file_id in emitted:
+            continue
+        emitted.add(head.file_id)
+        group = members.get(head.file_id)
+        if group:
+            paths = list(head.duplicate_paths or [head.path])
+            for other in group:
+                for path in (other.duplicate_paths or [other.path]):
+                    if path not in paths:
+                        paths.append(path)
+            head.duplicate_paths = paths
+            head._dup_ids = tuple(r.file_id for r in group)
+        out.append(head)
+    return out
+
+
+def _copy_groups(group, named, families) -> list[list[FileResult]]:
+    """文字相同的一组里，按名字家族分开；临时名的并进第一个有名字的家族。"""
+    by_family: dict[str, list[FileResult]] = {}
+    for r in named:
+        by_family.setdefault(families[id(r)], []).append(r)
+    loose = [r for r in group if r not in named]
+    if not by_family:
+        return [loose]
+    next(iter(by_family.values())).extend(loose)
+    return list(by_family.values())
 
 
 def _mark_relaxed(result: FileResult, relaxation: search_relax.Relaxation) -> FileResult:
@@ -819,6 +1160,18 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
         sort_keys=sort_keys, descending=descending,
         exact_match=exact_match,
     )
+    if enable_relaxed and not name_only and conn is not None:
+        try:
+            strict = _with_spread(
+                conn, query, strict, scope=scope, limit=limit, exts=exts,
+                case_sensitive=case_sensitive, group_similar=group_similar,
+                sort_keys=sort_keys, descending=descending,
+                exact_match=exact_match, cancel=cancel,
+            )
+        except sqlite3.OperationalError as exc:
+            if any(m in str(exc).casefold() for m in ("interrupted", "locked", "busy")):
+                raise
+            log.warning("cross-field search unavailable: %s", exc)
     if (
         not enable_relaxed
         or exact_match
@@ -904,6 +1257,15 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
 
 
 # ---------------------------------------------------------------- 全盘文件名（namestore）
+
+def _split_relaxations(query: str) -> list[search_relax.Relaxation]:
+    """「AI人才」→「AI 人才」、「MSG 胶片」→「MSG」：全部文件范围没有正文语料，只做这两种。"""
+    units, _split = search_terms.literal_units(query)
+    value = " ".join(u.norm for u in search_terms.mark_fillers(units) if not u.optional)
+    if not value or value == normalize(query).strip():
+        return []
+    return [search_relax.Relaxation(value, "split")]
+
 
 def search_names(store, query: str, *, limit: int = 200,
                  recall_limit: int = ANY_FILE_NAME_LIMIT,
@@ -1001,11 +1363,10 @@ def search_names(store, query: str, *, limit: int = 200,
             effective_query, case_sensitive=case_sensitive and relaxation is None)
         case_needles = _case_rank_needles(effective_query)
         has_case_signal = bool(case_needles)
-        mtimes = [row[4] for row in rows]
-        mmin, mmax = min(mtimes), max(mtimes)
+        mmax = max(row[4] for row in rows)
 
         def rec_norm(value: float) -> float:
-            return 1.0 if mmax == mmin else (value - mmin) / (mmax - mmin)
+            return _recency(value, mmax)
 
         built: list[FileResult] = []
         for ordinal, (path, name, ext, size, mtime, is_dir) in enumerate(rows, start=1):
@@ -1120,7 +1481,9 @@ def search_names(store, query: str, *, limit: int = 200,
         final = strict
     else:
         relaxed: list[FileResult] = []
-        for relaxation in search_relax.automatic_relaxations(query)[:_RELAX_VARIANT_LIMIT]:
+        for relaxation in (
+                _split_relaxations(query) + search_relax.automatic_relaxations(query)
+        )[:_RELAX_VARIANT_LIMIT]:
             relaxed.extend(strict_for(relaxation.value, relaxation=relaxation))
 
         # Corpus-independent typo/fuzzy fallback: n-grams only generate a small

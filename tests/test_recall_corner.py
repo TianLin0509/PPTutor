@@ -73,10 +73,13 @@ def test_04_multiword_same_page(tmp_path):
     assert "a.pptx" in _names(search.search(conn, "明硕 AI"))
 
 
-# ⑤ 多词·只认同一页（1A 收紧）：明硕/AI 分散在不同页 → 不再算命中
-def test_05_multiword_cross_page_no_match(tmp_path):
+# ⑤ 多词·同页优先：有同页命中时，分散在不同页的不掺进来（1A）；一条同页的都没有时，
+#    才把「词在不同页」的补上并标明，不再给用户一个空页面（2026-12-23）
+def test_05_multiword_cross_page_only_fills_an_empty_result(tmp_path):
     conn = _build(tmp_path, {"a.pptx": ["明硕方案介绍", "中间无关页", "AI落地总结"]})
-    assert "a.pptx" not in _names(search.search(conn, "明硕 AI"))
+    rows = search.search(conn, "明硕 AI")
+    assert [r.name for r in rows] == ["a.pptx"]
+    assert rows[0].relaxed and rows[0].relaxed_kind == "pages"
 
 
 # ⑥ 精度：明、硕被标点隔开,搜「明硕」不该误中

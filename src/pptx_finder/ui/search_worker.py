@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from .. import db, hot_names, namestore, search as search_mod
+from .. import db, hot_names, namestore, search as search_mod, search_spread
 
 log = logging.getLogger(__name__)
 
@@ -378,7 +378,8 @@ class SearchWorker(QThread):
         if mode_key in ("filename", "any_filename"):
             return [r for r in results if r.name_hit]
         if mode_key == "content":
-            return [r for r in results if r.hits]
+            # 靠文件名 / 文件夹名凑齐的不算「内容命中」
+            return [r for r in results if r.hits and not r.match_kind.startswith("cross_")]
         return results
 
     def diagnostics(self) -> dict:
@@ -462,6 +463,7 @@ class SearchWorker(QThread):
                             self._release_conn_requested = False
                             self._close_name_store()
                             namestore.release_directory_lookup()
+                            search_spread.release_cache()
                             if own_conn is not None:
                                 own_conn.close()
                                 if conn is own_conn:

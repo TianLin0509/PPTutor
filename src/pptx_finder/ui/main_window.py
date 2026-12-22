@@ -851,6 +851,28 @@ def _fmt_size(n: int) -> str:
     return f"{f:.1f} TB"
 
 
+#: 每个词都原样找到了，只是不在同一处：一句话说清在哪儿找到的
+_WHERE_FOUND = {
+    "cross_name": ("文件名+正文", "你输入的几个词，一部分在文件名里，其余在正文或文件夹名里"),
+    "cross_folder": ("文件夹名命中", "你输入的词有一部分写在所在文件夹的名字里"),
+}
+
+
+def _relaxed_badge(r) -> tuple[str, str]:
+    """放宽找到的结果标什么：让人一眼知道和自己输入的差在哪。"""
+    kind = getattr(r, "relaxed_kind", "")
+    query = getattr(r, "relaxed_query", "")
+    if kind == "split":
+        return "拆词", f"没有整串原样出现；拆成「{query}」后都找到了"
+    if kind == "pages":
+        return "词在不同页", f"「{query}」都在这份稿子里，但不在同一页"
+    if kind == "loose":
+        missing = _elide_middle(getattr(r, "relaxed_missing", ""), 12)
+        return f"缺「{missing}」", f"只找到「{query}」，没找到「{getattr(r, 'relaxed_missing', '')}」"
+    return "联想", (f"原词未直接命中；按“{query}”补充召回" if query
+                  else "原词未直接命中；这是近似联想结果")
+
+
 def _elide_middle(s: str, maxlen: int = 72) -> str:
     """路径过长时省略中间，保留盘符与文件名两端。"""
     if len(s) <= maxlen:
@@ -1105,12 +1127,20 @@ class ResultItem(QWidget):
                 f"font-size:10.5px;font-weight:600;color:{tok['ink3']};"
                 f"background:{tok['field']};border:none;border-radius:5px;padding:2px 7px;")
             row.addWidget(nh, 0)
+        if match_kind in _WHERE_FOUND:
+            badge, tip = _WHERE_FOUND[match_kind]
+            where = QLabel(badge)
+            where.setObjectName("whereFoundBadge")
+            where.setToolTip(tip)
+            where.setStyleSheet(
+                f"font-size:11px;font-weight:500;color:{tok['ink3']};"
+                "background:transparent;border:none;padding:0 2px;")
+            row.addWidget(where, 0)
         if r.relaxed:
-            relaxed = QLabel("联想")
-            relaxed.setToolTip(
-                f"原词未直接命中；按“{r.relaxed_query}”补充召回"
-                if r.relaxed_query else "原词未直接命中；这是近似联想结果"
-            )
+            badge, tip = _relaxed_badge(r)
+            relaxed = QLabel(badge)
+            relaxed.setObjectName("relaxedBadge")
+            relaxed.setToolTip(tip)
             relaxed.setStyleSheet(
                 f"font-size:10px;font-weight:700;color:{'#6D4AFF' if tok['is_light'] else '#A78BFA'};"
                 f"background:{tok['field']};border:1px solid {tok['bd2']};"

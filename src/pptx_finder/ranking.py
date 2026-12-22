@@ -20,6 +20,13 @@ _MATCH_QUALITY_ORDER = {
     "content_phrase": 0,
     "content_exact": 1,
     "partial": 2,
+    # 词分散在文件名和正文里（每个词都原样命中），和「同页命中」同档按分数比。
+    "cross_name": 2,
+    "cross_folder": 3,
+    "spread_split": 2,
+    "filename_split": 2,
+    "spread_pages": 5,
+    "spread_loose": 6,
     "filename_alias": 3,
     "content_alias": 3,
     "filename_fuzzy": 4,
@@ -44,7 +51,11 @@ def relevance_components(result: Any) -> tuple[int, int, int, float]:
     # shape used by UI/tests: strict-name, strict-content, relaxed-name,
     # relaxed-content.
     relaxed = bool(getattr(result, "relaxed", False))
-    source_tier = (2 if name_hit else 3) if relaxed else (0 if name_hit else 1)
+    if relaxed and match_kind.startswith("spread_"):
+        # 拆词 / 跨页补充：先看找得齐不齐，再看在不在文件名里
+        source_tier = 2 if match_kind == "spread_split" and name_hit else 3
+    else:
+        source_tier = (2 if name_hit else 3) if relaxed else (0 if name_hit else 1)
     return (
         source_tier,
         0 if bool(getattr(result, "case_exact", False)) else 1,
