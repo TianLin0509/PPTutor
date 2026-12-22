@@ -402,7 +402,7 @@ def test_cross_volume_legacy_object_migration_streams_in_bounded_memory(
     assert digest.hexdigest() == object_hash
 
 
-def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatch):
+def test_manual_cleanup_waits_for_inflight_snapshot_commit(tmp_path, monkeypatch):
     """手动 GC 不能在“对象已写、DB 未提交”窗口把新对象当孤儿删除。"""
     ghost = _deck(tmp_path, name="gone.pptx", blob_kb=0)
     live = _deck(tmp_path, name="live.pptx", blob_kb=0)
@@ -432,7 +432,7 @@ def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatc
     )
     cleanup_result: list[dict] = []
     cleanup_thread = threading.Thread(
-        target=lambda: (cleanup_result.append(mgr.reap_ghost_docs_now()), cleanup_done.set())
+        target=lambda: (cleanup_result.append(mgr.cleanup_unedited(include_missing=True)), cleanup_done.set())
     )
     snapshot_thread.start()
     assert objects_written.wait(3)
@@ -445,7 +445,7 @@ def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatc
     cleanup_thread.join(5)
     assert not snapshot_thread.is_alive() and not cleanup_thread.is_alive()
     assert snapshot_result and snapshot_result[0]
-    assert cleanup_result and cleanup_result[0]["ghost_docs"] == 1
+    assert cleanup_result and cleanup_result[0]["docs"] == 1
     assert mgr.audit_repository(deep=True)["ok"] is True
     mgr.stop()
 

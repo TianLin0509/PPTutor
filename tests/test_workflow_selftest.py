@@ -27,7 +27,11 @@ def test_packaged_workflow_route_without_office(qtbot, tmp_path, monkeypatch):
         calls.append(page_no)
         QTimer.singleShot(10, lambda: frames.rendered.emit(req_id, _image(tmp_path, page_no)))
 
+    from pptx_finder.versioning.manager import VersionManager
+
     monkeypatch.setattr(MainWindow, "__init__", init)
+    monkeypatch.setattr(VersionManager, "version_preview",
+                        lambda _self, _vid, page=1, long_edge=0: _image(tmp_path, page))
     monkeypatch.setattr(frames, "request", deliver)
     deck = tmp_path / "test file.pptx"
     fx.make_pptx(deck, [{"body": "封面内容"}, {"body": "第二页"}])

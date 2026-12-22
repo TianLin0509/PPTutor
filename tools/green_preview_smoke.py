@@ -44,7 +44,7 @@ $res = [ordered]@{ version_expected = '__VER__'; run_id = $RunId; done = $false 
 function Save {
   $res | ConvertTo-Json -Depth 6 | Set-Content -Path $Out -Encoding UTF8
   $sum = [ordered]@{ done = $res.done; installed = $res.version_installed; run_id = $RunId; setup_sha256 = $res.setup_sha256; error = $res.error }
-  foreach ($k in 'normal','stale_stub','workflow') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
+  foreach ($k in 'normal','stale_stub','workflow','history') { if ($res[$k]) { $sum[$k] = [bool]$res[$k].all_pass; $sum[$k + '_error'] = [string]$res[$k].error } }
   $sum | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Dir 'summary.json') -Encoding UTF8
 }
 function RunSelftest($name) {
@@ -52,6 +52,7 @@ function RunSelftest($name) {
   Remove-Item $rep -EA SilentlyContinue
   $params = @('--preview-selftest', ('"' + $Deck + '"'), ('"' + $rep + '"'))
   if ($name -eq 'workflow') { $params += '--check-workflow' }
+  if ($name -eq 'history') { $params += '--check-history' }
   $p = Start-Process -FilePath $Exe -ArgumentList $params -PassThru -WindowStyle Hidden
   $null = $p.Handle
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -EA SilentlyContinue; $res[$name] = [ordered]@{ exit = -1; all_pass = $false; error = 'selftest timed out (old build without --preview-selftest opens the GUI)' }; Save; return }
@@ -59,6 +60,8 @@ function RunSelftest($name) {
   if (Test-Path $rep) { $r = Get-Content $rep -Raw -Encoding UTF8 | ConvertFrom-Json }
   $problem = if (-not $r) { 'no report' } elseif ($r.error) { $r.error } elseif ($p.ExitCode -ne 0) { "exit $($p.ExitCode)" } elseif ($name -eq 'workflow') {
     if ('workflow' -notin $r.results.scenario) { 'missing workflow check' }
+  } elseif ($name -eq 'history') {
+    if ('history' -notin $r.results.scenario) { 'missing history check' }
   } elseif ('open_at_page' -notin $r.results.scenario) { 'missing open check' }
   elseif ($name -eq 'normal' -and ('cold' -notin $r.results.scenario -or 'borrowed' -notin $r.results.scenario)) { 'missing cold or borrowed preview check' }
   elseif ($name -eq 'stale_stub' -and 'borrowed-user-session' -notin $r.results.scenario) { 'missing stub preview check' }
@@ -110,6 +113,8 @@ try {
   try { RunSelftest 'stale_stub' } finally { if (-not $stub.HasExited) { $stub.Kill() } }
   WaitOfficeExit
   RunSelftest 'workflow'
+  WaitOfficeExit
+  RunSelftest 'history'
   WaitOfficeExit
 } catch { $res.error = $_.Exception.Message }
 finally {
@@ -197,7 +202,8 @@ def main(argv: list[str]) -> int:
             break
     ok = (result.get("done") is True and result.get("installed") in (version, version + ".0")
           and not result.get("error") and result.get("normal") is True
-          and result.get("stale_stub") is True and result.get("workflow") is True)
+          and result.get("stale_stub") is True and result.get("workflow") is True
+          and result.get("history") is True)
     print(json.dumps({"version": version, "pass": ok, **result}, ensure_ascii=False))
     return 0 if ok else 1
 

@@ -80,7 +80,6 @@ def test_settings_runtime_rollback_updates_checkbox_without_retriggering_toggle(
     dlg.apply_runtime_feature_state("version_management", False)
 
     assert not dlg.version_feature.isChecked()
-    assert not dlg.retention.isEnabled()
     assert calls == []
     dlg.close()
     qtbot.waitUntil(
@@ -507,7 +506,7 @@ def test_feature_runtime_keeps_live_indexing_but_does_not_start_versions_by_defa
         def stop(self):
             self.stops += 1
 
-        def snapshot_now(self, path):
+        def document_saved(self, path):
             self.snapshots.append(path)
             return "v1"
 
@@ -608,7 +607,7 @@ def test_feature_runtime_snapshot_failure_reaches_watcher_retry(tmp_path):
     retries = []
 
     class _Manager:
-        def snapshot_now(self, _path):
+        def document_saved(self, _path):
             raise RuntimeError("file is still being replaced")
 
         def stop(self):

@@ -256,6 +256,15 @@ def _check_workflow(deck_src: str) -> dict:
         return exercise(Path(deck_src), Path(tmp))
 
 
+def _check_history(deck_src: str) -> dict:
+    from .history_selftest import exercise
+
+    with tempfile.TemporaryDirectory(prefix="pptd-history-", ignore_cleanup_errors=True) as tmp:
+        os.environ["PPTX_FINDER_DATA_DIR"] = str(Path(tmp) / "data")
+        os.environ["PPTX_FINDER_OPENX"] = "0"
+        return exercise(Path(deck_src), Path(tmp))
+
+
 def run_preview_selftest(argv: list[str]) -> int:
     i = argv.index("--preview-selftest")
     deck = argv[i + 1] if len(argv) > i + 1 else ""
@@ -265,6 +274,9 @@ def run_preview_selftest(argv: list[str]) -> int:
             raise FileNotFoundError(f"preview selftest deck not found: {deck!r}")
         if "--check-workflow" in argv:
             row = _check_workflow(deck)
+            data = {"results": [row], "all_pass": row["ok"]}
+        elif "--check-history" in argv:
+            row = _check_history(deck)
             data = {"results": [row], "all_pass": row["ok"]}
         else:
             data = _run(deck)

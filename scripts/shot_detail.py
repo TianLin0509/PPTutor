@@ -58,7 +58,7 @@ def main() -> int:
     out = ROOT / "artifacts"
     out.mkdir(exist_ok=True)
     win.grab().save(str(out / "detail_versions.png"))
-    print("详情版本节点数:", len(win.detail_panel._version_nodes))
+    print("详情历史版本数:", win.detail_panel.timeline.list.count())
     print("saved:", out / "detail_versions.png")
     app.quit()
     return 0
