@@ -1382,7 +1382,7 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
                 if not full.is_file():
                     raise FileNotFoundError("missing full snapshot")
                 deck = parse_pptx(str(full))
-                if deck.status != "ok":
+                if deck.status not in ("ok", "encrypted"):
                     raise ValueError(
                         f"full snapshot is not parseable: {deck.status} "
                         f"({getattr(deck, 'error', '') or 'invalid PPTX'})"
@@ -1537,10 +1537,13 @@ def _change_summary(conn, latest_vid: str, new_pages: list, new_pc: int, old_pc:
     except Exception:  # noqa: BLE001
         old = {}
     new = {pno: txt for pno, txt in new_pages}
-    changed_pages = sum(1 for p in (set(old) & set(new)) if (old.get(p) or "") != (new.get(p) or ""))
+    changed_pages = [p for p in sorted(set(old) & set(new)) if (old.get(p) or "") != (new.get(p) or "")]
     parts = []
     if changed_pages:
-        parts.append(f"改 {changed_pages} 页")
+        # 直接说哪几页：比「改 3 页」有用，界面也靠它决定先给用户看哪一页
+        listed = "、".join(str(p) for p in changed_pages[:3])
+        parts.append(f"改了第 {listed} 页" if len(changed_pages) <= 3
+                     else f"改了第 {listed} 等 {len(changed_pages)} 页")
     d = new_pc - old_pc
     if d > 0:
         parts.append(f"+{d} 页")
@@ -1557,8 +1560,13 @@ def snapshot(
     base_version=None,
     content_hash: str | None = None,
     source_path: str | None = None,
+    ts: float | None = None,
+    note: str = "",
 ) -> str | None:
-    """Serialize vault mutation against a whole-repository location move."""
+    """Serialize vault mutation against a whole-repository location move.
+
+    ``ts`` / ``note``：补记「打开时的样子」时用稿子自己的修改时间和说明。
+    """
     with _VAULT_MIGRATION_LOCK:
         return _snapshot_locked(
             conn,
@@ -1568,6 +1576,8 @@ def snapshot(
             base_version=base_version,
             content_hash=content_hash,
             source_path=source_path,
+            ts=ts,
+            note=note,
         )
 
 
@@ -1579,6 +1589,8 @@ def _snapshot_locked(
     base_version=None,
     content_hash: str | None = None,
     source_path: str | None = None,
+    ts: float | None = None,
+    note: str = "",
 ) -> str | None:
     """对 path 当前内容拍快照（按页去重）；内容相对最新版未变则跳过（返回 None）。"""
     path = os.path.abspath(path)
@@ -1594,6 +1606,8 @@ def _snapshot_locked(
                 base_version=base_version,
                 content_hash=content_hash,
                 source_path=stable,
+                ts=ts,
+                note=note,
             )
 
     source_path = os.path.abspath(source_path)
@@ -1628,21 +1642,24 @@ def _snapshot_locked(
     # 内容没变时上面已经返回：解析只为真正要留的新版本付一次（2026-12-09 前每次保存都先
     # 整份解析，哪怕最后判定「没变」直接丢掉；复杂稿一次解析 0.2~0.5 s）。
     deck = parse_pptx(source_path)
-    if deck.status != "ok":
+    # 公司文档加密后的稿子拆不开、也读不出页数，但照样整份存得下、换得回来
+    whole_file = deck.status == "encrypted"
+    if deck.status != "ok" and not whole_file:
         error = getattr(deck, "error", "") or "invalid PPTX"
         raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
 
     vid = _new_vid()
     _doc_dir(did)
-    mode = "dedup"
+    mode = "full" if whole_file else "dedup"
     names: list[str] = []
     parts: dict[str, str] = {}
-    try:
-        names, parts = _dedup_store(did, source_path)
-        if not _verify(did, names, parts, expected_hash=chash):
+    if not whole_file:
+        try:
+            names, parts = _dedup_store(did, source_path)
+            if not _verify(did, names, parts, expected_hash=chash):
+                mode = "full"
+        except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
             mode = "full"
-    except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
-        mode = "full"
     if mode == "full":
         full_path = ext_path(str(version_file(did, vid)))
         shutil.copyfile(ext_path(source_path), full_path)
@@ -1691,10 +1708,18 @@ def _snapshot_locked(
         size = os.path.getsize(ext_path(source_path))
     except OSError:
         size = 0
-    changed = (_change_summary(conn, latest["version_id"], pages, deck.page_count, latest["page_count"] or 0)
-               if latest is not None else "")
+    if note:
+        changed = note
+    elif latest is None:
+        changed = ""
+    elif whole_file:
+        changed = "加密稿，整份保存"
+    else:
+        changed = _change_summary(
+            conn, latest["version_id"], pages, deck.page_count, latest["page_count"] or 0)
     store.upsert_doc(conn, did, path, now)
-    store.add_version(conn, vid, did, now, session_id, deck.page_count, size, chash, changed=changed)
+    store.add_version(conn, vid, did, now if ts is None else float(ts), session_id,
+                      deck.page_count, size, chash, changed=changed)
     store.index_pages(conn, did, vid, pages)
     store.set_latest(conn, did, vid)
     conn.commit()
@@ -1774,7 +1799,8 @@ def _rebuild_to_locked(
             if not src.exists():
                 return _fail(REBUILD_ERR_MISSING)
             shutil.copy2(src, ext_path(tmp))
-            if parse_pptx(tmp).status != "ok":
+            # 加密稿解析不了，靠下面的整份哈希核对；其余照旧必须能解析
+            if parse_pptx(tmp).status not in ("ok", "encrypted"):
                 return _fail(REBUILD_ERR_CORRUPT)
         elif mode == "dedup":
             _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"])

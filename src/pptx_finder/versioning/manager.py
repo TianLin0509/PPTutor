@@ -27,13 +27,19 @@ from ..path_policy import explicit_project_output_roots, is_project_output_path
 from ..scanner import iter_ppt_files
 from ..text_tokenize import build_fts_match_exact
 from . import capacity, store, vault
+from .editing import EditSessions, thin
 
 SESSION_GAP_SEC = 30 * 60
 KEEP_PER_DOC = 100
-_STORAGE_CALIBRATION_SEC = 3600
-_STORAGE_MIN_HEADROOM = 64 * 1024**2
+#: 整份保存的稿子（加密稿）每份最多留几版
+WHOLE_FILE_KEEP = 10
+BASELINE_NOTE = "打开时的样子"
+_MIN_FREE_DISK_BYTES = 1024**3
+_RECLAIM_MIN_INTERVAL_SEC = 6 * 3600.0
+_MAINTENANCE_START_DELAY_SEC = 600.0
 _DIFF_SAMPLE_LIMIT = 6
-_DEFAULT_RECONCILE_INTERVAL_SEC = 300.0
+#: 补查默认关闭：打开稿子时会和最新一版比对，漏掉的改动那一刻就补上，不再定时扫盘
+_DEFAULT_RECONCILE_INTERVAL_SEC = 0.0
 _DEFAULT_RECONCILE_BATCH_DOCS = 500
 _DEFAULT_RECONCILE_BATCH_NEW_FILES = 120
 _DEFAULT_VAULT_HEAVY_MAINTENANCE_INTERVAL_SEC = 7 * 24 * 60 * 60
@@ -264,14 +270,14 @@ class VersionManager:
             _env_int("PPTUTOR_VERSION_QUARANTINE_KEEP", _DEFAULT_QUARANTINE_KEEP_PER_DOC),
         )
         self._vault_maintenance_stop = threading.Event()
+        self._vault_maintenance_wake = threading.Event()
+        self._sessions = EditSessions(
+            lambda: vault.vault_dir() / "_tmp", copier=vault._copy_source_shared)
         self._restore_last_error = ""
-        self._storage_data_bytes = None
+        self._storage_estimate: int | None = None
         self._storage_cache_root = ""
         self._storage_last_error = ""
-        self._storage_check_signature = None
         self._storage_checked_at = 0.0
-        self._storage_measured_at = 0.0
-        self._storage_data_version = None
 
     # ---------- Snapshot identity ----------
     def snapshot_now(
@@ -295,64 +301,12 @@ class VersionManager:
             return None
         try:
             with self._vault_location_lock:
-                with self._lock:
-                    self._check_storage_admission(preserve_version_ids, verify_near=False)
+                self._check_disk_space(os.path.getsize(ext_path(path)))
                 with vault.stable_snapshot_source(path) as snapshot_source:
                     content_hash = vault.file_hash(snapshot_source)
                     with self._lock, vault._VAULT_MIGRATION_LOCK:
-                        self._check_storage_admission(preserve_version_ids)
-                        doc_id, base_version, content_hash = self._snapshot_identity(
-                            path,
-                            content_hash=content_hash,
-                        )
-                        sid = self._session_id_for_doc(doc_id)
-                        with vault.track_object_growth() as growth:
-                            try:
-                                vid = vault.snapshot(
-                                    self._conn, path, sid, doc_id=doc_id,
-                                    base_version=base_version, content_hash=content_hash,
-                                    source_path=snapshot_source,
-                                )
-                            except BaseException:
-                                # A failed commit may leave recoverable orphan objects.
-                                # Never reuse the pre-write capacity estimate afterwards.
-                                self._storage_data_bytes = None
-                                raise
-                        if vid:
-                            try:
-                                self._accept_snapshot_storage(
-                                    doc_id, vid, growth, preserve_version_ids,
-                                    previous_version_id=base_version['version_id'] if base_version else None,
-                                )
-                            except vault.VaultCapacityError:
-                                self._storage_data_bytes = None
-                                raise
-                            except Exception as exc:
-                                self._storage_data_bytes = None
-                                cleanup_error = ''
-                                try:
-                                    discarded = self._discard_snapshot_candidate(doc_id, vid)
-                                    if discarded.get('aborted') or discarded.get('errors'):
-                                        cleanup_error = ' 本次候选数据回收未完成；请查看版本库体检。'
-                                except Exception as cleanup_exc:
-                                    cleanup_error = f' 本次候选回收未完成：{cleanup_exc}；请检查版本库。'
-                                    logging.getLogger(__name__).exception('unaccepted snapshot cleanup failed')
-                                self._storage_last_error = (
-                                    f'版本库容量检查未完成，本次留版未确认：{exc}。'
-                                    '已有恢复点保留。' + cleanup_error
-                                )
-                                raise vault.VaultCapacityError(self._storage_last_error) from exc
-                            self._enforce_quota(
-                                doc_id,
-                                preserve_version_ids=preserve_version_ids,
-                            )
-                    if not vid and base_version is not None and self._reconciling_path.get() == path:
-                        digest = vault.reconcile_digest(snapshot_source)
-                        if digest is not None:
-                            with self._lock:
-                                if len(self._reconciled_digests) >= 4096:
-                                    self._reconciled_digests.pop(next(iter(self._reconciled_digests)))
-                                self._reconciled_digests[doc_id] = (base_version["version_id"], digest)
+                        vid = self._commit_snapshot(
+                            path, snapshot_source, content_hash, preserve_version_ids)
             self._snapshot_last_error = ""
         except vault.SnapshotSourceError as exc:
             self._snapshot_failures += 1
@@ -365,130 +319,130 @@ class VersionManager:
                 logging.getLogger(__name__).warning("on_snapshot callback raised", exc_info=True)
         return vid
 
-    # ---------- Capacity: immediate configuration and bounded admission ----------
+    def _commit_snapshot(self, path: str, source: str, content_hash: str,
+                         preserve_version_ids=None, *, ts: float | None = None,
+                         note: str = "") -> str | None:
+        """调用方持有位置锁与 DB 锁；source 是不会再变的稳定副本。"""
+        doc_id, base_version, content_hash = self._snapshot_identity(path, content_hash=content_hash)
+        with vault.track_object_growth() as growth:
+            try:
+                vid = vault.snapshot(
+                    self._conn, path, self._session_id_for_doc(doc_id), doc_id=doc_id,
+                    base_version=base_version, content_hash=content_hash,
+                    source_path=source, ts=ts, note=note,
+                )
+            except BaseException:
+                self._storage_estimate = None   # 失败的写入可能留下孤儿对象，估计作废
+                raise
+        if vid:
+            added = None if growth['unknown'] else growth['bytes']
+            if added is not None:
+                for artifact in (vault._manifest_path(doc_id, vid), vault.version_file(doc_id, vid)):
+                    if artifact.is_file():
+                        added += artifact.stat().st_size
+            self._note_storage_growth(added)
+            self._enforce_quota(doc_id, preserve_version_ids=preserve_version_ids)
+        return vid
+
+    # ---------- Only decks the user really edits ----------
+    def document_opened(self, path: str) -> None:
+        """Office / WPS 的占用标记出现：备好打开前的样子，顺带补上程序没开着时的改动。"""
+        path = os.path.abspath(path)
+        if not _is_pptx(path) or not os.path.exists(ext_path(path)):
+            return
+        latest = self._latest_for_path(path)
+        if not self._sessions.opened(path, want_baseline=lambda: latest is None):
+            return
+        if latest is None:
+            return
+        try:
+            changed = os.path.getmtime(ext_path(path)) > float(latest["ts"] or 0) + 0.5
+        except OSError:
+            return
+        if changed:
+            self.snapshot_now(path)
+
+    def document_saved(self, path: str) -> str | None:
+        """保存事件的唯一入口：收到、下载、同步来的稿子一律不留。"""
+        path = os.path.abspath(path)
+        if not _is_pptx(path):
+            return None
+        if not self._sessions.is_editing(path):
+            return None
+        baseline = self._sessions.take_baseline(path)
+        try:
+            if baseline is not None:
+                self._record_baseline(path, baseline)
+        finally:
+            self._sessions.discard(baseline)
+        return self.snapshot_now(path)
+
+    def _latest_for_path(self, path: str):
+        with self._lock:
+            doc = store.get_doc_by_path(self._conn, path)
+            return self._effective_latest_version_on_conn(self._conn, doc["doc_id"]) if doc else None
+
+    def _record_baseline(self, path: str, baseline) -> None:
+        """把打开时的样子记成第一版。失败只少这一版，绝不挡住后面真正的保存。"""
+        try:
+            with self._vault_location_lock:
+                self._check_disk_space(baseline.size)
+                content_hash = vault.file_hash(baseline.copy)
+                if content_hash == vault.file_hash(path):
+                    return   # 只是点了保存、内容没变：正常流程会留这一版
+                with self._lock, vault._VAULT_MIGRATION_LOCK:
+                    if self._latest_for_path(path) is None:
+                        self._commit_snapshot(
+                            path, baseline.copy, content_hash,
+                            ts=min(baseline.mtime, _now() - 1.0), note=BASELINE_NOTE)
+        except (OSError, vault.SnapshotSourceError):
+            logging.getLogger(__name__).info("baseline version skipped", exc_info=True)
+
+    # ---------- Capacity: soft limit, reclaimed in the background ----------
+    # 上限是「超了就在后台腾地方」，不是「超了就拒收」。旧实现到线后每次保存都先把整个版本库
+    # 重新数一遍、再拒收新版本，后台补查又每 5 分钟重试一轮：真实机器上 33 万个小文件被反复
+    # 盘点，一个核烧了 5 天，而从那以后一版都没留下。保存路径上现在只查一次磁盘剩余空间。
     def _measure_storage(self):
         with vault._VAULT_MIGRATION_LOCK:
-            return self._measure_storage_locked()
+            result = capacity.usage()
+            self._storage_estimate = int(result['saved_bytes'])
+            self._storage_cache_root = result['directory']
+            return result
 
-    def _measure_storage_locked(self):
-        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
-        result = capacity.usage()
-        self._cache_storage_measurement(result, data_version)
-        return result
-
-    def _cache_storage_measurement(self, result, data_version):
-        root = Path(result['directory'])
-        self._storage_cache_root = str(root)
-        database_bytes = result.get('database_bytes')
-        if database_bytes is None:
-            database_bytes = capacity.db_bytes(root)
-        self._storage_data_bytes = max(0, result['saved_bytes'] - database_bytes)
-        self._storage_measured_at = time.monotonic()
-        self._storage_data_version = data_version
-
-    def _storage_cache_stale(self, data_version):
-        return (self._storage_data_bytes is None
-                or self._storage_cache_root != str(vault._vault_dir_no_create())
-                or time.monotonic() - self._storage_measured_at >= _STORAGE_CALIBRATION_SEC
-                or self._storage_data_version != data_version)
-
-    def _storage_bytes(self, limit, *, verify_near=True):
-        root = vault._vault_dir_no_create()
-        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
-        if self._storage_cache_stale(data_version):
-            return self._measure_storage()['saved_bytes']
-        size = self._storage_data_bytes + capacity.db_bytes(root)
-        if size >= limit or (verify_near and self._storage_near_limit(size, limit)):
-            return self._measure_storage()['saved_bytes']
-        return size
-
-    @staticmethod
-    def _storage_near_limit(size, limit):
-        return limit - size <= max(limit // 20, _STORAGE_MIN_HEADROOM)
-
-    def _capacity_error(self, size, limit, *, rejected=False):
-        message = (
-            f"版本库容量不足：当前 {size / 1024**3:.2f} GB，上限 {limit / 1024**3:g} GB。"
-            + ("本次新版本未保存；" if rejected else "新增留版已暂停；")
-            + "已有历史仍可恢复，请在版本管理中调整容量或存储位置。"
-        )
+    def _capacity_error(self, message: str):
         self._storage_last_error = message
         return vault.VaultCapacityError(message)
 
-    def _check_storage_admission(self, preserve_version_ids=None, *, verify_near=True):
-        limit = int(get_vault_max_mb()) * 1024**2
-        if not limit:
-            return
-        try:
-            size = self._storage_bytes(limit, verify_near=verify_near)
-            signature = (self._storage_cache_root, limit)
-            if size >= limit and (self._storage_check_signature != signature
-                                  or time.monotonic() - self._storage_checked_at >= 30):
-                state = self._apply_storage_limit_locked(preserve_version_ids)
-                size = state['saved_bytes']
-            if size >= limit:
-                raise self._capacity_error(size, limit)
-        except vault.VaultCapacityError:
-            raise
-        except OSError as exc:
-            self._storage_last_error = f"无法检查版本库容量，新增留版已暂停：{exc}"
-            raise vault.VaultCapacityError(self._storage_last_error) from exc
+    def _check_disk_space(self, need_bytes: int) -> None:
+        free = capacity.disk_free()
+        if free is not None and free < _MIN_FREE_DISK_BYTES + max(0, need_bytes):
+            raise self._capacity_error(
+                f"磁盘只剩 {free / 1024**3:.1f} GB，这次改动没有留下历史版本；"
+                "清理磁盘后会自动恢复，已有版本不受影响。")
 
-    def _accept_snapshot_storage(self, doc_id, version_id, growth, preserve_version_ids=None,
-                                 *, previous_version_id=None):
-        limit = int(get_vault_max_mb()) * 1024**2
-        if not limit:
-            self._storage_data_bytes = None
-            self._storage_last_error = ''
-            return
-        # Count new objects plus this manifest/full fallback, never source PPTX
-        # sizes: cross-document dedup makes source sizes unsuitable for quota.
-        added = growth['bytes']
-        for artifact in (vault._manifest_path(doc_id, version_id), vault.version_file(doc_id, version_id)):
-            if artifact.is_file():
-                added += artifact.stat().st_size
-        data_version = self._conn.execute('PRAGMA data_version').fetchone()[0]
-        if growth['unknown'] or self._storage_cache_stale(data_version):
-            size = self._measure_storage()['saved_bytes']
+    def _note_storage_growth(self, added: int | None) -> None:
+        """记一笔增量；估计到线就请后台腾地方，不在保存路径上盘点。"""
+        self._storage_last_error = ''
+        if added is None or self._storage_estimate is None:
+            self._storage_estimate = None
         else:
-            self._storage_data_bytes += added
-            self._storage_data_version = data_version
-            size = self._storage_data_bytes + capacity.db_bytes(vault._vault_dir_no_create())
-            if self._storage_near_limit(size, limit):
-                size = self._measure_storage()['saved_bytes']
-        if size <= limit:
-            self._storage_last_error = ''
-            return
-        protected = set(preserve_version_ids or ()) | {version_id}
-        if previous_version_id:
-            protected.add(previous_version_id)
-        # Try rotating eligible older history, but keep both the candidate and
-        # its predecessor until acceptance. Rejection cannot erase the last
-        # recovery point which existed before this save.
-        state = self._apply_storage_limit_locked(protected)
-        if state['saved_bytes'] <= limit:
-            self._storage_last_error = ''
-            return
-        # Reject only our unannounced new version. Do this before per-document
-        # retention, so a failed admission cannot remove an older recovery point.
-        gc = self._discard_snapshot_candidate(doc_id, version_id)
-        state = self._measure_storage()
-        error = self._capacity_error(state['saved_bytes'], limit, rejected=True)
-        if gc.get('aborted') or gc.get('errors'):
-            self._storage_last_error += ' 容量回收因版本库完整性或文件占用问题未完成，请查看库体检。'
-            error = vault.VaultCapacityError(self._storage_last_error)
-        raise error
+            self._storage_estimate += added
+        limit = int(get_vault_max_mb()) * 1024**2
+        if limit and (self._storage_estimate is None or self._storage_estimate >= limit):
+            self._vault_maintenance_wake.set()
 
-    def _discard_snapshot_candidate(self, doc_id, version_id):
-        store.delete_version(self._conn, version_id)
-        latest = store.latest_version(self._conn, doc_id)
-        store.set_latest(self._conn, doc_id, latest['version_id'] if latest else '')
-        self._conn.commit()
-        vault.delete_version_artifacts(doc_id, version_id)
-        gc = vault.collect_garbage(self._conn, dry_run=False)
-        vault.maintain_db(self._conn)
-        self._storage_data_bytes = None
-        return gc
+    def _reclaim_if_over_limit(self) -> dict | None:
+        """维护线程专用：确认真的超限才动手，且两次之间至少隔一段时间。"""
+        limit = int(get_vault_max_mb()) * 1024**2
+        if not limit:
+            return None
+        now = time.monotonic()
+        if self._storage_checked_at and now - self._storage_checked_at < _RECLAIM_MIN_INTERVAL_SEC:
+            return None
+        self._storage_checked_at = now
+        if self._measure_storage()['saved_bytes'] < limit:
+            return None
+        return self.apply_storage_limit()
 
     def storage_status(self) -> dict:
         # UI always invokes this in a background task. Location serialization
@@ -496,7 +450,7 @@ class VersionManager:
         with self._vault_location_lock, self._lock:
             state = self._measure_storage()
             limit = int(get_vault_max_mb()) * 1024**2
-            state.update(max_bytes=limit, blocked=bool(limit and state['saved_bytes'] >= limit),
+            state.update(max_bytes=limit, over_limit=bool(limit and state['saved_bytes'] >= limit),
                          last_error=self._storage_last_error)
             return state
 
@@ -522,7 +476,7 @@ class VersionManager:
         fixed = max(0, state['saved_bytes'] - relevant)
         budget = max(1, limit-fixed) if limit else 0
         if limit and state['saved_bytes'] >= limit and hygiene_before.get('error'):
-            result = {'evicted_versions': 0, 'converged': False, 'aborted': True,
+            result = {'evicted_versions': 0, 'converged': False, 'aborted': True, 'gc': None,
                       'reason': 'database_maintenance_failed'}
         else:
             result = vault.enforce_size_budget(self._conn, max_bytes=budget,
@@ -533,31 +487,18 @@ class VersionManager:
         hygiene = vault.maintain_db(self._conn) if evicted_or_collected else {}
         if evicted_or_collected:
             # GC can partly succeed even when it reports an error. Re-read the
-            # physical result before reporting capacity or accepting a capture.
+            # physical result before reporting capacity.
             state = self._measure_storage()
-        else:
-            # Only SQLite changed: refresh its three root files rather than
-            # walking every immutable object and migration backup again.
-            database_bytes = capacity.db_bytes(Path(state['directory']))
-            state['saved_bytes'] += database_bytes-state['database_bytes']
-            state['database_bytes'] = database_bytes
-            state['total_bytes'] = state['saved_bytes']+state['temporary_bytes']
-            self._cache_storage_measurement(state, self._storage_data_version)
-        blocked = bool(limit and state['saved_bytes'] >= limit)
-        if blocked:
-            self._capacity_error(state['saved_bytes'], limit)
-            if hygiene_before.get('error'):
-                self._storage_last_error += ' 数据库空间回收未完成：' + str(hygiene_before['error'])
-            gc = result.get('gc') or result.get('preflight') or {}
-            if result.get('aborted') or gc.get('aborted') or gc.get('errors'):
-                self._storage_last_error += ' 容量回收因版本库完整性或文件占用问题未完成，请查看库体检。'
-        else:
-            self._storage_last_error = ''
-        state.update(max_bytes=limit, blocked=blocked, last_error=self._storage_last_error,
+        over = bool(limit and state['saved_bytes'] >= limit)
+        self._storage_last_error = ''
+        gc = result.get('gc') or result.get('preflight') or {}
+        if over and (hygiene_before.get('error') or result.get('aborted')
+                     or gc.get('aborted') or gc.get('errors')):
+            self._storage_last_error = ('版本库空间回收没有完成：'
+                                        + str(hygiene_before.get('error') or '有文件被占用或损坏'))
+        state.update(max_bytes=limit, over_limit=over, last_error=self._storage_last_error,
                      evicted_versions=result['evicted_versions'], budget=result,
                      db_hygiene=hygiene, db_hygiene_before=hygiene_before)
-        self._storage_check_signature = (self._storage_cache_root, limit)
-        self._storage_checked_at = time.monotonic()
         return state
 
     def apply_storage_limit(self) -> dict:
@@ -1567,50 +1508,22 @@ class VersionManager:
             and str(version["health"] or "ok") != "ok"
         }
         keep_limit = self._keep_per_doc
-        if keep_limit <= 0 or len(vers) <= keep_limit:
-            return
+        if keep_limit <= 0 or len(vers) <= 2:
+            return   # 0 = 用户明确选了「全部保留」
+        if self._stores_whole_file(vers[0]):
+            keep_limit = min(keep_limit, WHOLE_FILE_KEEP)
         healthy_versions = [
             version
             for version in vers
             if str(version["version_id"]) not in quarantined
         ]
-        session_rows: dict[str, list] = {}
-        session_order: list[str] = []
-        for version in healthy_versions:
-            key = str(version["session_id"] or version["version_id"])
-            if key not in session_rows:
-                session_rows[key] = []
-                session_order.append(key)
-            session_rows[key].append(version)
-
-        # First preserve one milestone per editing session, then spend the
-        # remaining budget on dense detail from the five newest sessions.
-        # This prevents one save-heavy afternoon from erasing months of useful
-        # rollback history. Branch bases and quarantined snapshots stay outside
-        # the healthy quota: the former are recovery roots; the latter may be
-        # repairable after a storage issue, and are capped separately per doc
-        # (see _purge_quarantined_overflow) so the exemption cannot grow unbounded.
-        candidates: list = [session_rows[key][0] for key in session_order]
-        candidates.extend(
-            version
-            for key in session_order[:5]
-            for version in session_rows[key]
-        )
-        seen_candidates = {str(v["version_id"]) for v in candidates}
-        candidates.extend(
-            v
-            for v in healthy_versions
-            if str(v["version_id"]) not in seen_candidates
-        )
-        explicit_preserves = {
-            str(version_id) for version_id in (preserve_version_ids or ())
-        }
+        explicit_preserves = {str(version_id) for version_id in (preserve_version_ids or ())}
+        # 分支基是别的稿子的恢复根，隔离版本可能修得回来，调用方点名的正要拿来恢复：都不参与稀疏
         exempt_ids = set(branch_bases) | quarantined | explicit_preserves
-        keep_ids = set(exempt_ids)
-        for version in candidates:
-            if len(keep_ids - exempt_ids) >= keep_limit:
-                break
-            keep_ids.add(str(version["version_id"]))
+        keep_ids = exempt_ids | thin(
+            [(str(v["version_id"]), float(v["ts"] or 0)) for v in healthy_versions
+             if str(v["version_id"]) not in exempt_ids],
+            now=_now(), limit=keep_limit)
 
         evictions: list[tuple[str, str]] = []
         for v in vers:
@@ -1627,7 +1540,7 @@ class VersionManager:
         # exit can leave only unreachable artifacts, never a live row pointing
         # at a manifest that was already removed.
         self._conn.commit()
-        self._storage_data_bytes = None
+        self._storage_estimate = None
         for version_id, thumb_path in evictions:
             vault.delete_version_artifacts(doc_id, version_id)
             if thumb_path:
@@ -1635,6 +1548,11 @@ class VersionManager:
                     Path(thumb_path).unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    @staticmethod
+    def _stores_whole_file(version) -> bool:
+        """加密稿每次保存全部字节都变，版本之间共享不了任何内容，得少留几版。"""
+        return not int(version["page_count"] or 0) and str(version["content_hash"] or "").startswith("file:")
 
     def _purge_quarantined_overflow(self, doc_id: str, vers, branch_bases: set[str]) -> int:
         """隔离版本每 doc 封顶：只留最新若干个，超出的 purge（分支基继续豁免）。
@@ -1660,7 +1578,7 @@ class VersionManager:
             evictions.append((str(v["version_id"]), thumb_path))
         if evictions:
             self._conn.commit()
-            self._storage_data_bytes = None
+            self._storage_estimate = None
         for version_id, thumb_path in evictions:
             vault.delete_version_artifacts(doc_id, version_id)
             if thumb_path:
@@ -1672,8 +1590,8 @@ class VersionManager:
 
     # ---------- Watcher lifecycle ----------
     def start(self, *, watch: bool = True) -> None:
-        self.scan_deleted()
-        self.apply_storage_limit()
+        # 启动时不盘点、不扫描：旧实现每次开机先逐份探测几千条路径，再把整个版本库数一遍
+        self._sessions.resume()
         if watch:
             self._start_watcher()
         self._start_reconcile_loop()
@@ -1687,6 +1605,7 @@ class VersionManager:
             return
         stop_event = threading.Event()
         self._vault_maintenance_stop = stop_event
+        self._vault_maintenance_wake = threading.Event()
         self._vault_maintenance_thread = threading.Thread(
             target=self._vault_maintenance_loop,
             args=(stop_event,),
@@ -1701,14 +1620,31 @@ class VersionManager:
         # 托盘常驻数周重维护也得能跑到：启动即跑一次，之后按重维护节流间隔
         # 周期触发；间隔内的重活仍由 _run_vault_maintenance_serialized 的账本节流。
         event = stop_event or self._vault_maintenance_stop
-        self.run_vault_maintenance()
+        wake = self._vault_maintenance_wake
         interval = self._vault_heavy_maintenance_interval_sec
-        while interval > 0 and not event.wait(interval):
-            self.run_vault_maintenance()
+        # 开机后让出头几分钟；之后按周维护，中途只有估计到线才会被叫醒一次
+        if event.wait(_MAINTENANCE_START_DELAY_SEC):
+            return
+        self.run_vault_maintenance()
+        due = time.monotonic() + interval
+        while interval > 0:
+            woke = wake.wait(max(0.0, due - time.monotonic()))
+            if event.is_set():
+                return
+            if woke:
+                wake.clear()
+                try:
+                    self._reclaim_if_over_limit()
+                except Exception:  # noqa: BLE001 腾不出地方不影响继续留版，下次再试
+                    logging.getLogger(__name__).warning("vault reclaim failed", exc_info=True)
+            if time.monotonic() >= due:
+                self.run_vault_maintenance()
+                due = time.monotonic() + interval
 
     def _stop_vault_maintenance(self) -> None:
         event = self._vault_maintenance_stop
         event.set()
+        self._vault_maintenance_wake.set()   # 正在等下一次维护的线程立刻醒来退出
         thread = self._vault_maintenance_thread
         self._vault_maintenance_thread = None
         if thread is not None and thread.is_alive():
@@ -1835,7 +1771,7 @@ class VersionManager:
                     garbage = vault.collect_garbage(self._conn, dry_run=False)
                     # 删行之后回收库文件本身：FTS 合并 + 条件 VACUUM + WAL 截断。
                     db_hygiene = vault.maintain_db(self._conn)
-                    self._storage_data_bytes = None
+                    self._storage_estimate = None
                 else:
                     ghosts_marked = 0
                     ghosts = {
@@ -1949,10 +1885,11 @@ class VersionManager:
         from .watcher import VaultWatcher, default_watch_paths
         self._watcher = VaultWatcher(
             list(self._index_roots) or default_watch_paths(),
-            self.snapshot_now,
+            self.document_saved,
             self.move_path,
             self._on_content_saved,
             self.mark_deleted,
+            on_opened=self.document_opened,
         )
         self._watcher.start()
 
@@ -1993,6 +1930,7 @@ class VersionManager:
             self._watcher = None
 
     def stop(self) -> None:
+        self._sessions.stop()
         self._stop_reconcile_loop()
         self._stop_watcher()
         self._stop_vault_maintenance()
