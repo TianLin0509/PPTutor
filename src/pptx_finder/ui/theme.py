@@ -364,24 +364,19 @@ QTabWidget#detailTabs QTabBar::tab {
 }
 QTabWidget#detailTabs QTabBar::tab:selected { color: $acc; border-bottom: 2px solid $acc; }
 QTabWidget#detailTabs QTabBar::tab:hover:!selected { color: $ink1; background: $hover; }
-QLabel#verChanged { color: $ink3; font-size: 11px; background: transparent; }
 QLabel#detailSecT { color: $ink3; font-size: 11px; font-weight: 700; background: transparent; }
 QLabel#detailMeta { color: $ink3; font-size: 11.5px; background: transparent; }
 QLabel#detailPath { color: $ink3; font-size: 11.5px; background: transparent; }
 QLabel#detailMuted { color: $ink4; font-size: 11.5px; background: transparent; }
-QWidget#verNode { border-left: 2px solid $bd2; }
-QLabel#verLatest { color: $acc; font-size: 12px; font-weight: 700; background: transparent; }
-QLabel#verTitle { color: $ink2; font-size: 12px; font-weight: 600; background: transparent; }
-QLabel#verTs { color: $ink4; font-size: 10.5px; background: transparent; }
-QLabel#verUp { color: $grn; font-size: 10px; font-weight: 700; background: transparent; }
-QLabel#verDn { color: #ff7a6b; font-size: 10px; font-weight: 700; background: transparent; }
-QLabel#verPreview { background: $field; border: 1px solid $bd2; border-radius: 6px; color: $ink4; font-size: 10.5px; }
-QLabel#versionPreview { background: $field; border: 1px solid $bd2; border-radius: 6px; color: $ink4; font-size: 11px; }
+QListWidget#historyList { background: transparent; border: none; outline: 0; }
+QListWidget#historyList::item { border: none; background: transparent; }
+QLabel#historyName { color: $ink1; font-size: 16px; font-weight: 700; background: transparent; }
+QLabel#historyFolder { color: $ink3; font-size: 12px; background: transparent; }
+QLabel#historyPage { color: $ink3; font-size: 12px; background: transparent; }
+QLabel#historyEmpty { color: $ink3; font-size: 13px; background: transparent; }
+QLabel#historyNotice { color: $ink2; font-size: 12.5px; background: transparent; }
 QPushButton#verBtn { background: transparent; border: 1px solid $bd2; border-radius: 5px; padding: 2px 9px; color: $ink2; font-size: 11px; }
 QPushButton#verBtn:hover { background: $hover; color: $ink1; }
-QPushButton#verBtnPri { background: $accfill; border: 1px solid $accfill; border-radius: 5px; padding: 2px 9px; color: $acctext; font-size: 11px; font-weight: 600; }
-QPushButton#verPreviewBtn { background: transparent; border: 1px solid $bd2; border-radius: 5px; padding: 3px 10px; color: $ink2; font-size: 11px; }
-QPushButton#verPreviewBtn:hover { background: $hover; color: $ink1; }
 QPushButton#outlineItem { background: transparent; border: none; text-align: left; padding: 4px 6px; color: $ink2; font-size: 11.5px; border-radius: 5px; }
 QPushButton#outlineItem:hover { background: $hover; color: $acc; }
 QLabel#listHead { color: $ink3; font-size: 11.5px; font-weight: 600; background: transparent; }
@@ -428,10 +423,8 @@ QStatusBar#statusBar::item { border: none; }
 QStatusBar#statusBar QLabel { color: $ink3; font-size: 12px; background: transparent; }
 QStatusBar#statusBar QLabel#lastIndexLabel { padding-left: 10px; }
 QLabel#kbd { color: $ink2; background: $field; border: 1px solid $bd2; border-bottom: 2px solid $bd2; border-radius: 5px; padding: 1px 7px; font-size: 10.5px; font-weight: 600; font-family: $mono_family; }
-QStatusBar#statusBar QLabel#verShield { color: $ink3; font-size: 12px; font-weight: 400; background: transparent; padding: 0 10px; }
 QStatusBar#statusBar QLabel#hotkeyLabel { color: $ink3; background: transparent; border: none; border-radius: 6px; padding: 3px 12px 3px 8px; font-size: 12px; }
 QStatusBar#statusBar QLabel#hotkeyLabel:hover { color: $acc; background: $hover; }
-QLabel#navDot { color: #ff453a; font-size: 13px; font-weight: 700; background: transparent; }
 
 /* 索引状态：单色阶段胶囊 + 克制的自绘进度轨 */
 QStatusBar#statusBar QLabel#indexPhase {

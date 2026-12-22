@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 from collections import deque
 
 import sys
@@ -1360,7 +1361,6 @@ class MainWindow(QMainWindow):
     _SEARCH_SLOW_HINT_MS = 1000
     _AUTO_PREVIEW_DELAY_MS = 420
     _RESIZE_PREVIEW_DELAY_MS = 45
-    _HISTORY_HINT_DELAY_MS = 900
     _UI_LOOP_INTERVAL_MS = 1000
     _UI_LOOP_SLOW_GAP_MS = 250
     _RECENT_CACHE_MS = 1000
@@ -1370,8 +1370,6 @@ class MainWindow(QMainWindow):
     _EMPTY_REFRESH_DEBOUNCE_MS = 300
     _LIVE_STATUS_REFRESH_MS = 1500
     _DETAIL_UPDATE_DELAY_MS = 80
-    _DETAIL_DOT_DELAY_MS = 80
-    _VERSION_SHIELD_REFRESH_MS = 250
     _INDEX_PROGRESS_UI_MS = 100
     _INDEX_STATUS_CACHE_MS = 1000
     _KNOWN_RECONCILE_INTERVAL_SEC = 24 * 60 * 60
@@ -1425,8 +1423,7 @@ class MainWindow(QMainWindow):
     _FILE_QUIT_WAIT_SEC = 30.0  # cold PowerPoint attachment alone can take 20 s
     _FILE_OPS = {"open", "restore", "export"}
     _BG_HEAVY_LABELS = {
-        "open", "restore", "export", "version-restore", "version-export", "version-recover",
-        "version-restore-prepare",
+        "open", "restore", "export",
         "ppt-slim-analyze", "ppt-slim-create", "ppt-transfer",
     }
 
@@ -1531,15 +1528,6 @@ class MainWindow(QMainWindow):
         self._detail_loaded_path: str | None = None
         self._detail_loaded_mtime: float = 0.0
         self._detail_loaded_payload: dict | None = None
-        self._version_preview_inflight: set[str] = set()
-        self._restore_diff_inflight: set[tuple[str, str]] = set()
-        self._detail_dot_token = 0
-        self._detail_dot_inflight_token: int | None = None
-        self._detail_dot_inflight_path: str | None = None
-        self._detail_dot_has = False  # 最近一次红点检查结果（切 Tab 时复用，不重复查库）
-        self._detail_hint_token = 0
-        self._detail_hint_inflight_token: int | None = None
-        self._detail_hint_inflight_path: str | None = None
         self._recent_load_token = 0
         self._status_refresh_token = 0
         self._empty_status_token = 0
@@ -1562,8 +1550,6 @@ class MainWindow(QMainWindow):
         self._startup_pending_queue: deque[str] = deque()
         self._startup_pending_timer: QTimer | None = None
         self._index_rebuild_reason = ""
-        self._version_shield_token = 0
-        self._version_shield_inflight_token: int | None = None
         self._suppress_select_preview = False
         self._preview_deferred_due_to_busy = False
         self._index_started_at = 0.0
@@ -1597,9 +1583,6 @@ class MainWindow(QMainWindow):
         self._group_primary_item: dict[int, QListWidgetItem] = {}   # group_id -> 组主卡列表项
         self._group_member_items: dict[int, list] = {}       # group_id -> 已插入的成员列表项（折叠时移除）
         self._open_settings_cb = None                        # app.py 注入：状态栏热键标签点击 → 打开设置（#2）
-        self._open_version_cb = None                         # app.py 注入：搜索结果 → 版本历史窗口（D6）
-        self._history_hint_query = ""                        # 跨版本搜命中提示对应的 query（D3）
-        self._history_hint_pending_query = ""
         self._render_plan: list = []
         self._render_plan_pos = 0
         self._render_plan_hlcss = ""
@@ -1649,21 +1632,11 @@ class MainWindow(QMainWindow):
         self._resize_preview_timer.setSingleShot(True)
         self._resize_preview_timer.setInterval(self._RESIZE_PREVIEW_DELAY_MS)
         self._resize_preview_timer.timeout.connect(lambda: self._update_pixmap())
-        self._history_hint_timer = QTimer(self)
-        self._history_hint_timer.setSingleShot(True)
-        self._history_hint_timer.setInterval(self._HISTORY_HINT_DELAY_MS)
-        self._history_hint_timer.timeout.connect(self._run_history_hint_search)
         self._detail_update_timer = QTimer(self)
         self._detail_update_timer.setSingleShot(True)
         self._detail_update_timer.setInterval(self._DETAIL_UPDATE_DELAY_MS)
         self._detail_update_timer.timeout.connect(
             lambda: self._run_detail_update(self._detail_update_token)
-        )
-        self._detail_dot_timer = QTimer(self)
-        self._detail_dot_timer.setSingleShot(True)
-        self._detail_dot_timer.setInterval(self._DETAIL_DOT_DELAY_MS)
-        self._detail_dot_timer.timeout.connect(
-            lambda: self._run_detail_dot_refresh(self._detail_dot_token)
         )
         # live 索引刷新去抖：watcher 在 OneDrive/PowerPoint 反复存盘时会风暴式触发
         # _after_live_index；每次都同步重跑 _do_search 会把主线程糊死（实测 maxgap
@@ -1676,12 +1649,6 @@ class MainWindow(QMainWindow):
         self._live_status_refresh.setSingleShot(True)
         self._live_status_refresh.setInterval(self._LIVE_STATUS_REFRESH_MS)
         self._live_status_refresh.timeout.connect(lambda: self._refresh_status())
-        self._version_shield_refresh_timer = QTimer(self)
-        self._version_shield_refresh_timer.setSingleShot(True)
-        self._version_shield_refresh_timer.setInterval(self._VERSION_SHIELD_REFRESH_MS)
-        self._version_shield_refresh_timer.timeout.connect(
-            lambda: self._run_version_shield_refresh(self._version_shield_token)
-        )
         self._ui_loop_samples = 0
         self._ui_loop_last_tick = time.monotonic()
         self._ui_loop_last_gap_ms = 0.0
@@ -1924,12 +1891,12 @@ class MainWindow(QMainWindow):
         )
         if self._version_mgr is not None:
             if not _backend_is_initialized(self._version_mgr):
-                lines.append("version_reconcile: backend=starting")
+                lines.append("version_history: backend=starting")
             elif _backend_supports(self._version_mgr, "diagnostic_lines"):
                 try:
                     lines.extend(self._version_mgr.diagnostic_lines())
                 except Exception as exc:  # noqa: BLE001
-                    lines.append(f"version_reconcile: diagnostic_error={type(exc).__name__}")
+                    lines.append(f"version_history: diagnostic_error={type(exc).__name__}")
         feature_runtime = getattr(self, "_feature_runtime", None)
         if feature_runtime is not None and hasattr(feature_runtime, "diagnostic_lines"):
             try:
@@ -2134,14 +2101,6 @@ class MainWindow(QMainWindow):
         result_scroll.actionTriggered.connect(
             lambda _action: QTimer.singleShot(0, self._load_more_if_near_bottom))
         ll.addWidget(self.result_list, 1)
-        self._history_hint = QLabel("")
-        self._history_hint.setObjectName("listHead")
-        self._history_hint.setCursor(Qt.PointingHandCursor)
-        self._history_hint.setWordWrap(True)
-        self._history_hint.setContentsMargins(12, 2, 12, 6)
-        self._history_hint.hide()
-        self._history_hint.mousePressEvent = lambda _e: self._open_history_hint()
-        ll.addWidget(self._history_hint)
         self._build_empty_hint(ll)
         # 主区页面化后，列表区 left（含 result_list 及全部信号绑定）直接做 splitter 左栏；
         # 原 listStack 二选一容器退役，仪表盘提升为顶层页。
@@ -2157,10 +2116,9 @@ class MainWindow(QMainWindow):
         self.facet_panel.hide()
         split.addWidget(left)
         split.addWidget(self._build_preview())
-        # 详情区嵌入预览卡（四 Tab：预览/大纲/版本/详情，在 _build_preview 内构造）；信号接线不变
-        self.detail_panel.restore_requested.connect(self._act_restore_version)
-        self.detail_panel.export_requested.connect(self._act_export_version)
-        self.detail_panel.preview_requested.connect(self._request_version_preview)
+        # 详情区嵌入预览卡（四 Tab：预览/大纲/历史/详情，在 _build_preview 内构造）；信号接线不变
+        self._wire_timeline(self.detail_panel.timeline)
+        self.detail_panel.timeline.set_manager(self._version_mgr)
         self.detail_panel.page_requested.connect(self._act_goto_page)
         self.detail_panel.slim_requested.connect(self._open_slim_window)
         self.detail_panel.copy_path_requested.connect(
@@ -2267,10 +2225,6 @@ class MainWindow(QMainWindow):
         self.last_index_label.setToolTip("上次全量索引完成时间；实时增量索引持续进行中")
         self.last_index_label.hide()  # 首次全量索引完成后才显示
         self.status.addWidget(self.last_index_label)
-        self.version_shield = QLabel("")
-        self.version_shield.setObjectName("verShield")
-        self.version_shield.hide()  # 有版本后才显示
-        self.status.addPermanentWidget(self.version_shield)
         self.hotkey_label = QLabel(f"全局热键 {get_hotkey()}")
         self.hotkey_label.setObjectName("hotkeyLabel")
         self.hotkey_label.setCursor(Qt.PointingHandCursor)
@@ -2294,7 +2248,7 @@ class MainWindow(QMainWindow):
                    ("material", "素材", "团队素材与我的收藏", "materials"),
                    ("dashboard", "概览", "库概览", "dashboard"),
                    ("health", "健康", "库体检与运行诊断", "health"),
-                   ("version", "版本", "版本管理", "version"))
+                   ("version", "历史", "改过的稿子，回到之前的版本", "version"))
 
     def _build_nav_rail(self) -> QWidget:
         """悬浮药丸导航轨：Logo / 工作页（搜索·素材·概览·健康·版本）/ 浮窗工具（截图·转字·报告，
@@ -2908,15 +2862,10 @@ class MainWindow(QMainWindow):
             b.setCursor(Qt.PointingHandCursor)
             ops.addWidget(b)
         bl.addLayout(ops)
-        # 预览卡 = 头部 + 四 Tab（预览/大纲/版本/详情）；详情数据管线沿用 _update_detail
-        self.detail_panel = DetailPanel(self._tok)
+        # 预览卡 = 头部 + 四 Tab（预览/大纲/历史/详情）；详情数据管线沿用 _update_detail
+        self.detail_panel = DetailPanel(self._tok, run_bg=self._run_history_bg)
         self.detail_panel.set_preview_widget(body)
         self.detail_panel.tabs.currentChanged.connect(self._on_detail_tab_changed)
-        # 红点挂在 Tab 条上：选中文件有历史版本时指向「版本」Tab
-        self._detail_dot = QLabel("●", self.detail_panel.tabs.tabBar())
-        self._detail_dot.setObjectName("navDot")
-        self._detail_dot.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._detail_dot.hide()
         lay.addWidget(self.detail_panel, 1)
         self._set_ops_enabled(False)
         return panel
@@ -3156,7 +3105,7 @@ class MainWindow(QMainWindow):
     _PAGE_HEADS = {
         "material": ("素材库", "团队素材只读 · 我的收藏可改名、移出、导出"),
         "health": ("健康", "库体检与运行诊断 · 全部离线检查，不联网"),
-        "version": ("版本", "每次保存自动留一版 · 恢复前先给当前版留底"),
+        "version": ("历史版本", "每次保存自动留一版 · 点一个时间看当时的样子，合适就换回去"),
     }
 
     def _sync_title_for_page(self, key: str) -> None:
@@ -3251,35 +3200,46 @@ class MainWindow(QMainWindow):
                 return key
         return ""
 
-    def _prompt_version_storage(self) -> None:
-        from ..config import (get_vault_storage_confirmed, get_vault_storage_prompted,
-                              set_vault_storage_prompted)
-        from .vault_storage_dialog import VaultStorageDialog, supports_storage
-        manager = getattr(self, '_version_mgr', None)
-        if (getattr(self, '_version_storage_prompted', False) or get_vault_storage_prompted()
-                or get_vault_storage_confirmed() or not supports_storage(manager)):
-            return
-        self._version_storage_prompted = True
-        # v2.0.3：只问一次。原来点「暂不调整」不留记录，每次重启后第一次点「版本」都会再弹，
-        # 而且要等扫完整个版本库才放人——用户感受是「点版本经常先卡半天」。之后改位置去设置 → 版本库。
-        set_vault_storage_prompted()
-        # Cancelling the setup must never hide the user's existing history.
-        VaultStorageDialog(manager, self).exec()
-
     def _ensure_version_page(self) -> bool:
-        """版本页懒加载：首次进入才构造嵌入的 VersionWindow（parent=主窗，随主窗关闭）。"""
+        """历史页懒加载：首次进入才构造。"""
         if self._version_page_win is not None:
             return True
         mgr = getattr(self, "_version_mgr", None)
         if mgr is None:
             return False
-        from .version_window import VersionWindow
-        win = VersionWindow(mgr, self, embedded=True)
-        self._version_page_lay.addWidget(win)
-        self._version_page_win = win
-        # 先把版本页显示出来，再（只问一次地）询问版本库位置，别让弹窗挡在页面前面
-        QTimer.singleShot(0, self._prompt_version_storage)
+        from .history_view import HistoryPage
+        page = HistoryPage(lambda: self._tok, run_bg=self._run_history_bg)
+        page.set_manager(mgr)
+        page.left.connect(self._release_history_previews)
+        self._wire_timeline(page.timeline)
+        self._version_page_lay.addWidget(page)
+        self._version_page_win = page
         return True
+
+    def _wire_timeline(self, timeline) -> None:
+        timeline.switch_requested.connect(
+            lambda path, vid, t=timeline: self._act_switch_version(t, path, vid))
+        timeline.view_requested.connect(
+            lambda path, vid, t=timeline: self._act_view_version(t, path, vid))
+        timeline.export_requested.connect(
+            lambda path, vid, t=timeline: self._act_export_version(t, path, vid))
+        timeline.folder_requested.connect(self._open_folder_path)
+
+    def _run_history_bg(self, fn, done, label: str) -> None:
+        """历史组件的只读后台活（取时间线、生成预览）：跟着主窗口一起收尾。"""
+        task = BackgroundTask(fn, label)
+        self._bg_tasks.append(task)
+        task.done.connect(lambda result: None if self._closing else done(result))
+        task.finished.connect(
+            lambda: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
+        task.start()
+
+    def _release_history_previews(self) -> None:
+        """两处时间线都看不见了：放掉为预览还原出来的临时文件。"""
+        mgr = self._version_mgr
+        if mgr is None or not _backend_is_initialized(mgr) or not _backend_supports(mgr, "release_previews"):
+            return
+        self._run_history_bg(mgr.release_previews, lambda _result: None, "history-release")
 
     def _ensure_health_page(self):
         """健康页懒加载：首次进入才构造嵌入的 HealthWindow（构造即 refresh 的语义保留）。"""
@@ -4664,14 +4624,9 @@ class MainWindow(QMainWindow):
         if manager is not None:
             self._version_backend = manager
         self._version_mgr = manager
-        if manager is None:
-            self.version_shield.hide()
-            self._history_hint_timer.stop()
-            self._history_hint_pending_query = ""
-            if hasattr(self, "_history_hint"):
-                self._history_hint.hide()
-        else:
-            self.refresh_version_shield()
+        self.detail_panel.timeline.set_manager(manager)
+        if self._version_page_win is not None:
+            self._version_page_win.set_manager(manager)
         if self._cur is not None:
             self._schedule_detail_update(force=True)
         self._sync_version_rail_btn()  # 设置里改版本开关后，rail「版本」入口即反映
@@ -4709,10 +4664,6 @@ class MainWindow(QMainWindow):
         self._debounce.stop()
         self._search_stale = False
         self._retry_search_btn.hide()
-        self._history_hint_timer.stop()
-        self._history_hint_pending_query = ""
-        if hasattr(self, "_history_hint"):
-            self._history_hint.hide()
         query = self.search_box.text().strip()
         # A manual non-empty search consumes all index changes committed before
         # it starts. A new watcher event during the async search sets the latch
@@ -4927,7 +4878,6 @@ class MainWindow(QMainWindow):
                 self._select_first(delayed_preview=True)
             self._sync_facet_empty_and_count()
             self._animate_list_in()
-            self._kick_history_search(query)
         else:
             self.list_head.hide()
             self._cur = None
@@ -4938,8 +4888,6 @@ class MainWindow(QMainWindow):
             self._update_preview_header(None)
             self._set_ops_enabled(False)
             self._show_empty_hint(query)
-            if hasattr(self, "_history_hint"):
-                self._history_hint.hide()
         pending_key = self._pending_search_key
         self._pending_search_key = None
         if pending_key is not None and pending_key[0] == self._search_seq:
@@ -5668,85 +5616,13 @@ class MainWindow(QMainWindow):
         if output_path:
             self._toast(f"已生成瘦身副本：{os.path.basename(output_path)}")
 
-    def _open_version_window_for(self, *, path: str | None = None, query: str | None = None):
-        """切到版本页，并按需对嵌入实例定位到某文件 / 直接跨版本搜某词（D3 / D6）。
-        托盘「版本管理…」仍开独立 VersionWindow，与此页并存。"""
-        if self._version_mgr is None:
+    def _open_version_window_for(self, *, path: str | None = None):
+        """切到历史页；带 path 就直接看那一份。"""
+        if self._version_mgr is None or not self._ensure_version_page():
             return
-        if not self._ensure_version_page():
-            return
-        win = self._version_page_win
         self._switch_page("version")
-        if query:
-            fn = getattr(win, "search_history", None)
-            if callable(fn):
-                fn(query)
-        elif path:
-            fn = getattr(win, "focus_doc", None)
-            if callable(fn):
-                fn(path)
-
-    def _kick_history_search(self, query: str) -> None:
-        """用户停顿后再补搜历史，避免与主搜收口、排序和首屏预览争 CPU。"""
-        if not hasattr(self, "_history_hint"):
-            return
-        self._history_hint.hide()
-        self._history_hint_query = ""
-        vm = self._version_mgr
-        q = (query or "").strip()
-        # 历史版本 FTS 只保存归一化 token、没有保留大小写原文，无法可靠二次验证；
-        # 区分大小写 / 精确匹配（整词）时宁可不显示历史提示，也不混入语义不一致的假命中。
-        if self.case_sensitive_btn.isChecked() or self._exact_match():
-            self._history_hint_pending_query = ""
-            return
-        if vm is None or len(q) < 2 or not _backend_supports(vm, "search_history_details"):
-            self._history_hint_pending_query = ""
-            return
-        self._history_hint_pending_query = q
-        self._history_hint_timer.setInterval(self._HISTORY_HINT_DELAY_MS)
-        self._history_hint_timer.start()
-
-    def _run_history_hint_search(self) -> None:
-        q = self._history_hint_pending_query
-        self._history_hint_pending_query = ""
-        vm = self._version_mgr
-        if (
-            self._closing
-            or vm is None
-            or not q
-            or q != self.search_box.text().strip()
-            or self._search_pending_req is not None
-            or self.case_sensitive_btn.isChecked()
-            or self._exact_match()
-        ):
-            return
-        seq = self._search_seq
-        task = BackgroundTask(lambda: vm.search_history_details(q, limit=200), "history-hint-search")
-        self._bg_tasks.append(task)
-        task.done.connect(lambda result, q=q, seq=seq: self._on_history_hint(seq, q, result))
-        task.finished.connect(
-            lambda task=task: self._bg_tasks.remove(task) if task in self._bg_tasks else None)
-        task.start()
-
-    def _on_history_hint(self, seq: int, query: str, result: object) -> None:
-        if self._closing or seq != self._search_seq:
-            return
-        if query != self.search_box.text().strip():
-            return
-        total = int(result.get("total", 0)) if isinstance(result, dict) else 0
-        if total <= 0:
-            self._history_hint.hide()
-            self._history_hint_query = ""
-            return
-        self._history_hint_query = query
-        self._history_hint.setText(
-            f"\U0001F4DC 历史版本里另有 {total} 处命中「{query}」 · 点击在版本管理中查看 →")
-        self._history_hint.show()
-
-    def _open_history_hint(self) -> None:
-        q = self._history_hint_query
-        if q:
-            self._open_version_window_for(query=q)
+        if path:
+            self._version_page_win.focus_document(path)
 
     def _welcome_rescan(self) -> None:
         """欢迎层磁盘不足条的「清理后重新扫描」：关欢迎层，直接发起后台全量重扫。"""
@@ -6156,9 +6032,7 @@ class MainWindow(QMainWindow):
         if cur is None:
             self._detail_update_token += 1
             self._detail_update_force = False
-            self._detail_dot_token += 1
             self._detail_update_timer.stop()
-            self._detail_dot_timer.stop()
             self._cur = None
             self._cur_item_widget = None
             self._clear_detail_load_inflight()
@@ -6166,7 +6040,6 @@ class MainWindow(QMainWindow):
             self._invalidate_preview_request()
             self._update_preview_header(None)
             self._set_ops_enabled(False)
-            self._refresh_detail_dot()
             return
         if self._search_pending_req is not None:
             return
@@ -6203,12 +6076,10 @@ class MainWindow(QMainWindow):
             else:
                 self._show_preview_pending()
             self._schedule_detail_update()
-            self._schedule_detail_dot_refresh()
             return
         self._cancel_auto_preview()
         self._request_preview()
         self._schedule_detail_update()
-        self._schedule_detail_dot_refresh()
 
     def _toggle_facet(self) -> None:
         """「+ 筛选」chip 呼出/收起 facet 浮层（Qt.Popup：点外面自动关闭）。"""
@@ -6302,56 +6173,19 @@ class MainWindow(QMainWindow):
         self._facet_filters = self.facet_panel.active_filters()
         self._refresh_facet_chips()
 
-    def _on_detail_tab_changed(self, index: int) -> None:
-        """切到「版本」Tab 视同首次展开详情：触发一次性版本提示；红点随所在 Tab 显隐。"""
-        if index == self.detail_panel.version_tab_index():
-            self._maybe_hint_detail_versions()
-        self._apply_detail_dot(getattr(self, "_detail_dot_has", False))
+    def _on_detail_tab_changed(self, _index: int) -> None:
+        self._sync_detail_timeline()
 
-    def _maybe_hint_detail_versions(self) -> None:
-        """首次展开详情且当前文件有历史版本时，提示「这里能一键回到历史版本」。"""
-        if getattr(self, "_detail_opened_once", False):
-            return
-        cur = getattr(self, "_cur", None)
-        if cur is None or self._version_mgr is None:
-            self._detail_hint_inflight_token = None
-            self._detail_hint_inflight_path = None
-            return
-        if (
-            self._detail_hint_inflight_token is not None
-            and self._detail_hint_inflight_path == cur.path
-        ):
-            return
-        self._detail_hint_token += 1
-        token = self._detail_hint_token
-        path = cur.path
-        version_mgr = self._version_mgr
-        task = BackgroundTask(
-            lambda path=path, version_mgr=version_mgr: self._detail_has_versions(path, version_mgr),
-            "detail-hint-check",
-        )
-        self._detail_hint_inflight_token = token
-        self._detail_hint_inflight_path = path
-        self._bg_tasks.append(task)
-        task.done.connect(lambda has, token=token, path=path: self._on_detail_hint_checked(token, path, has))
-        task.finished.connect(
-            lambda task=task, token=token, path=path: self._finish_detail_hint_check(task, token, path))
-        task.start()
-
-    def _finish_detail_hint_check(self, task, token: int, path: str) -> None:
-        if task in self._bg_tasks:
-            self._bg_tasks.remove(task)
-        if self._detail_hint_inflight_token == token and self._detail_hint_inflight_path == path:
-            self._detail_hint_inflight_token = None
-            self._detail_hint_inflight_path = None
-
-    def _on_detail_hint_checked(self, token: int, path: str, has: object) -> None:
-        cur = getattr(self, "_cur", None)
-        if self._closing or token != self._detail_hint_token or cur is None or cur.path != path:
-            return
-        if bool(has) and self.detail_panel.tabs.currentIndex() == self.detail_panel.version_tab_index():
-            self._detail_opened_once = True
-            self._toast("💡 这里能一键回到任意历史版本")
+    def _sync_detail_timeline(self) -> None:
+        """「历史」Tab 只有摊开着才取数和生成预览；切走就放手。"""
+        timeline = self.detail_panel.timeline
+        showing = self.detail_panel.tabs.currentIndex() == self.detail_panel.version_tab_index()
+        was_showing, self._detail_timeline_showing = getattr(self, "_detail_timeline_showing", False), showing
+        timeline.set_active(showing)
+        if showing and self._version_mgr is not None and self._cur is not None:
+            timeline.show_document(self._cur.path)
+        elif was_showing and not showing:
+            self._release_history_previews()
 
     def _schedule_detail_update(self, *, force: bool = False) -> None:
         if self._cur is None:  # 内容常驻：有选中文件即加载，无选中不调度
@@ -6369,7 +6203,7 @@ class MainWindow(QMainWindow):
                 payload = self._detail_loaded_payload
                 self.detail_panel.update_for(
                     payload["result"],
-                    list(payload["versions"]),
+                    payload["versions"],
                     versioning_enabled=self._version_mgr is not None,
                 )
                 try:
@@ -6447,16 +6281,12 @@ class MainWindow(QMainWindow):
             self._detail_load_inflight_file_id = None
 
     def _load_detail_payload(self, r: FileResult, *, conn_path: str | None, version_mgr) -> dict:
-        versions = []
+        versions = 0
         if version_mgr is not None:
             try:
-                if hasattr(version_mgr, "list_versions_details"):
-                    versions = version_mgr.list_versions_details(r.path)
-                else:
-                    versions = version_mgr.list_versions(r.path)
+                versions = len(version_mgr.list_versions_details(r.path))
             except Exception:  # noqa: BLE001
                 _log.warning("list_versions failed for %s", r.path, exc_info=True)
-                versions = []
         titles = []
         if conn_path:
             own = db.connect_readonly(conn_path)
@@ -6466,7 +6296,7 @@ class MainWindow(QMainWindow):
                 titles = []
             finally:
                 own.close()
-        return {"result": r, "versions": list(versions or []), "titles": list(titles or [])}
+        return {"result": r, "versions": versions, "titles": list(titles or [])}
 
     def _on_detail_payload(self, token: int, path: str, file_id: int, payload: object) -> None:
         if self._closing or token != self._detail_update_token:
@@ -6478,7 +6308,7 @@ class MainWindow(QMainWindow):
         if not isinstance(payload, dict):
             return
         r = payload.get("result") or self._cur
-        versions = list(payload.get("versions") or [])
+        versions = int(payload.get("versions") or 0)
         titles = list(payload.get("titles") or [])
         self.detail_panel.update_for(
             r,
@@ -6490,60 +6320,11 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             self.detail_panel.set_outline([])
         self._set_ops_enabled(self._cur is not None)
+        self._sync_detail_timeline()
         # F3：记录已加载的 path/mtime 与 payload，供 _schedule_detail_update 去重
         self._detail_loaded_path = path
         self._detail_loaded_mtime = float(getattr(r, "mtime", 0) or 0)
         self._detail_loaded_payload = {"result": r, "versions": versions, "titles": titles}
-
-    def _request_version_preview(self, version_id: str) -> None:
-        if not version_id or self._version_mgr is None:
-            return
-        if not _backend_supports(self._version_mgr, "ensure_version_preview"):
-            return
-        if self._block_if_file_op_active():
-            return
-        if version_id in self._version_preview_inflight:
-            return
-        cur = self._cur
-        if cur is None:
-            return
-
-        token = self._detail_update_token
-        path = cur.path
-        file_id = cur.file_id
-        self._version_preview_inflight.add(version_id)
-        self.detail_panel.set_version_preview_loading(version_id)
-        version_mgr = self._version_mgr
-        task = BackgroundTask(lambda: version_mgr.ensure_version_preview(version_id), "version-preview")
-        self._bg_tasks.append(task)
-        task.done.connect(
-            lambda image_path, token=token, path=path, file_id=file_id, version_id=version_id:
-            self._on_version_preview_ready(token, path, file_id, version_id, image_path)
-        )
-        task.finished.connect(lambda task=task, version_id=version_id: self._finish_version_preview(task, version_id))
-        task.start()
-
-    def _finish_version_preview(self, task, version_id: str) -> None:
-        self._version_preview_inflight.discard(version_id)
-        if task in self._bg_tasks:
-            self._bg_tasks.remove(task)
-
-    def _on_version_preview_ready(
-        self,
-        token: int,
-        path: str,
-        file_id: int,
-        version_id: str,
-        image_path: object,
-    ) -> None:
-        cur = self._cur
-        if self._closing or token != self._detail_update_token:
-            return
-        if cur is None:
-            return
-        if cur.path != path or cur.file_id != file_id:
-            return
-        self.detail_panel.set_version_preview(version_id, str(image_path) if image_path else None)
 
     def _run_bg(self, fn, on_done=None, label: str = "") -> bool:
         """把可能阻塞 UI 的重活丢后台线程跑，完成经信号回主线程。主线程只 start() 即返回。
@@ -6625,148 +6406,119 @@ class MainWindow(QMainWindow):
         if self._cur is not None:
             self._request_preview()
 
-    def _act_restore_version(self, path: str, version_id: str) -> None:
-        if self._version_mgr is None:
+    def _act_switch_version(self, timeline, path: str, version_id: str, *,
+                            save_open: bool = False, allow_unbacked: bool = False) -> None:
+        """恢复成这一版：不弹确认——现在的样子会先留一版，做完给一个「撤销」。"""
+        mgr = self._version_mgr
+        if mgr is None or self._block_if_file_op_active():
             return
-        if self._block_if_search_pending():
+        self._begin_version_op(timeline, "正在换成这一版…")
+
+        def _after(result):
+            self._end_version_op(timeline, path)
+            result = result if isinstance(result, dict) else {}
+            reason = str(result.get("reason") or "")
+            if result.get("ok"):
+                undo = str(result.get("undo") or "")
+                text = "已换好" + ("，正在重新打开" if result.get("reopened") else "")
+                if undo and undo != version_id:
+                    timeline.show_notice(text + "。换之前的样子也留着", "撤销",
+                                         lambda: self._act_switch_version(timeline, path, undo))
+                else:
+                    timeline.show_notice(text)
+                self._index_file_live(path)
+            elif reason == "unsaved":
+                timeline.hide_notice()
+                if self._confirm_restore("这份稿子正开着，有改动还没保存",
+                                         "先保存并留一版，再换成选中的版本。", "保存并换版本"):
+                    self._act_switch_version(timeline, path, version_id, save_open=True,
+                                             allow_unbacked=allow_unbacked)
+            elif reason == "unbacked":
+                timeline.hide_notice()
+                if self._confirm_restore("现在这份文件已经损坏，没法先留一版",
+                                         "继续的话，现在这份会被选中的版本直接覆盖，不能撤销。", "继续恢复"):
+                    self._act_switch_version(timeline, path, version_id, save_open=save_open,
+                                             allow_unbacked=True)
+            else:
+                timeline.show_notice(self._version_failure_text(reason))
+
+        if not self._run_bg(
+                lambda: mgr.switch_to(path, version_id, save_open=save_open, allow_unbacked=allow_unbacked),
+                _after, "restore"):
+            self._end_version_op(timeline, "")
+
+    def _begin_version_op(self, timeline, text: str) -> None:
+        timeline.set_busy(True)
+        timeline.show_notice(text)
+
+    def _end_version_op(self, timeline, path: str) -> None:
+        timeline.set_busy(False)
+        if path and os.path.normcase(timeline.path()) == os.path.normcase(path):
+            timeline.follow_newest()
+            timeline.show_document(path)
+
+    def _version_failure_text(self, reason: str) -> str:
+        from ..versioning import vault
+        return {
+            vault.REBUILD_ERR_LOCKED: "没换成：文件正被占用。请先关掉它（或结束放映、关掉弹出的对话框）再试，"
+                                      "也可以「另开一份看」",
+            vault.REBUILD_ERR_MISSING: "没换成：这一版的数据不完整。原文件没有改动，请换一版试试",
+            vault.REBUILD_ERR_CORRUPT: "没换成：这一版已损坏。原文件没有改动，请换一版试试",
+            vault.REBUILD_ERR_IO: "没换成：写不进原来的位置（磁盘满或没有权限）。可以改用「导出为文件」",
+        }.get(reason, f"没换成：{reason}" if reason else "没换成，原文件没有改动，请再试一次")
+
+    def _act_view_version(self, timeline, path: str, version_id: str) -> None:
+        mgr = self._version_mgr
+        if mgr is None or self._block_if_file_op_active():
             return
-        if self._block_if_file_op_active():
-            return
-        key = (path, version_id)
-        if key in self._restore_diff_inflight:
-            return
-        if _backend_supports(self._version_mgr, "describe_version_diff"):
-            self._restore_diff_inflight.add(key)
-            self._toast("正在读取该版本的改动...")
-            version_mgr = self._version_mgr
-            task = BackgroundTask(lambda: version_mgr.describe_version_diff(version_id), "version-restore-diff")
-            self._bg_tasks.append(task)
-            task.done.connect(
-                lambda diff, path=path, version_id=version_id: self._begin_restore_with_diff(path, version_id, diff)
-            )
-            task.finished.connect(
-                lambda task=task, key=key: self._finish_restore_diff_task(task, key)
-            )
-            task.start()
-            return
-        if not self._confirm_restore():
-            return
-        self._toast("正在恢复...")
+        page = timeline.page()
+        self._begin_version_op(timeline, "正在打开这一版的只读副本…")
+
+        def _work():
+            copy = mgr.open_copy(path, version_id)
+            return bool(copy) and actions.open_at_page(copy, page)[0]
 
         def _after(ok):
-            if ok == "locked":
-                self._toast("无法恢复：该文件正被 PowerPoint 打开，请先关闭它再恢复")
-                return
-            self._toast(
-                "✓ 已恢复到该版本（恢复前可正常读取的当前内容已自动留底）"
-                if ok else "恢复失败"
-            )
-            if ok:
-                self._update_detail(force=True)
+            self._end_version_op(timeline, "")
+            timeline.show_notice("已另开一份只读副本，原来的稿子没有动" if ok else "没打开，请再试一次")
 
-        self._run_bg(lambda: self._restore_version_off_ui(path, version_id), _after, "restore")
+        if not self._run_bg(_work, _after, "open"):
+            self._end_version_op(timeline, "")
 
-    def _finish_restore_diff_task(self, task, key: tuple[str, str]) -> None:
-        self._restore_diff_inflight.discard(key)
-        if task in self._bg_tasks:
-            self._bg_tasks.remove(task)
-
-    def _begin_restore_with_diff(self, path: str, version_id: str, diff: object | None) -> None:
-        if self._closing or self._version_mgr is None or getattr(self, "_storage_quit_pending", False):
-            return
-        if self._active_heavy_op is not None or self._search_pending_req is not None:
-            return
-        try:
-            confirmed = self._confirm_restore(diff)
-        except TypeError:
-            confirmed = self._confirm_restore()
-        if not confirmed:
-            return
-        self._toast("正在恢复版本...")
-
-        def _after(ok):
-            if ok == "locked":
-                self._toast("无法恢复：该文件正被 PowerPoint 打开，请先关闭后再试")
-                return
-            self._toast(
-                "已恢复到该版本（恢复前可正常读取的当前内容已自动留底）"
-                if ok else "恢复失败"
-            )
-            if ok:
-                self._update_detail(force=True)
-
-        self._run_bg(lambda: self._restore_version_off_ui(path, version_id), _after, "restore")
-
-    def _restore_version_off_ui(self, path: str, version_id: str):
-        if os.path.exists(path):
-            try:
-                with open(path, "r+b"):
-                    pass
-            except OSError:
-                return "locked"
-        ok = bool(self._version_mgr.restore_to(path, version_id))
-        if not ok:
-            getter = getattr(self._version_mgr, "last_restore_error", None)
-            if callable(getter):
-                try:
-                    from ..versioning import vault as vault_mod
-
-                    if str(getter() or "") == vault_mod.REBUILD_ERR_LOCKED:
-                        return "locked"
-                except Exception:  # noqa: BLE001 generic failure UI remains available
-                    pass
-        return ok
-
-    def _restore_diff_text(self, diff: object | None) -> str:
-        if not isinstance(diff, dict):
-            return ""
-        lines = [str(x).strip() for x in (diff.get("lines") or []) if str(x).strip()]
-        if not lines:
-            return ""
-        return "这版的主要变化：\n" + "\n".join(f"• {line}" for line in lines[:6])
-
-    def _confirm_restore(self, diff: object | None = None) -> bool:
-        """恢复前确认覆盖语义，以及损坏当前文件无法留成健康版本的边界。"""
+    def _confirm_restore(self, title: str, info: str, accept: str) -> bool:
         from PySide6.QtWidgets import QMessageBox
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("恢复到这个版本？")
-        box.setText("会用这个历史版本覆盖当前文件。")
-        info = (
-            "当前文件可正常读取时，覆盖前会自动留一版；若它本身已经损坏，"
-            "则直接用所选健康版本恢复。"
-        )
-        diff_text = self._restore_diff_text(diff)
-        if diff_text:
-            info = diff_text + "\n\n" + info
+        box.setWindowTitle("恢复成这一版")
+        box.setText(title)
         box.setInformativeText(info)
-        yes = box.addButton("恢复", QMessageBox.AcceptRole)
+        yes = box.addButton(accept, QMessageBox.AcceptRole)
         box.addButton("取消", QMessageBox.RejectRole)
         box.exec()
         return box.clickedButton() is yes
 
-    def _act_export_version(self, path: str, version_id: str) -> None:
-        if self._version_mgr is None:
-            return
-        if self._block_if_search_pending():
-            return
-        if self._block_if_file_op_active():
+    def _act_export_version(self, timeline, path: str, version_id: str) -> None:
+        mgr = self._version_mgr
+        if mgr is None or self._block_if_file_op_active():
             return
         from PySide6.QtWidgets import QFileDialog
         base = os.path.splitext(os.path.basename(path))[0]
-        dest, _f = QFileDialog.getSaveFileName(self, "导出此版本", base + "_导出.pptx", "PowerPoint (*.pptx)")
+        dest, _f = QFileDialog.getSaveFileName(self, "导出这一版", base + "_历史版本.pptx", "PowerPoint (*.pptx)")
         if not dest:
             return
         dest = ensure_pptx_suffix(dest)
-        self._toast("正在导出...")
-        def _after(ok, dest=dest):
-            if ok:
-                self._toast_with_action(f"已导出到 {os.path.basename(dest)}", "打开所在文件夹",
-                                        lambda: self._open_folder_path(dest))
-            else:
-                self._toast("导出失败")
+        self._begin_version_op(timeline, "正在导出…")
 
-        self._run_bg(lambda: self._version_mgr.export(path, version_id, dest), _after, "export")
+        def _after(ok):
+            self._end_version_op(timeline, "")
+            if ok:
+                timeline.show_notice(f"已导出：{os.path.basename(dest)}", "打开所在文件夹",
+                                     lambda: self._open_folder_path(dest))
+            else:
+                timeline.show_notice("没导出成功：请换个位置，或确认同名文件没有打开着")
+
+        if not self._run_bg(lambda: mgr.export(path, version_id, dest), _after, "export"):
+            self._end_version_op(timeline, "")
 
     def _act_goto_page(self, page_no: int) -> None:
         if self._preview_interaction_blocked():
@@ -8024,7 +7776,7 @@ class MainWindow(QMainWindow):
             menu.addAction("PPT 瘦身体检", lambda _checked=False, r=r, gen=render_gen:
                            self._run_context_menu_action(gen, lambda: self._open_slim_window(r.path)))
         if self._version_mgr is not None:
-            menu.addAction("📜 在版本管理中查看版本历史", lambda _checked=False, r=r:
+            menu.addAction("查看历史版本", lambda _checked=False, r=r:
                            self._open_version_window_for(path=r.path))
         menu.addSeparator()
         menu.addAction("复制文件（可粘贴到邮件 / 聊天）\tCtrl+C", lambda _checked=False, r=r, gen=render_gen:
@@ -8106,161 +7858,14 @@ class MainWindow(QMainWindow):
             pass
 
     # ---------- 版本管理存在感（P0-1：日常静默盾牌 + 仅首次告知） ----------
-    def refresh_version_shield(self) -> None:
-        """状态栏「版本保护」盾牌：显示已守护文件数，日常静默的存在感。"""
-        if getattr(self, "version_shield", None) is None or self._version_mgr is None:
-            self._version_shield_inflight_token = None
-            return
-        if (
-            self._version_shield_inflight_token is not None
-            and self._version_shield_inflight_token == self._version_shield_token
-        ):
-            return
-        self._version_shield_token += 1
-        token = self._version_shield_token
-        version_mgr = self._version_mgr
-        task = BackgroundTask(
-            lambda version_mgr=version_mgr: self._load_version_shield_count(version_mgr),
-            "version-shield-refresh",
-        )
-        self._version_shield_inflight_token = token
-        self._bg_tasks.append(task)
-        task.done.connect(lambda count, token=token: self._on_version_shield_count(token, count))
-        task.finished.connect(
-            lambda task=task, token=token: self._finish_version_shield_refresh(task, token))
-        task.start()
-
-    def _finish_version_shield_refresh(self, task, token: int) -> None:
-        if task in self._bg_tasks:
-            self._bg_tasks.remove(task)
-        if self._version_shield_inflight_token == token:
-            self._version_shield_inflight_token = None
-
-    def _load_version_shield_count(self, version_mgr) -> int:
-        try:
-            if hasattr(version_mgr, "summary_stats"):
-                return int((version_mgr.summary_stats() or {}).get("protected_docs", 0) or 0)
-            if hasattr(version_mgr, "list_docs_details"):
-                return len(version_mgr.list_docs_details())
-            return len(version_mgr.list_docs())
-        except Exception:  # noqa: BLE001
-            return 0
-
-    def _on_version_shield_count(self, token: int, count: object) -> None:
-        if self._closing or token != self._version_shield_token:
-            return
-        try:
-            n = int(count or 0)
-        except (TypeError, ValueError):
-            n = 0
-        self._apply_version_shield_count(n)
-
-    def _apply_version_shield_count(self, n: int) -> None:
-        if n > 0:
-            self.version_shield.setText(f"🛡️ 版本保护 · {n}")
-            self.version_shield.setToolTip(f"已为 {n} 个你改过的 PPT 自动留底，改崩了能找回")
-            self.version_shield.show()
-        else:
-            self.version_shield.hide()
-
-    def _schedule_version_shield_refresh(self) -> None:
-        self._version_shield_token += 1
-        if self._closing:
-            return
-        self._version_shield_refresh_timer.setInterval(self._VERSION_SHIELD_REFRESH_MS)
-        self._version_shield_refresh_timer.start()
-
-    def _run_version_shield_refresh(self, token: int) -> None:
-        if self._closing or token != self._version_shield_token:
-            return
-        self.refresh_version_shield()
-
-    def _schedule_detail_dot_refresh(self) -> None:
-        self._detail_dot_token += 1
-        self._detail_dot_timer.setInterval(self._DETAIL_DOT_DELAY_MS)
-        self._detail_dot_timer.start()
-
-    def _run_detail_dot_refresh(self, token: int) -> None:
-        if self._closing or token != self._detail_dot_token:
-            return
-        self._refresh_detail_dot()
-
-    def _refresh_detail_dot(self) -> None:
-        """选中文件有历史版本时，给「版本」Tab 亮红点；本 session 首次发现时呼吸一次引导。"""
-        cur = getattr(self, "_cur", None)
-        if self._version_mgr is None or cur is None:
-            self._detail_dot_inflight_token = None
-            self._detail_dot_inflight_path = None
-            self._apply_detail_dot(False)
-            return
-        token = self._detail_dot_token
-        path = cur.path
-        version_mgr = self._version_mgr
-        self._apply_detail_dot(False)
-        if (
-            self._detail_dot_inflight_token == token
-            and self._detail_dot_inflight_path == path
-        ):
-            return
-        task = BackgroundTask(
-            lambda path=path, version_mgr=version_mgr: self._detail_has_versions(path, version_mgr),
-            "detail-dot-check",
-        )
-        self._detail_dot_inflight_token = token
-        self._detail_dot_inflight_path = path
-        self._bg_tasks.append(task)
-        task.done.connect(lambda has, token=token, path=path: self._on_detail_dot_checked(token, path, has))
-        task.finished.connect(
-            lambda task=task, token=token, path=path: self._finish_detail_dot_check(task, token, path))
-        task.start()
-
-    def _finish_detail_dot_check(self, task, token: int, path: str) -> None:
-        if task in self._bg_tasks:
-            self._bg_tasks.remove(task)
-        if self._detail_dot_inflight_token == token and self._detail_dot_inflight_path == path:
-            self._detail_dot_inflight_token = None
-            self._detail_dot_inflight_path = None
-
-    def _detail_has_versions(self, path: str, version_mgr) -> bool:
-        try:
-            if hasattr(version_mgr, "list_versions_details"):
-                return bool(version_mgr.list_versions_details(path))
-            return bool(version_mgr.list_versions(path))
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _on_detail_dot_checked(self, token: int, path: str, has: object) -> None:
-        cur = getattr(self, "_cur", None)
-        if self._closing or token != self._detail_dot_token or cur is None or cur.path != path:
-            return
-        self._apply_detail_dot(bool(has))
-
-    def _apply_detail_dot(self, has: bool) -> None:
-        self._detail_dot_has = bool(has)
-        bar = self.detail_panel.tabs.tabBar()
-        ver_idx = self.detail_panel.version_tab_index()
-        if has and self.detail_panel.tabs.currentIndex() != ver_idx:  # 璇︽儏宸叉墦寮€灏变笉鐢ㄧ孩鐐瑰啀鎻愮ず
-            rect = bar.tabRect(ver_idx)
-            self._detail_dot.move(rect.right() - 14, rect.top() + 3)
-            self._detail_dot.show()
-            self._detail_dot.raise_()
-            # 首次发现 + 窗口可见时才呼吸引导（隐藏到托盘时不浪费动画，留到下次再试）
-            if not getattr(self, "_detail_hint_done", False) and self.isVisible():
-                self._detail_hint_done = True
-                from .spotlight import attention_pulse
-                attention_pulse(bar,
-                                color=self._tok.get("acc", "#0A84FF"), cycles=2)
-        else:
-            self._detail_dot.hide()
-
     def on_version_snapshot(self, path: str, version_id: str) -> None:
         """后台留版事件（经 VersionBridge 队列信号，已切回主线程）。"""
-        self._schedule_version_shield_refresh()
+        if self._version_page_win is not None:
+            self._version_page_win.note_saved(path)
         self._index_file_live(path)
         cur = getattr(self, "_cur", None)
         if cur is not None and cur.path == path:
             self._schedule_detail_update(force=True)
-            self._schedule_detail_dot_refresh()
         self._pending_version_intro = True
         self._maybe_show_version_intro()
 
@@ -8281,8 +7886,8 @@ class MainWindow(QMainWindow):
             return  # 窗口没露脸 / 欢迎页还在 → 等下次 showEvent 补弹
         self._show_spotlight(
             self.detail_panel.tabs.tabBar(),
-            "已自动给你改过的 PPT 留了底 🛡️\n"
-            "改崩了、想找回旧版，点这里「版本」就能一键回到任意历史版本。")
+            "刚才的保存已自动留了一版\n"
+            "想回到改之前，点这里的「历史」，选个时间就行。")
         mark_version_intro_done()
         self._pending_version_intro = False
 

@@ -5,16 +5,19 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
+import sqlite3
+import stat
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 
 from .. import actions, renderer, db as search_db
 from ..config import (
+    data_dir,
     ext_path,
     PPTX_EXT,
     get_version_keep_per_doc,
@@ -25,8 +28,6 @@ from ..config import (
     validate_version_vault_dir,
 )
 from ..path_policy import explicit_project_output_roots, is_project_output_path
-from ..scanner import iter_ppt_files
-from ..text_tokenize import build_fts_match_exact
 from . import capacity, store, vault
 from .editing import EditSessions, thin
 
@@ -35,14 +36,13 @@ KEEP_PER_DOC = 100
 #: 整份保存的稿子（加密稿）每份最多留几版
 WHOLE_FILE_KEEP = 10
 BASELINE_NOTE = "打开时的样子"
+PREVIEW_EDGE = 1600
+#: 记下「从哪一刻起只给编辑过的稿子留版」。更早的单版本稿子是旧版整盘留底攒下的
+_EDITED_ONLY_SINCE = "edited_only_since"
 _MIN_FREE_DISK_BYTES = 1024**3
 _RECLAIM_MIN_INTERVAL_SEC = 6 * 3600.0
 _MAINTENANCE_START_DELAY_SEC = 600.0
 _DIFF_SAMPLE_LIMIT = 6
-#: 补查默认关闭：打开稿子时会和最新一版比对，漏掉的改动那一刻就补上，不再定时扫盘
-_DEFAULT_RECONCILE_INTERVAL_SEC = 0.0
-_DEFAULT_RECONCILE_BATCH_DOCS = 500
-_DEFAULT_RECONCILE_BATCH_NEW_FILES = 120
 _DEFAULT_VAULT_HEAVY_MAINTENANCE_INTERVAL_SEC = 7 * 24 * 60 * 60
 _DEFAULT_GHOST_GRACE_SEC = 30 * 24 * 60 * 60
 _DEFAULT_QUARANTINE_KEEP_PER_DOC = 10
@@ -92,6 +92,12 @@ def _env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def first_changed_page(changed) -> int:
+    """「改了第 3、5 页」→ 3；说不清改在哪一页就从第 1 页看起。"""
+    match = re.search(r"第\s*(\d+)", str(changed or ""))
+    return int(match.group(1)) if match else 1
 
 
 def _token_set(text: str) -> set[str]:
@@ -200,36 +206,6 @@ class VersionManager:
         self._explicit_output_roots = explicit_project_output_roots(self._index_roots)
         self._on_snapshot = on_snapshot
         self._on_content_saved = on_content_saved
-        self._reconcile_stop = threading.Event()
-        # 仅记录补查时经稳定副本确认与健康版本相同的稿件，版本号与原始字节都要匹配。
-        self._reconciled_digests: dict[str, tuple[str, bytes]] = {}
-        # 补查仍走公开的 snapshot_now(path, notify) 接口。标记只对本次调用的文件有效，
-        # 不把补查的额外散列开销带给另一线程上的实时保存。
-        self._reconciling_path: ContextVar[str | None] = ContextVar("reconciling_path", default=None)
-        self._reconcile_thread: threading.Thread | None = None
-        self._reconcile_interval_sec = max(
-            0.0,
-            _env_float("PPTUTOR_VERSION_RECONCILE_SEC", _DEFAULT_RECONCILE_INTERVAL_SEC),
-        )
-        self._reconcile_batch_docs = max(
-            1,
-            _env_int("PPTUTOR_VERSION_RECONCILE_BATCH_DOCS", _DEFAULT_RECONCILE_BATCH_DOCS),
-        )
-        self._reconcile_batch_new_files = max(
-            0,
-            _env_int("PPTUTOR_VERSION_RECONCILE_BATCH_NEW_FILES", _DEFAULT_RECONCILE_BATCH_NEW_FILES),
-        )
-        self._reconcile_common_dirs = (
-            os.environ.get("PPTUTOR_VERSION_RECONCILE_COMMON_DIRS", "1").strip().lower()
-            not in _FALSE_ENV
-        )
-        self._reconcile_cycles = 0
-        self._reconcile_snapshots = 0
-        self._reconcile_last_checked = 0
-        self._reconcile_last_new_checked = 0
-        self._reconcile_last_ms = 0.0
-        self._reconcile_last_error = ""
-        self._reconcile_last_cursor = ""
         self._snapshot_failures = 0
         self._snapshot_last_error = ""
         self._keep_per_doc = max(
@@ -275,6 +251,9 @@ class VersionManager:
         self._sessions = EditSessions(
             lambda: vault.vault_dir() / "_tmp", copier=vault._copy_source_shared)
         self._restore_last_error = ""
+        self._replaced_version_id = ""
+        self._preview_lock = threading.Lock()
+        self._preview_deck: tuple[str, str] = ("", "")
         self._storage_estimate: int | None = None
         self._storage_cache_root = ""
         self._storage_last_error = ""
@@ -659,178 +638,6 @@ class VersionManager:
             return store.get_version(conn, branch["branched_from_version_id"])
         return None
 
-    # ---------- Catch-up ----------
-    def catch_up_root(self, root: str) -> int:
-        n = 0
-        selected_output_roots = explicit_project_output_roots([root])
-        for p in iter_ppt_files([root]):
-            if p.suffix.lower() == PPTX_EXT and self.snapshot_now(
-                str(p),
-                explicit_output_roots=selected_output_roots,
-            ):
-                n += 1
-        return n
-
-    def reconcile_known_docs(
-        self,
-        *,
-        limit: int | None = None,
-        notify: bool = True,
-        scan_new_files: bool = True,
-    ) -> int:
-        """Catch up when filesystem watcher misses save/create events.
-
-        Managed docs use an mtime guard before hashing. New-file catch-up is a
-        shallow, bounded scan of managed/common user directories, not a full
-        disk walk.
-        """
-        max_docs = self._reconcile_batch_docs if limit is None else max(1, int(limit))
-        with self._lock:
-            cursor = store.get_meta(self._conn, "reconcile_cursor", "")
-            docs = list(store.list_active_docs_after(self._conn, cursor, max_docs))
-            known_paths = store.current_path_keys(self._conn)
-        checked = 0
-        new_checked = 0
-        created = 0
-        cycle_error = ""
-        start = datetime.datetime.now().timestamp()
-        try:
-            for doc in docs:
-                path = str(doc["path"] or "")
-                if not path or not _is_pptx(path):
-                    continue
-                if is_project_output_path(
-                    path,
-                    explicit_output_roots=self._explicit_output_roots,
-                ):
-                    continue
-                if not os.path.exists(path):
-                    with self._lock:
-                        store.set_status(
-                            self._conn,
-                            doc["doc_id"],
-                            "deleted",
-                            commit=False,
-                        )
-                    continue
-                checked += 1
-                with self._lock:
-                    latest = self._effective_latest_version_on_conn(self._conn, doc["doc_id"])
-                    cached = self._reconciled_digests.get(doc["doc_id"])
-                try:
-                    mtime = os.path.getmtime(path)
-                except OSError:
-                    continue
-                if latest is not None and mtime <= float(latest["ts"] or 0) + 0.5:
-                    continue
-                if (cached and latest is not None and cached[0] == latest["version_id"]
-                        and ("health" not in latest.keys() or (latest["health"] or "ok") == "ok")
-                        and vault.reconcile_digest(path) == cached[1]):
-                    # 版本结构缺失时依然走原有修复流程。文件时间、大小相同也必须比字节。
-                    with self._lock, vault._VAULT_MIGRATION_LOCK:
-                        current = self._effective_latest_version_on_conn(self._conn, doc["doc_id"])
-                        if (current is not None and current["version_id"] == cached[0]
-                                and ("health" not in current.keys() or (current["health"] or "ok") == "ok")
-                                and vault._recovery_structure_available(current["doc_id"], cached[0])):
-                            continue
-                token = self._reconciling_path.set(os.path.abspath(path))
-                try:
-                    if self.snapshot_now(path, notify=notify):
-                        created += 1
-                except vault.SnapshotSourceError as exc:
-                    cycle_error = f"{type(exc).__name__}: {exc}"
-                    continue
-                finally:
-                    self._reconciling_path.reset(token)
-            if scan_new_files and self._reconcile_batch_new_files > 0:
-                for path in self._iter_reconcile_new_file_candidates(docs, known_paths):
-                    new_checked += 1
-                    try:
-                        if self.snapshot_now(path, notify=notify):
-                            created += 1
-                    except vault.SnapshotSourceError as exc:
-                        cycle_error = f"{type(exc).__name__}: {exc}"
-                    if new_checked >= self._reconcile_batch_new_files:
-                        break
-            return created
-        except Exception as exc:  # noqa: BLE001
-            cycle_error = f"{type(exc).__name__}: {exc}"
-            logging.getLogger(__name__).warning("version reconcile failed", exc_info=True)
-            return created
-        finally:
-            if docs:
-                with self._lock:
-                    self._reconcile_last_cursor = str(docs[-1]["doc_id"])
-                    store.set_meta(
-                        self._conn,
-                        "reconcile_cursor",
-                        self._reconcile_last_cursor,
-                    )
-                    self._conn.commit()
-            elapsed = (datetime.datetime.now().timestamp() - start) * 1000.0
-            self._reconcile_cycles += 1
-            self._reconcile_snapshots += created
-            self._reconcile_last_checked = checked
-            self._reconcile_last_new_checked = new_checked
-            self._reconcile_last_ms = elapsed
-            self._reconcile_last_error = cycle_error
-
-    def _reconcile_candidate_dirs(self, docs) -> list[str]:
-        dirs: dict[str, None] = {}
-        env_dirs = os.environ.get("PPTUTOR_VERSION_RECONCILE_DIRS", "")
-        for raw in env_dirs.split(os.pathsep):
-            raw = raw.strip()
-            if raw:
-                dirs[os.path.abspath(os.path.expanduser(raw))] = None
-        if self._reconcile_common_dirs:
-            home = Path.home()
-            for name in ("Desktop", "Documents", "Downloads"):
-                p = home / name
-                if p.is_dir():
-                    dirs[str(p)] = None
-        for doc in docs:
-            path = str(doc["path"] or "")
-            if path:
-                parent = os.path.dirname(os.path.abspath(path))
-                if parent:
-                    dirs[parent] = None
-        return list(dirs)
-
-    def _iter_reconcile_new_file_candidates(self, docs, known_paths: set[str]):
-        candidates: list[tuple[float, str]] = []
-        for directory in self._reconcile_candidate_dirs(docs):
-            try:
-                with os.scandir(directory) as it:
-                    for entry in it:
-                        if not entry.is_file():
-                            continue
-                        if not _is_pptx(entry.path):
-                            continue
-                        if is_project_output_path(
-                            entry.path,
-                            explicit_output_roots=self._explicit_output_roots,
-                        ):
-                            continue
-                        if os.path.basename(entry.path).startswith("~$"):
-                            continue
-                        key = store.path_key(entry.path)
-                        if key in known_paths:
-                            continue
-                        try:
-                            mtime = entry.stat().st_mtime
-                        except OSError:
-                            continue
-                        candidates.append((mtime, os.path.abspath(entry.path)))
-            except OSError:
-                continue
-        seen: set[str] = set()
-        for _mtime, path in sorted(candidates, reverse=True):
-            key = store.path_key(path)
-            if key in seen:
-                continue
-            seen.add(key)
-            yield path
-
     # ---------- Queries ----------
     @contextmanager
     def _detail_connection(self):
@@ -1084,6 +891,60 @@ class VersionManager:
                 with self._lock:
                     return vault.reap_ghost_docs(self._conn, dry_run=False)
 
+    def recent_history(self, limit: int = 200) -> list[dict]:
+        """改过的稿子，最近的在前。从没改过、只有孤零零一版的旧留底不列。"""
+        with self._detail_connection() as conn:
+            since = self._edited_only_since(conn)
+            rows = [dict(row) for row in store.recent_history(conn, since, max(1, int(limit)))]
+            for row in rows:
+                if row.pop("branched"):   # 从别的稿子另存来的，时间线会接上原稿那一段
+                    row["versions"] = len(self._effective_versions_on_conn(conn, row["doc_id"]))
+            return rows
+
+    def history(self, path: str) -> dict:
+        """一份稿子的时间线：各版本，以及哪一版就是磁盘上现在的样子。"""
+        versions = self.list_versions_details(path)
+        latest = next((v for v in versions if v["health"] == "ok"), None)
+        result = {"versions": versions, "exists": True, "current_id": ""}
+        try:
+            info = os.stat(ext_path(path))
+        except OSError:
+            result["exists"] = False
+            return result
+        if latest and info.st_size == latest["size"] and info.st_mtime <= float(latest["ts"]) + 2.0:
+            result["current_id"] = latest["version_id"]
+        return result
+
+    @staticmethod
+    def _edited_only_since(conn) -> float:
+        try:
+            return float(store.get_meta(conn, _EDITED_ONLY_SINCE, "") or 0) or float("inf")
+        except ValueError:
+            return float("inf")
+
+    def cleanup_preview(self) -> dict:
+        """旧版整盘留底里，从没改过的稿子有多少、占多少（按原文件大小估）。只读。"""
+        with self._detail_connection() as conn:
+            rows = vault.unedited_versions(conn, before=self._edited_only_since(conn))
+        result = {"docs": 0, "bytes": 0, "missing_docs": 0, "missing_bytes": 0}
+        for row in rows:
+            prefix = "missing_" if row["missing"] else ""
+            result[prefix + "docs"] += 1
+            result[prefix + "bytes"] += row["size"]
+        return result
+
+    def cleanup_unedited(self, *, include_missing: bool = False) -> dict:
+        """用户点了才跑：清掉从没改过的旧留底。原件不在了的默认保留。"""
+        with self._vault_maintenance_lock, self._vault_location_lock, self._lock:
+            before = self._measure_storage()["saved_bytes"]
+            result = vault.drop_unedited_docs(
+                self._conn, before=self._edited_only_since(self._conn),
+                include_missing=include_missing)
+            if result["docs"]:
+                result["db"] = vault.maintain_db(self._conn)
+            result["freed_bytes"] = max(0, before - self._measure_storage()["saved_bytes"])
+            return result
+
     def list_docs_details(self) -> list[dict]:
         with self._detail_connection() as conn:
             return list(store.list_docs(conn))
@@ -1139,7 +1000,9 @@ class VersionManager:
                 "doc_id": r["doc_id"],
                 "ts": r["ts"],
                 "page_count": r["page_count"],
+                "size": int(r["size"] or 0),
                 "changed": r["changed"],
+                "first_page": first_changed_page(r["changed"]),
                 "thumb_path": r["thumb_path"],
                 "session_id": (r["session_id"] if "session_id" in r.keys() else ""),
                 "health": (r["health"] if "health" in r.keys() else "ok"),
@@ -1151,58 +1014,60 @@ class VersionManager:
             for r in rows
         ]
 
-    def ensure_version_preview(self, version_id: str, page_no: int = 1, long_edge: int = 360) -> str | None:
-        """Render and cache a small PNG preview for one historical version."""
-        with self._vault_location_lock:
-            return self._ensure_version_preview_current_vault(version_id, page_no, long_edge)
+    def version_preview(self, version_id: str, page_no: int = 1, long_edge: int = PREVIEW_EDGE) -> str | None:
+        """某个历史版本第 page_no 页的图片路径；同一版连着翻页只还原一次文件。"""
+        page = max(1, int(page_no))
+        key = f"version-{version_id}"
+        cached = renderer.find_cached_render("", page, cache_key=key, min_long_edge=long_edge)
+        if cached:
+            return str(cached)
+        with self._preview_lock:
+            deck = self._preview_deck_for(version_id)
+            if not deck:
+                return None
+            png = renderer.render_page(
+                deck, page, cache_key=key, long_edge=long_edge, hi_priority=True)
+        return str(png) if png and os.path.exists(png) else None
 
-    def _ensure_version_preview_current_vault(
-        self,
-        version_id: str,
-        page_no: int,
-        long_edge: int,
-    ) -> str | None:
-        with self._lock:
-            version = store.get_version(self._conn, version_id)
+    def _preview_deck_for(self, version_id: str) -> str | None:
+        held_id, held = self._preview_deck
+        if held_id == version_id and os.path.exists(held):
+            return held
+        self._drop_preview_deck()
+        with self._vault_location_lock:
+            with self._lock:
+                version = store.get_version(self._conn, version_id)
             if not version:
                 return None
-            cached = str(version["thumb_path"] or "")
-            if cached and os.path.exists(cached):
-                return cached
-            doc_id = version["doc_id"]
-
-        # 预览重组暂存随版本库 _tmp（启动清扫覆盖），不再落裸 %TEMP%。
-        tmp_root = vault.vault_dir() / "_tmp"
-        tmp_root.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            prefix=".pptdoctor-preview-", suffix=".pptx", dir=str(tmp_root)
-        )
-        os.close(fd)
-        try:
+            # 预览重组暂存随版本库 _tmp（启动清扫覆盖），不落裸 %TEMP%。
+            tmp_root = vault.vault_dir() / "_tmp"
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                prefix=".pptdoctor-preview-", suffix=".pptx", dir=str(tmp_root))
+            os.close(fd)
             if not vault.rebuild_to(
-                doc_id,
-                version_id,
-                tmp,
+                version["doc_id"], version_id, tmp,
                 expected_content_hash=str(version["content_hash"] or ""),
             ):
+                vault._unlink_snapshot_tmp(tmp)
                 return None
-            page = max(1, int(page_no))
-            png = renderer.render_page_once(
-                tmp,
-                page,
-                cache_key=f"version-{version_id}-p{page}",
-                long_edge=long_edge,
-                hi_priority=False,
-            )
-            if not png or not os.path.exists(png):
-                return None
-            out = str(png)
-            with self._lock:
-                store.set_version_thumb_path(self._conn, version_id, out)
-                self._conn.commit()
-            return out
-        finally:
-            vault._unlink_snapshot_tmp(tmp)
+        self._preview_deck = (version_id, tmp)
+        return tmp
+
+    def _drop_preview_deck(self) -> None:
+        _held_id, held = self._preview_deck
+        self._preview_deck = ("", "")
+        if held:
+            try:
+                renderer.close_current_presentation()
+            except Exception:  # noqa: BLE001 关不掉就留给启动清扫
+                logging.getLogger(__name__).debug("preview deck close failed", exc_info=True)
+            vault._unlink_snapshot_tmp(held)
+
+    def release_previews(self) -> None:
+        """历史页关掉后调用：不留临时文件，也不占着 PowerPoint。"""
+        with self._preview_lock:
+            self._drop_preview_deck()
 
     def describe_version_diff(self, version_id: str) -> dict:
         with self._vault_location_lock:
@@ -1257,16 +1122,68 @@ class VersionManager:
         """
         return self._restore_last_error
 
-    def restore_to(self, path: str, version_id: str, dest: str | None = None) -> bool:
+    def switch_to(self, path: str, version_id: str, *, save_open: bool = False,
+                  allow_unbacked: bool = False) -> dict:
+        """「恢复成这一版」的完整动作：开着就先关、现在的样子先留一版、换好、再打开到原来那页。
+
+        ``reason``：unsaved = 开着且有没保存的改动（什么都没动，问过用户再带 save_open 来）；
+        unbacked = 现在这份已损坏、留不了底（同样什么都没动）；其余为 REBUILD_ERR_*。
+        """
+        path = os.path.abspath(path)
+        opened = actions.release_document(path, save=save_open)
+        if opened["state"] == "unsaved":
+            return {"ok": False, "reason": "unsaved", "undo": "", "reopened": False}
+        if opened["state"] == "busy":
+            return {"ok": False, "reason": vault.REBUILD_ERR_LOCKED, "undo": "", "reopened": False}
+        ok = self.restore_to(path, version_id, allow_unbacked=allow_unbacked)
+        reopened = opened["state"] == "closed"
+        if reopened:
+            # 跳页要等 PowerPoint 起来，不拖住「已换好」的反馈；换失败也照样把原来的开回去
+            threading.Thread(target=actions.open_at_page, args=(path, opened["page"]),
+                             name="PptDoctor-ReopenDocument", daemon=True).start()
+        return {"ok": ok, "reason": self._restore_last_error,
+                "undo": self._replaced_version_id if ok else "", "reopened": reopened}
+
+    def open_copy(self, path: str, version_id: str) -> str:
+        """另开一份看：只读副本放在自己的数据目录，不碰原文件，也不进搜索和历史。"""
+        version = self.get_version(version_id)
+        if not version:
+            self._restore_last_error = vault.REBUILD_ERR_MISSING
+            return ""
+        folder = data_dir() / "history_view"
+        folder.mkdir(parents=True, exist_ok=True)
+        self._sweep_opened_copies(folder)
+        stem = os.path.splitext(os.path.basename(path))[0][:80]
+        when = datetime.datetime.fromtimestamp(float(version["ts"] or 0)).strftime("%m-%d %H.%M.%S")
+        dest = folder / f"{stem}（{when} 的版本）.pptx"
+        if not dest.exists() and not self.export(path, version_id, str(dest)):
+            return ""
+        os.chmod(dest, stat.S_IREAD)
+        return str(dest)
+
+    @staticmethod
+    def _sweep_opened_copies(folder: Path) -> None:
+        for entry in folder.glob("*.pptx"):
+            try:
+                if time.time() - entry.stat().st_mtime > 86400 and actions.free_to_replace(str(entry)):
+                    os.chmod(entry, stat.S_IWRITE)
+                    entry.unlink()
+            except OSError:
+                continue
+
+    def restore_to(self, path: str, version_id: str, dest: str | None = None, *,
+                   allow_unbacked: bool = True) -> bool:
         self._restore_last_error = ""
+        self._replaced_version_id = ""
         with self._vault_location_lock:
-            return self._restore_to_current_vault(path, version_id, dest)
+            return self._restore_to_current_vault(path, version_id, dest, allow_unbacked)
 
     def _restore_to_current_vault(
         self,
         path: str,
         version_id: str,
         dest: str | None,
+        allow_unbacked: bool,
     ) -> bool:
         with self._lock:
             version = store.get_version(self._conn, version_id)
@@ -1283,7 +1200,7 @@ class VersionManager:
             os.path.abspath(path)
         )
         if same_target and os.path.exists(path):
-            if actions.presentation_open_state(path) is not False:
+            if actions.document_in_use(path):
                 self._restore_last_error = vault.REBUILD_ERR_LOCKED
                 return False
         if same_target and os.path.exists(path):
@@ -1297,6 +1214,9 @@ class VersionManager:
                     preserve_version_ids={version_id},
                 )
             except vault.InvalidSnapshotError:
+                if not allow_unbacked:
+                    self._restore_last_error = "unbacked"
+                    return False
                 # The main reason to restore can be that the current PPTX is
                 # already structurally broken.  Requiring that broken file to
                 # become a healthy recovery point makes recovery impossible.
@@ -1308,14 +1228,34 @@ class VersionManager:
                 self._restore_last_error = (str(exc) + ' 无法为当前文件留底，因此未覆盖当前文件；'
                                             '可以先导出此历史版本。')
                 return False
-        return vault.rebuild_to(
+            replaced = self._latest_for_path(path)
+            self._replaced_version_id = str(replaced["version_id"]) if replaced else ""
+        ok = vault.rebuild_to(
             owner_doc_id,
             version_id,
             target,
             on_error=self._note_restore_error,
             expected_content_hash=expected_hash,
-            before_replace=lambda: actions.presentation_open_state(target) is False,
+            before_replace=lambda: not actions.document_in_use(target),
         )
+        if ok and same_target:
+            self._record_restored(path, float(version["ts"] or 0))
+        return ok
+
+    def _record_restored(self, path: str, ts: float) -> None:
+        """换回来的样子也记一版：时间线最上面永远是「现在」。内容早就在库里，几乎不占地方。"""
+        when = datetime.datetime.fromtimestamp(ts)
+        note = f"换回 {when.month} 月 {when.day} 日 {when:%H:%M} 的版本"
+        try:
+            content_hash = vault.file_hash(path)
+            with self._lock, vault._VAULT_MIGRATION_LOCK:
+                self._commit_snapshot(path, path, content_hash, note=note)
+                doc = store.get_doc_by_path(self._conn, path)
+                if doc:
+                    store.set_status(self._conn, doc["doc_id"], "active")
+        except (OSError, vault.SnapshotSourceError, sqlite3.Error):
+            # 文件已经换好，这里失败只是时间线少一条
+            logging.getLogger(__name__).warning("restored version not recorded", exc_info=True)
 
     def _note_restore_error(self, reason: str) -> None:
         self._restore_last_error = str(reason or "")
@@ -1352,67 +1292,9 @@ class VersionManager:
             expected_content_hash=expected_hash,
             before_replace=lambda: (
                 not os.path.exists(dest)
-                or actions.presentation_open_state(dest) is False
+                or not actions.document_in_use(dest)
             ),
         )
-
-    # ---------- Cross-version search ----------
-    def search_history(self, query: str):
-        with self._lock:
-            return store.search_versions(self._conn, build_fts_match_exact(query))
-
-    def search_history_details(self, query: str, limit: int = 200) -> dict:
-        match = build_fts_match_exact(query)
-        if not match:
-            return {"query": query, "total": 0, "rows": []}
-        with self._detail_connection() as conn:
-            return self._search_history_details_on_conn(conn, query, match, limit)
-
-    @staticmethod
-    def _search_history_details_on_conn(conn, query: str, match: str, limit: int) -> dict:
-        try:
-            total = int(conn.execute(
-                "SELECT COUNT(*) FROM version_pages_fts WHERE version_pages_fts MATCH ?",
-                (match,),
-            ).fetchone()[0])
-            rows = conn.execute(
-                """
-                WITH newest AS MATERIALIZED (
-                    SELECT f.rowid AS hit_rowid, f.doc_id, f.version_id, f.page_no,
-                           v.ts AS ts, v.health AS health, v.health_error AS health_error
-                    FROM version_pages_fts AS f
-                    LEFT JOIN versions AS v ON v.version_id = f.version_id
-                    WHERE version_pages_fts MATCH ?
-                    ORDER BY v.ts DESC, f.rowid DESC
-                    LIMIT ?
-                )
-                SELECT n.doc_id, n.version_id, n.page_no, d.path AS doc_path,
-                       n.ts, n.health, n.health_error
-                FROM newest AS n
-                LEFT JOIN managed_docs AS d ON d.doc_id = n.doc_id
-                ORDER BY n.ts DESC, n.hit_rowid DESC
-                """,
-                (match, int(limit)),
-            ).fetchall()
-        except Exception:  # noqa: BLE001
-            return {"query": query, "total": 0, "rows": []}
-        return {
-            "query": query,
-            "total": total,
-            "rows": [
-                {
-                    "doc_id": r["doc_id"],
-                    "version_id": r["version_id"],
-                    "page_no": r["page_no"],
-                    "doc_path": r["doc_path"],
-                    "ts": r["ts"] or 0,
-                    "health": r["health"] or "ok",
-                    "health_error": r["health_error"] or "",
-                }
-                for r in rows
-                if r["doc_path"]
-            ],
-        }
 
     # ---------- Deleted-file recovery ----------
     def scan_deleted(self) -> int:
@@ -1471,7 +1353,7 @@ class VersionManager:
                 expected_content_hash=str(latest["content_hash"] or ""),
                 before_replace=lambda: (
                     not os.path.exists(dest or str(doc["path"]))
-                    or actions.presentation_open_state(dest or str(doc["path"])) is False
+                    or not actions.document_in_use(dest or str(doc["path"]))
                 ),
             )
             same_target = dest is None or os.path.normcase(os.path.abspath(dest)) == os.path.normcase(
@@ -1593,9 +1475,12 @@ class VersionManager:
     def start(self, *, watch: bool = True) -> None:
         # 启动时不盘点、不扫描：旧实现每次开机先逐份探测几千条路径，再把整个版本库数一遍
         self._sessions.resume()
+        with self._lock:
+            if not store.get_meta(self._conn, _EDITED_ONLY_SINCE, ""):
+                store.set_meta(self._conn, _EDITED_ONLY_SINCE, str(_now()))
+                self._conn.commit()
         if watch:
             self._start_watcher()
-        self._start_reconcile_loop()
         self._start_vault_maintenance()
 
     def _start_vault_maintenance(self) -> None:
@@ -1894,37 +1779,6 @@ class VersionManager:
         )
         self._watcher.start()
 
-    def _start_reconcile_loop(self) -> None:
-        self._stop_reconcile_loop()
-        if self._reconcile_interval_sec <= 0:
-            return
-        stop_event = threading.Event()
-        self._reconcile_stop = stop_event
-        self._reconcile_thread = threading.Thread(
-            target=self._reconcile_loop,
-            args=(stop_event,),
-            name="PptDoctor-VersionReconcile",
-            daemon=True,
-        )
-        self._reconcile_thread.start()
-
-    def _reconcile_loop(self, stop_event=None) -> None:
-        from ..thread_diag import set_current_thread_name
-        set_current_thread_name("PptDoctor-VersionReconcile")
-        # 启动即补一次离线期间漏拍；旧实现先睡 5 分钟，首屏看似受保护但
-        # 刚开机的保存记录仍处于盲区。
-        event = stop_event or self._reconcile_stop
-        self.reconcile_known_docs()
-        while not event.wait(self._reconcile_interval_sec):
-            self.reconcile_known_docs()
-
-    def _stop_reconcile_loop(self) -> None:
-        self._reconcile_stop.set()
-        thread = self._reconcile_thread
-        self._reconcile_thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
-
     def _stop_watcher(self) -> None:
         if self._watcher is not None:
             self._watcher.stop()
@@ -1932,12 +1786,12 @@ class VersionManager:
 
     def stop(self) -> None:
         self._sessions.stop()
-        self._stop_reconcile_loop()
         self._stop_watcher()
         self._stop_vault_maintenance()
+        if self._preview_deck[1]:
+            self.release_previews()
 
     def diagnostic_lines(self) -> list[str]:
-        alive = self._reconcile_thread is not None and self._reconcile_thread.is_alive()
         maintenance_alive = (
             self._vault_maintenance_thread is not None
             and self._vault_maintenance_thread.is_alive()
@@ -1947,18 +1801,6 @@ class VersionManager:
         audit = self._vault_maintenance_result.get("audit") or {}
         garbage = self._vault_maintenance_result.get("garbage") or {}
         return [
-            "version_reconcile: "
-            f"enabled={self._reconcile_interval_sec > 0} "
-            f"alive={alive} interval={self._reconcile_interval_sec:.0f}s "
-            f"batch={self._reconcile_batch_docs} new_batch={self._reconcile_batch_new_files} "
-            f"common_dirs={self._reconcile_common_dirs} "
-            f"cycles={self._reconcile_cycles} "
-            f"snapshots={self._reconcile_snapshots} "
-            f"last_checked={self._reconcile_last_checked} "
-            f"last_new_checked={self._reconcile_last_new_checked} "
-            f"last_ms={self._reconcile_last_ms:.0f} "
-            f"cursor={self._reconcile_last_cursor or '-'} "
-            f"error={self._reconcile_last_error or '-'}",
             "version_snapshots: "
             f"failures={self._snapshot_failures} "
             f"last_error={self._snapshot_last_error or '-'}",

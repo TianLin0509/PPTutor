@@ -31,8 +31,7 @@ except ValueError:
 _REGULAR_CONCURRENT = max(1, _MAX_CONCURRENT - 1) if _MAX_CONCURRENT > 1 else 1
 _INTERACTIVE_LABELS = {
     "open", "restore", "export",
-    "version-restore", "version-export", "version-recover",
-    "version-restore-prepare",
+    "history-load", "history-preview",
     "ppt-slim-create",
     "ppt-slim-open",
     "copy-page-text",
