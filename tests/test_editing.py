@@ -270,6 +270,7 @@ def test_cleanup_only_touches_never_edited_backups(manager, tmp_path):
     deck(tmp_path / "后来变了.pptx", "现在内容完全不一样了")
     gone = manager.snapshot_now(deck(tmp_path / "原件没了.pptx", "最后一份"))
     (tmp_path / "原件没了.pptx").unlink()
+    time.sleep(0.05)                 # 系统时钟一格约 16 毫秒，别和「从现在起」落在同一格
     manager.start(watch=False)
     fresh = manager.snapshot_now(deck(tmp_path / "新机制留的.pptx", "刚存"))
     found = manager.cleanup_preview()
@@ -477,9 +478,12 @@ def test_preview_session_is_returned_even_after_a_broken_version(manager, tmp_pa
     assert len(released) == 2 and manager._preview_idle is None
 
 
-def test_undo_right_after_switching_waits_for_our_own_reread(manager, tmp_path):
+def test_undo_right_after_switching_waits_for_our_own_reread(manager, tmp_path, monkeypatch):
     """刚换完，程序正重读这份稿子（算指纹、更新索引）时点「撤销」：等它读完，不误报「被占用」。"""
     import threading
+
+    from pptx_finder.versioning import manager as module
+    monkeypatch.setattr(module.actions, "presentation_open_state", lambda _p: False)   # 不看本机真的 PowerPoint
     path = deck(tmp_path / "稿.pptx", "一")
     first = manager.snapshot_now(path)
     deck(path, "二")

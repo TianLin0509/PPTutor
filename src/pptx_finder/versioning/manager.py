@@ -42,6 +42,9 @@ PREVIEW_IDLE_SEC = 90.0
 _EDITED_ONLY_SINCE = "edited_only_since"
 _MIN_FREE_DISK_BYTES = 1024**3
 _RECLAIM_MIN_INTERVAL_SEC = 6 * 3600.0
+#: 清理时每批最多占锁多久、批间歇多久：用户存盘最多等一批
+_SWEEP_STEP_SEC = 0.15
+_SWEEP_PAUSE_SEC = 0.05
 _MAINTENANCE_START_DELAY_SEC = 600.0
 _DEFAULT_VAULT_HEAVY_MAINTENANCE_INTERVAL_SEC = 7 * 24 * 60 * 60
 _DEFAULT_GHOST_GRACE_SEC = 30 * 24 * 60 * 60
@@ -333,6 +336,14 @@ class VersionManager:
             self._storage_cache_root = result['directory']
             return result
 
+    def _measure_unlocked(self) -> dict:
+        """后台用：几十万个小文件要数好几秒，不占着锁数，免得存盘排队。"""
+        result = capacity.usage()
+        with self._lock:
+            self._storage_estimate = int(result['saved_bytes'])
+            self._storage_cache_root = result['directory']
+        return result
+
     def _capacity_error(self, message: str):
         self._storage_last_error = message
         return vault.VaultCapacityError(message)
@@ -366,7 +377,7 @@ class VersionManager:
             return None
         self._reclaim_due = 0.0
         self._storage_checked_at = now
-        state = self._measure_storage()
+        state = self._measure_unlocked()
         if state['saved_bytes'] < limit:
             return None
         return self.apply_storage_limit(state)
@@ -393,8 +404,12 @@ class VersionManager:
         # 每次改设置都无条件先跑一遍、收尾再跑一遍，库没超限时两遍都是白做
         # （2026-12-09 Antigravity 审计 Top3）。
         # 刚数过、之后也没新增的就直接用：真实库有几十万个小文件，多数一遍就是几十秒读盘
-        fresh = measured is not None and self._storage_estimate == measured['saved_bytes']
-        state = measured if fresh else self._measure_storage()
+        grown = (self._storage_estimate - measured['saved_bytes']
+                 if measured is not None and self._storage_estimate is not None else -1)
+        if grown >= 0:               # 数完之后又存过几版：把增量加上就行
+            state = measured | {key: measured[key] + grown for key in ('saved_bytes', 'budget_relevant_bytes')}
+        else:
+            state = self._measure_storage()
         limit = int(get_vault_max_mb()) * 1024**2
         hygiene_before = {}
         if limit and state['saved_bytes'] >= limit:
@@ -432,9 +447,11 @@ class VersionManager:
 
     def apply_storage_limit(self, measured: dict | None = None) -> dict:
         """Apply a changed limit now, independently of weekly maintenance."""
-        measured = self._drop_duplicates_over_limit(measured)
-        with self._vault_location_lock, self._lock:
-            return self._apply_storage_limit_locked(measured=measured)
+        # 和手动清理、每周维护、切换存放位置排队：分析在锁外，同时跑会拿着甲库的名单去动乙库
+        with self._vault_maintenance_lock:
+            measured = self._drop_duplicates_over_limit(measured)
+            with self._vault_location_lock, self._lock:
+                return self._apply_storage_limit_locked(measured=measured)
 
     def set_storage_limit(self, max_mb: int) -> dict:
         """Serialize config changes with captures; settings call this off UI."""
@@ -864,11 +881,61 @@ class VersionManager:
             rows = self._verified_unedited(include_missing=include_missing)
             with self._vault_location_lock, self._lock:
                 before = self._measure_storage()["saved_bytes"]
-                result = vault.drop_unedited_docs(self._conn, rows)
+            result = self._drop_unedited(rows)
+            with self._vault_location_lock, self._lock:
                 if result["docs"]:
                     result["db"] = vault.maintain_db(self._conn)
                 result["freed_bytes"] = max(0, before - self._measure_storage()["saved_bytes"])
                 return result
+
+    def _drop_unedited(self, rows: list[dict]) -> dict:
+        """分析在锁外做，删记录占锁一小会儿，删文件分小批——用户存盘随时插得进来。"""
+        result = {"docs": 0, "aborted": False}
+        sweep, found = self._plan_sweep({row["version_id"] for row in rows})
+        if found["aborted"]:
+            return result | {"aborted": True}
+        with self._vault_location_lock, self._lock:
+            if vault.vault_dir() != sweep.root:
+                return result | {"aborted": True}
+            result["docs"] = vault.drop_unedited_docs(self._conn, rows, sweep)
+            self._storage_estimate = None
+        if not result["docs"]:
+            return result                  # 一份都没删成，名单里的东西也就不该动
+        self._run_sweep(sweep)
+        return result
+
+    def _plan_sweep(self, without: set[str] = frozenset()):
+        """锁外找出没人用的文件，返回（待删名单，分析结果）。
+
+        分析途中正好有稿子满额腾掉一个旧版，它的清单就读不到了，看着像库坏了：
+        换个时刻重看一遍，还是对不上才算真的坏。
+        """
+        for _attempt in range(2):
+            with self._detail_connection() as conn:
+                conn.execute("BEGIN")          # 版本清单和零件清单看的是同一时刻的库
+                try:
+                    sweep = vault.GarbageSweep(conn)
+                    found = vault.collect_garbage(conn, dry_run=False, sweep=sweep, without=without)
+                finally:
+                    conn.rollback()
+            if not found["aborted"]:
+                break
+        return sweep, found
+
+    def _run_sweep(self, sweep) -> None:
+        done = False
+        while not done and not self._vault_maintenance_stop.wait(_SWEEP_PAUSE_SEC):
+            with self._vault_location_lock, self._lock, vault._VAULT_MIGRATION_LOCK:
+                done = sweep.step(self._conn, _SWEEP_STEP_SEC)
+
+    def _sweep_garbage(self, doc_dirs: list[str]) -> dict:
+        """回收没人用的文件：分析不占锁，删分小批。"""
+        sweep, result = self._plan_sweep()
+        if not result["aborted"]:
+            sweep.doc_dirs.extend(doc_dirs)
+            self._run_sweep(sweep)
+            result["objects_removed"], result["errors"] = sweep.removed, sweep.errors
+        return result
 
     def _verified_unedited(self, *, include_missing: bool = False, enough_bytes: int = 0) -> list[dict]:
         """逐份比过内容、确实和原件一样的旧留底。要读原文件，绝不持锁；读一会儿歇一会儿。"""
@@ -903,16 +970,13 @@ class VersionManager:
         if not limit:
             return measured
         if measured is None:
-            with self._vault_location_lock, self._lock:
-                measured = self._measure_storage()
+            measured = self._measure_unlocked()
         over = measured["saved_bytes"] - limit
         if over < 0:
             return measured
         rows = self._verified_unedited(enough_bytes=max(1, over + limit // 20))
         if rows:
-            with self._vault_location_lock, self._lock:
-                vault.drop_unedited_docs(self._conn, rows)
-                self._storage_estimate = None
+            self._drop_unedited(rows)
             return None
         return measured
 
@@ -1026,6 +1090,7 @@ class VersionManager:
             if not vault.rebuild_to(
                 version["doc_id"], version_id, tmp,
                 expected_content_hash=str(version["content_hash"] or ""),
+                temporary=True,
             ):
                 vault._unlink_snapshot_tmp(tmp)
                 return None
@@ -1597,8 +1662,8 @@ class VersionManager:
 
             if heavy_due:
                 self._drop_duplicates_over_limit()
-            with self._lock:
-                if heavy_due:
+                stale_dirs: list[str] = []
+                with self._lock:
                     # 幽灵收割带宽限期：先补记本轮新观察到的缺失，再收割已到期的。
                     ghosts_marked = vault.mark_ghost_docs_seen(
                         self._conn, ghosts=ghost_probe
@@ -1611,14 +1676,15 @@ class VersionManager:
                         # 值，本轮刚补记的文档在这里仍是 0 → 被宽限过滤挡下，
                         # 与旧实现（mark 之后再探一次）的结论一致，且更保守。
                         ghosts=ghost_probe,
+                        doc_dirs=stale_dirs,
                     )
+                garbage = self._sweep_garbage(stale_dirs)
+                measured = self._measure_unlocked()
+            with self._lock:
+                if heavy_due:
                     # Budget includes the DB and preserved migration material;
                     # weekly maintenance and immediate settings use one policy.
-                    budget = self._apply_storage_limit_locked()['budget']
-                    # GC performs its own structural safety gate under the
-                    # manager lock. Quarantined legacy full snapshots do not
-                    # make unrelated live objects unsafe to collect.
-                    garbage = vault.collect_garbage(self._conn, dry_run=False)
+                    budget = self._apply_storage_limit_locked(measured=measured)['budget']
                     # 删行之后回收库文件本身：FTS 合并 + 条件 VACUUM + WAL 截断。
                     db_hygiene = vault.maintain_db(self._conn)
                     self._storage_estimate = None

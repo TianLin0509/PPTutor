@@ -301,9 +301,14 @@ def _scan_global_objects() -> tuple[dict[str, Path], dict[str, list[Path]]]:
     """
     active: dict[str, Path] = {}
     forms: dict[str, list[Path]] = {}
-    for path in _global_objects_dir().iterdir():
+    objects = _global_objects_dir()
+    # scandir 列目录时就知道是不是文件；几十万个对象逐个再 stat 一遍要多花好几倍时间
+    with os.scandir(objects) as entries:
+        names = [entry.name for entry in entries if entry.is_file()]
+    for name in names:
+        path = objects / name
         object_hash = _object_hash_of(path)
-        if not object_hash or not path.is_file():
+        if not object_hash:
             continue
         forms.setdefault(object_hash, []).append(path)
         if not _is_packed(path) or object_hash not in active:
@@ -992,6 +997,10 @@ def sweep_stale_snapshot_temps(*, max_age_sec: float = 0.0, tempdir: str | None 
     return deleted
 
 
+_PACKED_MEDIA = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".wdp", ".mp4", ".m4v", ".mov", ".wmv", ".avi",
+                 ".mp3", ".m4a", ".wma", ".xlsx", ".docx", ".pptx")
+
+
 def _write_zip(
     dest: str, doc_id: str, names: list[str], parts: dict[str, str],
     *, compression: int = zipfile.ZIP_DEFLATED,
@@ -1003,12 +1012,17 @@ def _write_zip(
     ZIP_STORED——那个临时文件写完就删，为它把几十 MB 图片再压一遍纯属白烧 CPU。
     """
     with zipfile.ZipFile(dest, "w", compression) as z:
+        now = time.localtime()[:6]
         for name in names:
+            # 图片、视频自己就是压缩过的：再压一遍体积不变，250 MB 的稿子却要白等 10 秒
+            entry = zipfile.ZipInfo(name, now)
+            entry.compress_type = (
+                zipfile.ZIP_STORED if name.lower().endswith(_PACKED_MEDIA) else compression)
             # Stream the object into the ZIP.  ``writestr(path.read_bytes())``
             # retained the largest media part in memory and could make a save of
             # a 300 MB deck contend with PowerPoint for hundreds of MB of RAM.
             with _open_object(_object_path(doc_id, parts[name])) as source:
-                with z.open(name, "w", force_zip64=True) as target:
+                with z.open(entry, "w", force_zip64=True) as target:
                     shutil.copyfileobj(source, target, length=_STREAM_CHUNK_BYTES)
 
 
@@ -1135,11 +1149,86 @@ def delete_version_artifacts(doc_id: str, version_id: str) -> None:
             pass
 
 
-def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
+def _db_belongs_here(conn, home: Path | None = None) -> bool:
+    """连着的数据库就是这个目录里的那一份。两边对不上时，活着的文件会全被看成没人用。"""
+    file = next((str(row[2] or "") for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
+    if not file:
+        return True                                   # 内存库，只有测试会用
+    folder = os.path.dirname(os.path.realpath(file))
+    return os.path.normcase(folder) == os.path.normcase(os.path.realpath(home or vault_dir()))
+
+
+class GarbageSweep:
+    """已经确认没人用的文件，分小批删。
+
+    一次清理可能要删十几万个小文件，全程占着库锁的话，用户这几分钟里存盘都留不了版。
+    所以找的时候占锁一次找完，删的时候每批只占一小会儿。两批之间可能有新版本写进来，
+    它如果正好用到名单上的零件会直接复用、不再重写——每批开删前先把新版本用到的零件
+    从名单里划掉。中途退出也没关系：剩下的仍是无主文件，下次回收会再找到。
+    """
+
+    def __init__(self, conn) -> None:
+        self.root = vault_dir()
+        self.known = {str(row[0]) for row in conn.execute("SELECT version_id FROM versions")}
+        self.items: list[tuple[str, Path]] = []       # (计数项, 路径)，从尾部取
+        self.doc_dirs: list[str] = []
+        self.keep: set[str] = set()
+        self.keep_files: set[Path] = set()
+        self.errors = 0
+        self.removed = 0
+
+    def keep_version(self, doc_id: str, version_id: str) -> None:
+        """这一版要留：它用到的零件和它自己的文件都不能动。"""
+        versions = self.root / doc_id / "versions"
+        self.keep_files.update((versions / f"{version_id}.json", versions / f"{version_id}.pptx"))
+        self.keep |= _parts_of(self.root, doc_id, version_id)
+
+    def step(self, conn, seconds: float) -> bool:
+        """调用方持有库锁。返回 True 表示做完了（或情况不对，不该再删）。"""
+        if vault_dir() != self.root or not _db_belongs_here(conn):
+            return True                               # 库搬家了，名单作废
+        for row in conn.execute("SELECT version_id, doc_id FROM versions").fetchall():
+            version_id = str(row[0])
+            if version_id in self.known:
+                continue
+            try:
+                # 分析时它正写到一半的话，连它自己的清单都可能在名单上
+                self.keep_version(str(row[1]), version_id)
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                return True                           # 说不清新版本用了什么：宁可不删
+            self.known.add(version_id)
+        until = time.monotonic() + seconds
+        while self.items or self.doc_dirs:
+            if time.monotonic() >= until:
+                return False
+            if self.items:
+                kind, path = self.items.pop()
+                if path in self.keep_files or (
+                        kind == "objects_removed" and _object_hash_of(path) in self.keep):
+                    continue
+                try:
+                    _unlink_with_retry(path)
+                    _verified_forget(str(path))
+                    self.removed += 1
+                except OSError:
+                    self.errors += 1
+                continue
+            doc_id = self.doc_dirs.pop()
+            if conn.execute("SELECT 1 FROM managed_docs WHERE doc_id=?", (doc_id,)).fetchone() is None:
+                shutil.rmtree(self.root / doc_id, ignore_errors=True)
+        return True
+
+
+def collect_garbage(conn, *, dry_run: bool = True,
+                    sweep: GarbageSweep | None = None,
+                    without: set[str] = frozenset()) -> dict[str, int | bool]:
     """Delete only artifacts proven unreachable from every live DB version.
 
     Safety gate: one missing/invalid live manifest or referenced object aborts
     the entire mutation pass. An inconsistent vault is reported, never cleaned.
+
+    给了 ``sweep`` 就只把该删的登记进去，由调用方分批删（见 GarbageSweep）；
+    ``without`` 是即将删掉的版本，当它们已经不在。
     """
     result: dict[str, int | bool] = {
         "aborted": False,
@@ -1150,6 +1239,10 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
         "temp_objects_removed": 0,
         "bytes_reclaimed": 0,
     }
+    home = vault_dir()
+    if not _db_belongs_here(conn, home):
+        log.error("vault database and directory do not match; nothing collected")
+        return result | {"aborted": True, "errors": 1}
     # 崩溃残留的 .object-* 暂存永远不会被任何 manifest 引用：超过 1 小时直接清扫。
     # 独立于下面的结构安全门——恢复图不一致时中止 GC，但清残留总是安全的。
     now = time.time()
@@ -1170,6 +1263,8 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
     live_manifests = {
         (str(row["doc_id"]), str(row["version_id"])) for row in rows
     }
+    live_manifests -= {(str(row["doc_id"]), str(row["version_id"])) for row in rows
+                       if str(row["version_id"]) in without}
     referenced: set[str] = set()
     root = vault_dir()
     shared_by_hash, shared_forms = _scan_global_objects()
@@ -1202,7 +1297,8 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
                     object_hash = str(object_hash)
                     if not _OBJECT_HASH_RE.fullmatch(object_hash):
                         raise ValueError("invalid object hash")
-                    referenced.add(object_hash)
+                    if version_id not in without:
+                        referenced.add(object_hash)
                     if (
                         object_hash not in shared_by_hash
                         and not (root / doc_id / "objects" / object_hash).is_file()
@@ -1250,7 +1346,14 @@ def collect_garbage(conn, *, dry_run: bool = True) -> dict[str, int | bool]:
         for path in paths
     ]
 
+    # 设置文件短暂读不出时，上面某一步可能扫到了默认位置的另一个库：那边的文件一个都不碰
+    inside = str(home) + os.sep
+
     def remove(paths: list[Path], counter: str) -> None:
+        paths = [path for path in paths if str(path).startswith(inside)]
+        if sweep is not None and not dry_run:
+            sweep.items.extend((counter, path) for path in paths)
+            return
         for path in paths:
             try:
                 size = path.stat().st_size
@@ -1704,6 +1807,7 @@ def rebuild_to(
     on_error=None,
     expected_content_hash: str | None = None,
     before_replace=None,
+    temporary: bool = False,
 ) -> bool:
     """Serialize restore/export reads against a whole-vault location move."""
     with _VAULT_MIGRATION_LOCK:
@@ -1714,6 +1818,7 @@ def rebuild_to(
             on_error=on_error,
             expected_content_hash=expected_content_hash,
             before_replace=before_replace,
+            temporary=temporary,
         )
 
 
@@ -1725,6 +1830,7 @@ def _rebuild_to_locked(
     on_error=None,
     expected_content_hash: str | None = None,
     before_replace=None,
+    temporary: bool = False,
 ) -> bool:
     """把某版本原子重组/恢复到 dest。
 
@@ -1766,7 +1872,9 @@ def _rebuild_to_locked(
             if parse_pptx(tmp).status not in ("ok", "encrypted"):
                 return _fail(REBUILD_ERR_CORRUPT)
         elif mode == "dedup":
-            _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"])
+            # 预览用的临时稿看完就删，一点都不用压
+            _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"],
+                       compression=zipfile.ZIP_STORED if temporary else zipfile.ZIP_DEFLATED)
             if parse_pptx(tmp).status != "ok":
                 return _fail(REBUILD_ERR_CORRUPT)
         else:
@@ -1906,7 +2014,22 @@ def list_ghost_docs(
             "versions": int(row["n_versions"]),
             "missing_since": missing_since,
         })
-    return ghosts
+    return _without_parents_in_use(conn, ghosts)
+
+
+def _without_parents_in_use(conn, ghosts: list[dict]) -> list[dict]:
+    """去掉还有副本靠着它的父稿：另存出来的稿子，早先的历史就存在父稿名下。"""
+    parent_of = {str(row[0]): str(row[1]) for row in conn.execute(
+        "SELECT doc_id, parent_doc_id FROM doc_branches").fetchall()}
+    alive = {str(row[0]) for row in conn.execute("SELECT doc_id FROM managed_docs").fetchall()}
+    alive -= {str(g["doc_id"]) for g in ghosts}
+    needed: set[str] = set()
+    for doc_id in alive:
+        parent = parent_of.get(doc_id)
+        while parent and parent not in needed:
+            needed.add(parent)
+            parent = parent_of.get(parent)
+    return [g for g in ghosts if str(g["doc_id"]) not in needed]
 
 
 def _doc_has_live_path(conn, doc_id: str, main_path: str) -> bool:
@@ -1950,6 +2073,7 @@ def reap_ghost_docs(
     min_missing_sec: float = 0.0,
     fixed_roots: list[str] | None = None,
     ghosts=None,
+    doc_dirs: list[str] | None = None,
 ) -> dict:
     """清理幽灵文档：删除其版本、磁盘目录与 DB 记录，再做对象级 GC（collect_garbage）。
 
@@ -1959,6 +2083,8 @@ def reap_ghost_docs(
     ghosts 可传入已探测好的候选（省掉重复的上千次 os.path.exists，见
     mark_ghost_docs_seen 的说明）。此时仍会在真正删除前逐个复核「所有登记路径
     确实都不存在」——探测与删除之间文件可能被恢复，宁可白探一次也不能误删。
+
+    给了 ``doc_dirs`` 就只删记录，目录登记进去，由调用方随后分批删（见 GarbageSweep）。
     """
     if ghosts is None:
         ghosts = list_ghost_docs(
@@ -1977,6 +2103,7 @@ def reap_ghost_docs(
             )
             and not _doc_has_live_path(conn, g["doc_id"], g["path"])
         ]
+        ghosts = _without_parents_in_use(conn, ghosts)
     result = {
         "ghost_docs": len(ghosts),
         "ghost_versions": sum(g["versions"] for g in ghosts),
@@ -1993,6 +2120,9 @@ def reap_ghost_docs(
     # touching artifacts: a crash can then leave only harmless orphans for GC,
     # never live rows whose manifests have already disappeared.
     conn.commit()
+    if doc_dirs is not None:
+        doc_dirs.extend(doc_id for doc_id, _doc_dir in doomed)
+        return result
     for _doc_id, d in doomed:
         if d.is_dir():
             shutil.rmtree(d, ignore_errors=True)
@@ -2228,26 +2358,42 @@ def _unchanged_since_probe(row: dict) -> bool:
     return not row["missing"] and (info.st_size, info.st_mtime_ns) == (row["size"], row["mtime_ns"])
 
 
-def drop_unedited_docs(conn, rows: list[dict]) -> dict:
-    """删掉已核对过内容的 ``rows``，再回收对象。调用方持有库锁；删前逐份复核没有变化。"""
-    result = {"docs": 0, "gc": None, "aborted": False}
-    # 与容量回收同一道闸：先确认库结构没问题，再做第一笔删除
-    preflight = collect_garbage(conn, dry_run=True)
-    if preflight.get("aborted") or int(preflight.get("errors", 0) or 0):
-        return result | {"aborted": True, "gc": preflight}
-    alone = {row["version_id"] for row in unedited_versions(conn)}
-    doomed = [row["doc_id"] for row in rows
-              if row["version_id"] in alone and _unchanged_since_probe(row)]
-    if not doomed:
-        return result
+def _parts_of(root: Path, doc_id: str, version_id: str) -> set[str]:
+    manifest = json.loads((root / doc_id / "versions" / f"{version_id}.json").read_text(encoding="utf-8"))
+    if manifest.get("mode") == "full":
+        return set()
+    return {str(value) for value in manifest["parts"].values()}   # 缺了就报错，不能当成「什么都没用」
+
+
+def drop_unedited_docs(conn, rows: list[dict], sweep: GarbageSweep) -> int:
+    """删掉已核对过内容的 ``rows`` 的记录，返回删了几份。文件由调用方拿 ``sweep`` 分批删。
+
+    调用方持有库锁；删前逐份复核没有变化，中途又有了新版本或原件变了的留下。
+    """
+    doomed = []
+    for row in rows:
+        doc_id = row["doc_id"]
+        versions = [str(r[0]) for r in conn.execute(
+            "SELECT version_id FROM versions WHERE doc_id=?", (doc_id,)).fetchall()]
+        branched = conn.execute(
+            "SELECT 1 FROM doc_branches WHERE doc_id=? OR branched_from_version_id=?",
+            (doc_id, row["version_id"])).fetchone()
+        now = conn.execute(
+            """SELECT d.path, v.health FROM managed_docs AS d JOIN versions AS v ON v.doc_id=d.doc_id
+               WHERE d.doc_id=? AND v.version_id=?""", (doc_id, row["version_id"])).fetchone()
+        # 路径也要重看：原件找回来又改了名的话，旧路径上当然还是「不存在」
+        same_place = (now is not None and str(now[1] or "ok") == "ok"
+                      and os.path.normcase(str(now[0])) == os.path.normcase(row["path"]))
+        if (same_place and versions == [row["version_id"]] and branched is None
+                and _unchanged_since_probe(row)):
+            doomed.append(doc_id)
+        elif row["version_id"] in versions:
+            sweep.keep_version(doc_id, row["version_id"])
     for doc_id in doomed:
         store.delete_doc(conn, doc_id)
     conn.commit()   # 先提交再删文件：中途断电最多留下无主文件，不会留下找不到文件的版本
-    for doc_id in doomed:
-        shutil.rmtree(vault_dir() / doc_id, ignore_errors=True)
-    result["docs"] = len(doomed)
-    result["gc"] = collect_garbage(conn, dry_run=False)
-    return result
+    sweep.doc_dirs.extend(doomed)
+    return len(doomed)
 
 
 def survivor_version_ids(conn, keep_per_active_doc: int = _SIZE_BUDGET_KEEP_PER_ACTIVE_DOC):

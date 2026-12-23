@@ -394,8 +394,13 @@ def get_version_vault_dir(default: str = DEFAULT_VERSION_VAULT_DIR) -> str:
 
 
 def set_version_vault_dir(path: str) -> None:
+    """换版本库位置。没写进设置就报错：界面设置写不进可以忍，这一项不行——数据库连着新库、
+    文件目录却还按旧设置走，清理时会把旧库当成没人用的东西删光。"""
     global _version_vault_revision
-    update_ui_settings(version_vault_dir=str(path or "").strip())
+    wanted = str(path or "").strip()
+    update_ui_settings(version_vault_dir=wanted)
+    if get_version_vault_dir() != wanted:
+        raise OSError("版本库位置没有保存成功，仍用原来的位置")
     _version_vault_revision += 1
 
 
