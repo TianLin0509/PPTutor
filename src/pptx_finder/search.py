@@ -1409,6 +1409,7 @@ def search_names(store, query: str, *, limit: int = 200,
         def rec_norm(value: float) -> float:
             return _recency(value, mmax)
 
+        opened = opened_files.recent()
         built: list[FileResult] = []
         for ordinal, (path, name, ext, size, mtime, is_dir) in enumerate(rows, start=1):
             normalized_name = namequery.fold(name)
@@ -1436,7 +1437,8 @@ def search_names(store, query: str, *, limit: int = 200,
             built.append(FileResult(
                 file_id=-ordinal, path=path, name=name, ext=ext, mtime=mtime, size=size,
                 page_count=0, status="filename_only",
-                score=W_RECENCY * rec_norm(mtime) + bonus + extra,
+                score=(W_RECENCY * rec_norm(mtime) + bonus + extra
+                       + W_OPENED * opened_files.strength(path, opened)),
                 name_hit=True, hits=[], match_kind=match_kind, case_exact=case_exact,
                 is_dir=is_dir,
                 relaxed=relaxation is not None,

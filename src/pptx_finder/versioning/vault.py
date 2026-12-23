@@ -1149,6 +1149,15 @@ def delete_version_artifacts(doc_id: str, version_id: str) -> None:
             pass
 
 
+def _db_belongs_here(conn) -> bool:
+    """连着的数据库就是这个目录里的那一份。两边对不上时，活着的文件会全被看成没人用。"""
+    file = next((str(row[2] or "") for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
+    if not file:
+        return True                                   # 内存库，只有测试会用
+    folder = os.path.dirname(os.path.realpath(file))
+    return os.path.normcase(folder) == os.path.normcase(os.path.realpath(vault_dir()))
+
+
 class GarbageSweep:
     """已经确认没人用的文件，分小批删。
 
@@ -1176,7 +1185,7 @@ class GarbageSweep:
 
     def step(self, conn, seconds: float) -> bool:
         """调用方持有库锁。返回 True 表示做完了（或情况不对，不该再删）。"""
-        if vault_dir() != self.root:
+        if vault_dir() != self.root or not _db_belongs_here(conn):
             return True                               # 库搬家了，名单作废
         for row in conn.execute("SELECT version_id, doc_id FROM versions").fetchall():
             version_id = str(row[0])
@@ -1230,6 +1239,9 @@ def collect_garbage(conn, *, dry_run: bool = True,
         "temp_objects_removed": 0,
         "bytes_reclaimed": 0,
     }
+    if not _db_belongs_here(conn):
+        log.error("vault database and directory do not match; nothing collected")
+        return result | {"aborted": True, "errors": 1}
     # 崩溃残留的 .object-* 暂存永远不会被任何 manifest 引用：超过 1 小时直接清扫。
     # 独立于下面的结构安全门——恢复图不一致时中止 GC，但清残留总是安全的。
     now = time.time()
@@ -1997,7 +2009,22 @@ def list_ghost_docs(
             "versions": int(row["n_versions"]),
             "missing_since": missing_since,
         })
-    return ghosts
+    return _without_parents_in_use(conn, ghosts)
+
+
+def _without_parents_in_use(conn, ghosts: list[dict]) -> list[dict]:
+    """去掉还有副本靠着它的父稿：另存出来的稿子，早先的历史就存在父稿名下。"""
+    parent_of = {str(row[0]): str(row[1]) for row in conn.execute(
+        "SELECT doc_id, parent_doc_id FROM doc_branches").fetchall()}
+    alive = {str(row[0]) for row in conn.execute("SELECT doc_id FROM managed_docs").fetchall()}
+    alive -= {str(g["doc_id"]) for g in ghosts}
+    needed: set[str] = set()
+    for doc_id in alive:
+        parent = parent_of.get(doc_id)
+        while parent and parent not in needed:
+            needed.add(parent)
+            parent = parent_of.get(parent)
+    return [g for g in ghosts if str(g["doc_id"]) not in needed]
 
 
 def _doc_has_live_path(conn, doc_id: str, main_path: str) -> bool:
@@ -2071,6 +2098,7 @@ def reap_ghost_docs(
             )
             and not _doc_has_live_path(conn, g["doc_id"], g["path"])
         ]
+        ghosts = _without_parents_in_use(conn, ghosts)
     result = {
         "ghost_docs": len(ghosts),
         "ghost_versions": sum(g["versions"] for g in ghosts),
@@ -2350,7 +2378,14 @@ def drop_unedited_docs(conn, rows: list[dict], sweep: GarbageSweep) -> int:
         branched = conn.execute(
             "SELECT 1 FROM doc_branches WHERE doc_id=? OR branched_from_version_id=?",
             (doc_id, row["version_id"])).fetchone()
-        if versions == [row["version_id"]] and branched is None and _unchanged_since_probe(row):
+        now = conn.execute(
+            """SELECT d.path, v.health FROM managed_docs AS d JOIN versions AS v ON v.doc_id=d.doc_id
+               WHERE d.doc_id=? AND v.version_id=?""", (doc_id, row["version_id"])).fetchone()
+        # 路径也要重看：原件找回来又改了名的话，旧路径上当然还是「不存在」
+        same_place = (now is not None and str(now[1] or "ok") == "ok"
+                      and os.path.normcase(str(now[0])) == os.path.normcase(row["path"]))
+        if (same_place and versions == [row["version_id"]] and branched is None
+                and _unchanged_since_probe(row)):
             doomed.append(doc_id)
         elif row["version_id"] in versions:
             sweep.keep_version(doc_id, row["version_id"])

@@ -85,7 +85,7 @@ def recent() -> dict[str, float]:
 
 def strength(path: str, opened: dict[str, float], *, now: float | None = None) -> float:
     """0~1：刚打开过是 1，没打开过是 0。"""
-    stamp = opened.get(os.path.normcase(path)) if opened else None
+    stamp = opened.get(os.path.normcase(os.path.normpath(path))) if opened else None
     if not stamp:
         return 0.0
     days = max(0.0, ((time.time() if now is None else now) - stamp) / 86400.0)

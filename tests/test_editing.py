@@ -270,6 +270,7 @@ def test_cleanup_only_touches_never_edited_backups(manager, tmp_path):
     deck(tmp_path / "后来变了.pptx", "现在内容完全不一样了")
     gone = manager.snapshot_now(deck(tmp_path / "原件没了.pptx", "最后一份"))
     (tmp_path / "原件没了.pptx").unlink()
+    time.sleep(0.05)                 # 系统时钟一格约 16 毫秒，别和「从现在起」落在同一格
     manager.start(watch=False)
     fresh = manager.snapshot_now(deck(tmp_path / "新机制留的.pptx", "刚存"))
     found = manager.cleanup_preview()

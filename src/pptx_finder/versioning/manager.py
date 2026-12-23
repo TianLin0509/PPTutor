@@ -902,6 +902,8 @@ class VersionManager:
                 return result | {"aborted": True}
             result["docs"] = vault.drop_unedited_docs(self._conn, rows, sweep)
             self._storage_estimate = None
+        if not result["docs"]:
+            return result                  # 一份都没删成，名单里的东西也就不该动
         self._run_sweep(sweep)
         return result
 

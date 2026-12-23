@@ -139,3 +139,74 @@ def test_restored_deck_does_not_recompress_media(manager, tmp_path):
     assert kinds["ppt/media/photo.jpg"] == zipfile.ZIP_STORED
     assert kinds["ppt/slides/slide1.xml"] == zipfile.ZIP_DEFLATED
     assert vault.file_hash(str(out)) == vault.file_hash(path)
+
+
+# ---------- 审查查出的误删路径 ----------
+
+def test_original_found_again_under_a_new_name_is_not_dropped(manager, tmp_path):
+    """分析时原件不见了，动手前又找回来改了名：旧路径上还是空的，但这份稿子是活的。"""
+    path = tmp_path / "旧名.pptx"
+    deck(path, "甲")
+    vid = manager.snapshot_now(str(path))
+    hidden = tmp_path / "别处"
+    path.rename(hidden)
+    rows = vault.unedited_versions(manager._conn)
+    assert rows and rows[0]["missing"]
+    sweep = vault.plan_unedited_sweep(manager._conn, rows)
+    renamed = tmp_path / "新名.pptx"
+    hidden.rename(renamed)
+    manager.move_path(str(path), str(renamed))
+    with manager._lock:
+        assert vault.drop_unedited_docs(manager._conn, rows, sweep) == 0
+        sweep.step(manager._conn, 30.0)
+    assert manager.export(str(renamed), vid, str(tmp_path / "出.pptx"))
+
+
+def test_failed_location_write_stops_the_switch(manager, tmp_path, monkeypatch):
+    from pptx_finder import config
+    path = deck(tmp_path / "稿.pptx", "甲")
+    vid = manager.snapshot_now(path)
+    real = config._atomic_write_json
+
+    def full_disk(*_a, **_k):
+        raise OSError("磁盘满")
+    monkeypatch.setattr(config, "_atomic_write_json", full_disk)
+    with pytest.raises(OSError):
+        manager.switch_vault_dir(tmp_path / "新库")
+    monkeypatch.setattr(config, "_atomic_write_json", real)
+    assert manager.get_version(vid) is not None           # 还连着原来的库
+
+
+def test_nothing_is_collected_when_database_and_folder_differ(manager, tmp_path):
+    """库连错了位置：数据库里一版都没有，目录里全是别的库的活文件。"""
+    from pptx_finder.versioning import store
+    manager.snapshot_now(deck(tmp_path / "稿.pptx", "甲"))
+    before = objects()
+    (tmp_path / "别的库").mkdir()
+    other = store.connect(tmp_path / "别的库" / "versions.db")
+    store.init_db(other)
+    try:
+        assert vault.collect_garbage(other, dry_run=False)["aborted"]
+        assert objects() == before
+        assert vault.GarbageSweep(other).step(other, 1.0)
+    finally:
+        other.close()
+
+
+def test_parent_deck_is_kept_while_a_copy_still_leans_on_it(manager, tmp_path):
+    """原稿删了满 30 天，但另存出来的那份还在用，它早先的历史存在原稿名下。"""
+    parent = tmp_path / "原稿.pptx"
+    deck(parent, "一")
+    manager.snapshot_now(str(parent))
+    deck(parent, "二")
+    manager.snapshot_now(str(parent))
+    child = tmp_path / "副本.pptx"
+    child.write_bytes(parent.read_bytes())
+    manager.snapshot_now(str(child))
+    assert len(manager.list_versions_details(str(child))) >= 2
+    parent.unlink()
+    drive = [str(tmp_path)[:3]]
+    ghosts = vault.list_ghost_docs(manager._conn, fixed_roots=drive)
+    assert ghosts == []
+    child.unlink()                                       # 两份都不在了才轮到清
+    assert len(vault.list_ghost_docs(manager._conn, fixed_roots=drive)) == 2
