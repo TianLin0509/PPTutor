@@ -875,10 +875,20 @@ class VersionManager:
                 return result
 
     def _drop_unedited(self, rows: list[dict]) -> dict:
-        """删记录占锁一次做完；删文件分小批，批间放开锁，用户存盘随时插得进来。"""
+        """分析在锁外做，删记录占锁一小会儿，删文件分小批——用户存盘随时插得进来。"""
+        result = {"docs": 0, "aborted": False}
+        with self._detail_connection() as conn:
+            conn.execute("BEGIN")          # 版本清单和零件清单看的是同一时刻的库
+            try:
+                sweep = vault.plan_unedited_sweep(conn, rows)
+            finally:
+                conn.rollback()
+        if sweep is None:
+            return result | {"aborted": True}
         with self._vault_location_lock, self._lock:
-            sweep = vault.GarbageSweep(self._conn)
-            result = vault.drop_unedited_docs(self._conn, rows, sweep=sweep)
+            if vault.vault_dir() != sweep.root:
+                return result | {"aborted": True}
+            result["docs"] = vault.drop_unedited_docs(self._conn, rows, sweep)
             self._storage_estimate = None
         done = False
         while not done and not self._vault_maintenance_stop.wait(_SWEEP_PAUSE_SEC):

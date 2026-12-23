@@ -30,9 +30,9 @@ def _sweep_for(manager, path):
     """把这份稿子的留底删掉，返回待删名单（还没真正删文件）。"""
     rows = [r for r in vault.unedited_versions(manager._conn) if r["path"] == path]
     assert len(rows) == 1
+    sweep = vault.plan_unedited_sweep(manager._conn, rows)
     with manager._lock:
-        sweep = vault.GarbageSweep(manager._conn)
-        assert vault.drop_unedited_docs(manager._conn, rows, sweep=sweep)["docs"] == 1
+        assert vault.drop_unedited_docs(manager._conn, rows, sweep) == 1
     return sweep
 
 
@@ -85,3 +85,21 @@ def test_saves_get_through_while_cleaning(manager, tmp_path, monkeypatch):
     cleaning.join(60)
     assert busy and waited < 2.0
     assert not vault.unedited_versions(manager._conn) or len(vault.unedited_versions(manager._conn)) == 1
+
+
+def test_deck_edited_after_the_analysis_is_left_alone(manager, tmp_path):
+    """分析时还没改，动手删之前用户存了一版：这份稿子和它的零件都得留着。"""
+    path = deck(tmp_path / "稿.pptx", "甲", "乙")
+    first = manager.snapshot_now(path)
+    rows = vault.unedited_versions(manager._conn)
+    sweep = vault.plan_unedited_sweep(manager._conn, rows)
+    assert sweep.items
+    deck(path, "甲", "改过")
+    second = manager.snapshot_now(path)
+    with manager._lock:
+        assert vault.drop_unedited_docs(manager._conn, rows, sweep) == 0
+        assert sweep.step(manager._conn, 30.0)
+    for vid in (first, second):
+        out = tmp_path / f"{vid}.pptx"
+        assert manager.export(path, vid, str(out))
+        assert vault.file_hash(str(out)) == manager.get_version(vid)["content_hash"]
