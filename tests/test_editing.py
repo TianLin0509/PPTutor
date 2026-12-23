@@ -478,9 +478,12 @@ def test_preview_session_is_returned_even_after_a_broken_version(manager, tmp_pa
     assert len(released) == 2 and manager._preview_idle is None
 
 
-def test_undo_right_after_switching_waits_for_our_own_reread(manager, tmp_path):
+def test_undo_right_after_switching_waits_for_our_own_reread(manager, tmp_path, monkeypatch):
     """刚换完，程序正重读这份稿子（算指纹、更新索引）时点「撤销」：等它读完，不误报「被占用」。"""
     import threading
+
+    from pptx_finder.versioning import manager as module
+    monkeypatch.setattr(module.actions, "presentation_open_state", lambda _p: False)   # 不看本机真的 PowerPoint
     path = deck(tmp_path / "稿.pptx", "一")
     first = manager.snapshot_now(path)
     deck(path, "二")
