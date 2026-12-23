@@ -475,3 +475,19 @@ def test_preview_session_is_returned_even_after_a_broken_version(manager, tmp_pa
     assert len(released) == 1 and manager._preview_idle is not None
     manager.release_previews()
     assert len(released) == 2 and manager._preview_idle is None
+
+
+def test_undo_right_after_switching_waits_for_our_own_reread(manager, tmp_path):
+    """刚换完，程序正重读这份稿子（算指纹、更新索引）时点「撤销」：等它读完，不误报「被占用」。"""
+    import threading
+    path = deck(tmp_path / "稿.pptx", "一")
+    first = manager.snapshot_now(path)
+    deck(path, "二")
+    assert manager.snapshot_now(path)
+    reader = open(path, "rb")
+    threading.Timer(0.6, reader.close).start()
+    try:
+        result = manager.switch_to(path, first)
+    finally:
+        reader.close()
+    assert result["ok"], result

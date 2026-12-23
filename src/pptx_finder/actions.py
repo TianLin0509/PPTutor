@@ -295,7 +295,12 @@ def presentation_open_state(path: str) -> bool | None:
                 pass
 
 
-def free_to_replace(path: str) -> bool:
+#: 本程序刚换完版本会立刻重读一遍（算指纹、更新索引），杀毒软件也会来扫：这种占用几百毫秒
+#: 就过去，等一下再问，别急着告诉用户「文件正被占用」。
+_BRIEF_LOCK_SEC = 3.0
+
+
+def free_to_replace(path: str, *, wait_sec: float = 0.0) -> bool:
     """没有任何程序占着这个文件：Office / WPS 打开稿子期间都不放开句柄。
 
     PowerPoint 冷启动后没登记到 ROT、或只有我们自己的预览实例在跑时，
@@ -305,22 +310,26 @@ def free_to_replace(path: str) -> bool:
         return True
     if os.name != "nt":
         return True
-    try:
-        import win32con  # type: ignore
-        import win32file  # type: ignore
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            import win32con  # type: ignore
+            import win32file  # type: ignore
 
-        handle = win32file.CreateFile(
-            path, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
-            win32con.OPEN_EXISTING, 0, None)
-        handle.Close()
-        return True
-    except Exception:  # noqa: BLE001 打不开就当被占用
-        return False
+            handle = win32file.CreateFile(
+                path, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
+                win32con.OPEN_EXISTING, 0, None)
+            handle.Close()
+            return True
+        except Exception:  # noqa: BLE001 打不开就当被占用
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
 
 def document_in_use(path: str) -> bool:
     """覆盖前的最后一问：PowerPoint 开着它，或 WPS 等别的程序占着它。"""
-    return bool(presentation_open_state(path)) or not free_to_replace(path)
+    return bool(presentation_open_state(path)) or not free_to_replace(path, wait_sec=_BRIEF_LOCK_SEC)
 
 
 def open_document_paths() -> list[str]:
@@ -388,7 +397,8 @@ def release_document(path: str, *, save: bool = False, timeout_sec: float = 8.0)
             except Exception:  # noqa: BLE001 没有登记的 PowerPoint
                 log.debug("no registered PowerPoint to release", exc_info=True)
         if pres is None:
-            result["state"] = "not_open" if free_to_replace(path) else "busy"
+            result["state"] = (
+                "not_open" if free_to_replace(path, wait_sec=_BRIEF_LOCK_SEC) else "busy")
             return result
         try:
             result["page"] = int(window.View.Slide.SlideIndex)
