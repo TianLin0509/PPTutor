@@ -123,3 +123,19 @@ def test_version_saved_in_the_middle_of_the_analysis_survives(manager, tmp_path,
     out = tmp_path / "还原.pptx"
     assert manager.export(live, saved[0], str(out))
     assert vault.collect_garbage(manager._conn)["errors"] == 0
+
+
+def test_restored_deck_does_not_recompress_media(manager, tmp_path):
+    """大稿子换版本慢，几乎全花在把图片视频再压一遍；文字部分照样压缩。"""
+    import zipfile
+    path = deck(tmp_path / "稿.pptx", "正文")
+    with zipfile.ZipFile(path, "a") as package:
+        package.writestr("ppt/media/photo.jpg", b"\x01\x02" * 5000)
+    vid = manager.snapshot_now(path)
+    out = tmp_path / "还原.pptx"
+    assert manager.export(path, vid, str(out))
+    with zipfile.ZipFile(out) as package:
+        kinds = {i.filename: i.compress_type for i in package.infolist()}
+    assert kinds["ppt/media/photo.jpg"] == zipfile.ZIP_STORED
+    assert kinds["ppt/slides/slide1.xml"] == zipfile.ZIP_DEFLATED
+    assert vault.file_hash(str(out)) == vault.file_hash(path)

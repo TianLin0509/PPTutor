@@ -1079,6 +1079,7 @@ class VersionManager:
             if not vault.rebuild_to(
                 version["doc_id"], version_id, tmp,
                 expected_content_hash=str(version["content_hash"] or ""),
+                temporary=True,
             ):
                 vault._unlink_snapshot_tmp(tmp)
                 return None

@@ -997,6 +997,10 @@ def sweep_stale_snapshot_temps(*, max_age_sec: float = 0.0, tempdir: str | None 
     return deleted
 
 
+_PACKED_MEDIA = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".wdp", ".mp4", ".m4v", ".mov", ".wmv", ".avi",
+                 ".mp3", ".m4a", ".wma", ".xlsx", ".docx", ".pptx")
+
+
 def _write_zip(
     dest: str, doc_id: str, names: list[str], parts: dict[str, str],
     *, compression: int = zipfile.ZIP_DEFLATED,
@@ -1008,12 +1012,17 @@ def _write_zip(
     ZIP_STORED——那个临时文件写完就删，为它把几十 MB 图片再压一遍纯属白烧 CPU。
     """
     with zipfile.ZipFile(dest, "w", compression) as z:
+        now = time.localtime()[:6]
         for name in names:
+            # 图片、视频自己就是压缩过的：再压一遍体积不变，250 MB 的稿子却要白等 10 秒
+            entry = zipfile.ZipInfo(name, now)
+            entry.compress_type = (
+                zipfile.ZIP_STORED if name.lower().endswith(_PACKED_MEDIA) else compression)
             # Stream the object into the ZIP.  ``writestr(path.read_bytes())``
             # retained the largest media part in memory and could make a save of
             # a 300 MB deck contend with PowerPoint for hundreds of MB of RAM.
             with _open_object(_object_path(doc_id, parts[name])) as source:
-                with z.open(name, "w", force_zip64=True) as target:
+                with z.open(entry, "w", force_zip64=True) as target:
                     shutil.copyfileobj(source, target, length=_STREAM_CHUNK_BYTES)
 
 
@@ -1781,6 +1790,7 @@ def rebuild_to(
     on_error=None,
     expected_content_hash: str | None = None,
     before_replace=None,
+    temporary: bool = False,
 ) -> bool:
     """Serialize restore/export reads against a whole-vault location move."""
     with _VAULT_MIGRATION_LOCK:
@@ -1791,6 +1801,7 @@ def rebuild_to(
             on_error=on_error,
             expected_content_hash=expected_content_hash,
             before_replace=before_replace,
+            temporary=temporary,
         )
 
 
@@ -1802,6 +1813,7 @@ def _rebuild_to_locked(
     on_error=None,
     expected_content_hash: str | None = None,
     before_replace=None,
+    temporary: bool = False,
 ) -> bool:
     """把某版本原子重组/恢复到 dest。
 
@@ -1843,7 +1855,9 @@ def _rebuild_to_locked(
             if parse_pptx(tmp).status not in ("ok", "encrypted"):
                 return _fail(REBUILD_ERR_CORRUPT)
         elif mode == "dedup":
-            _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"])
+            # 预览用的临时稿看完就删，一点都不用压
+            _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"],
+                       compression=zipfile.ZIP_STORED if temporary else zipfile.ZIP_DEFLATED)
             if parse_pptx(tmp).status != "ok":
                 return _fail(REBUILD_ERR_CORRUPT)
         else:
