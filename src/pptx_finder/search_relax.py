@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache
 
-from .text_tokenize import SEPARATOR_CLASS, normalize
+from .text_tokenize import SEPARATOR_CLASS, normalize, parse_query
 
 #: 整个联想阶段的总预算。联想只是「严格搜不到时的兜底」，它多花的每一毫秒都是
 #: 用户在等一个他本来就没指望的结果，所以宁可少召回也不能拖住搜索框。
@@ -119,7 +119,7 @@ def is_relaxable_query(query: str, *, all_files: bool = False) -> bool:
         return False
     # PPT quotes/multi-clause input has explicit AND/phrase semantics.  Do not
     # silently turn it into an OR-like fuzzy query.
-    if '"' in raw or len(raw.split()) > 3:
+    if parse_query(raw)[1] or '"' in raw or len(raw.split()) > 3:
         return False
     value = compact(raw)
     return len(value) >= (4 if value.isascii() else 3)

@@ -346,3 +346,41 @@ def test_content_mode_ignores_words_borrowed_from_the_name(conn):
 def test_chinese_quotes_keep_the_phrase_together(conn):
     _add(conn, r"D:\a\节能.pptx", ["关于 其他 材料"])
     assert not [r for r in search.search(conn, "“关于节能的材料”", exact_match=True)]
+
+
+# ---------- 修复核对时发现的 ----------
+
+def test_short_words_do_not_form_across_a_separator(conn):
+    """《调节-能力》去掉短横线会拼出「节能」：短词不跨分隔符，精确和加引号的更不跨。"""
+    _add(conn, r"D:\a\调节-能力提升.pptx", ["封面"])
+    _add(conn, r"D:\a\【高级灰】文献汇报.pptx", ["封面"])
+    assert not [r for r in search.search(conn, "节能") if not r.relaxed]
+    assert not search.search(conn, "节能", exact_match=True)
+    assert not search.search(conn, "“高级灰文献汇报”")
+    assert all(r.relaxed for r in search.search(conn, "高级灰文献汇报", exact_match=True))   # 放宽了就标明
+
+
+def test_short_word_still_finds_its_folder(conn):
+    _add(conn, r"D:\项目\AI\方案说明.pptx", ["封面"])
+    assert _names(search.search(conn, "AI")) == ["方案说明.pptx"]
+
+
+def test_alias_full_match_beats_words_on_different_pages(conn):
+    for i in range(4):
+        _add(conn, rf"D:\a\散{i}.pptx", [f"百度云 介绍 {i}", f"节能 {i}"])
+    _add(conn, r"D:\a\齐.pptx", ["百度网盘 节能"])
+    names = _names(search.search(conn, "百度云 节能"))
+    assert names[0] == "齐.pptx" and len(names) == 5
+
+
+def test_content_mode_drops_rows_completed_by_the_filename(conn):
+    _add(conn, r"D:\a\2026Q3-调度.pptx", ["调度 总览"])
+    rows = search.search(conn, "Q3 调度")
+    assert _names(rows) == ["2026Q3-调度.pptx"]
+    assert SearchWorker._apply_mode(rows, "content") == []
+
+
+def test_chinese_quotes_switch_off_guessing(conn):
+    _add(conn, r"D:\a\网盘.pptx", ["百度网盘 使用"])
+    assert search.search(conn, "百度云")
+    assert search.search(conn, "“百度云”") == search.search(conn, '"百度云"') == []

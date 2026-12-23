@@ -583,7 +583,8 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
                 )
                 if all(
                     contains_exact_word(nm, t) if exact_match
-                    else t in nm or (not t.isascii() and t in search_spread.squeeze(nm))
+                    else t in nm or (
+                        not phrases and search_spread.spans_separators(t) and t in search_spread.squeeze(nm))
                     for t in nterms
                 ):
                     name_hits.add(r["id"])
@@ -829,6 +830,7 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
     units, joined = search_terms.literal_units(query)
     if not units or len(units) > search_terms.MAX_UNITS:
         return strict
+    quoted = bool(parse_query(query)[1])     # 中文引号、书名号也算
     seen = set(_member_ids(strict))
     normalizer = lambda raw: _normalized_for_verify(raw, case_sensitive=False)  # noqa: E731
     found: list[FileResult] = []
@@ -837,7 +839,7 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
     def stage(stage_units, *, kind: str, min_cover: float = 1.0, keep=None, cap: int = 0) -> None:
         hits = search_spread.find(
             conn, stage_units, text_index=text_index, exts=exts, scope=scope, whole_word=exact_match,
-            min_cover=min_cover, skip=seen.__contains__, deadline=deadline)
+            across_separators=not quoted and not exact_match, min_cover=min_cover, skip=seen.__contains__, deadline=deadline)
         if keep is not None:
             hits = [h for h in hits if keep(h, len([u for u in stage_units if not u.optional]))]
         hits = search_spread.attach_pages(
@@ -875,14 +877,14 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
         return strict
     marked = search_terms.mark_fillers(units)
     # 只打了一个词（或没加空格）而结果已经够多时，说明原样就搜得到，不必再花时间
-    if len(units) == 1 and search_spread.is_short_word(units[0]):
-        # 单搜「Q3」：全文索引按整串切词，认不出「2026Q3-…」，从名字里补上
+    if (len(units) == 1 and search_spread.is_short_word(units[0])
+            and total() >= _RELAX_TRIGGER_MAX_STRICT):
+        # 单搜「Q3」：全文索引按整串切词，认不出「2026Q3-…」。结果再多也要从名字里补上
         stage(units, kind="cross", keep=lambda hit, _n: bool(hit.in_name))
     elif len(query.split()) > 1 or total() < _RELAX_TRIGGER_MAX_STRICT:
         # 「AI人才」这种连写：正文同一页里分开出现也算，用户自己分开的词同页命中严格层已给全
         stage(units, kind="cross", keep=None if joined else anchored)
     # 引号 = 逐字连续；精确匹配 = 先严格，只有一条都没有时才放宽
-    quoted = bool(parse_query(query)[1])     # 中文引号、书名号也算
     widen_below = _SCARCE_TRIGGER if exact_match else _SEGMENT_TRIGGER
     if (any(u.optional for u in marked) and not quoted and not deadline.hit()
             and (not exact_match or total() < widen_below)):
@@ -955,9 +957,9 @@ def _spread_result(record, hit, required, full, *, kind, newest, query, case_sen
         if hit.missing:
             result.relaxed_missing = " ".join(hit.missing)
         result.name_hit = all_in_name
-        # 「仅正文」模式要的是正文里就找得齐的，靠名字、文件夹凑上的不算
-        by_name = (hit.in_name | hit.in_dir) & ~hit.in_text
-        result._text_only = hit.text_page if kind == "split" else not by_name
+    # 「仅正文」模式要的是正文里就找得齐的，靠名字、文件夹凑上的不算
+    by_name = (hit.in_name | hit.in_dir) & ~hit.in_text
+    result._text_only = hit.text_page if kind in ("cross", "split") else not by_name
     return result
 
 
@@ -1198,6 +1200,10 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
             if any(m in str(exc).casefold() for m in ("interrupted", "locked", "busy")):
                 raise
             log.warning("cross-field search unavailable: %s", exc)
+    # 「缺了某个词」「词在不同页」都不算真找到了：不该挡住别名和错字纠正，也不能排在它们前面
+    everything = strict
+    partial = [r for r in everything if r.relaxed_kind in ("loose", "pages")]
+    strict = [r for r in everything if r.relaxed_kind not in ("loose", "pages")]
     if (
         not enable_relaxed
         or exact_match
@@ -1205,19 +1211,16 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
         or len(strict) > _RELAX_TRIGGER_MAX_STRICT
         or not search_relax.is_relaxable_query(query)
     ):
-        return strict
-
-    # 「缺了某个词」的结果不算找到了：它不该挡住错字纠正，也不能排在全中的别名结果前面
-    partial = [r for r in strict if r.relaxed_kind == "loose"]
+        return everything
     partial_ids = set(_member_ids(partial))
-    if partial:
-        strict = [r for r in strict if r.relaxed_kind != "loose"]
+    # 词其实都有、只是散在不同页，说明没打错字，用不着猜
+    typed_right = any(r.relaxed_kind == "pages" for r in partial)
 
     # 三条打分路径（建议库 / PPT 名字 / PPT 正文）共用一份预算，
     # 免得各自限一次、合起来还是超。
     budget = search_relax.RelaxBudget(cancel=cancel)
     if (search_relax.alias_expansions(query)
-            or len(strict) > _FUZZY_TRIGGER_MAX_STRICT):
+            or typed_right or len(strict) > _FUZZY_TRIGGER_MAX_STRICT):
         # 建议库要扫 1200 个文件名 + 1200 页正文，只在「严格几乎没结果」时才值得。
         suggestions = []
     else:
@@ -1263,7 +1266,7 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
     # 门槛不同：别名沿用 _RELAX_TRIGGER_MAX_STRICT，模糊只在「严格几乎没结果」
     # 时才兜底。原来两者共用 40 这个门槛，等于用户边打字边搜的每一个中间态都要
     # 付一次最贵的路径——真机实测 0.1 毫秒的查询被拖到 51 秒。
-    for row in ([] if len(strict) > _FUZZY_TRIGGER_MAX_STRICT else _fuzzy_ppt_results(
+    for row in ([] if typed_right or len(strict) > _FUZZY_TRIGGER_MAX_STRICT else _fuzzy_ppt_results(
         conn,
         query,
         scope=scope,

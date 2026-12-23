@@ -6476,6 +6476,7 @@ class MainWindow(QMainWindow):
                 self._release_preview_session_before_open(path)
             except renderer_mod.PowerPointHandoffBusy:
                 _log.info("preview session still exiting before switch")
+                return {"ok": False, "reason": "preview_busy"}      # 什么都还没动
             return mgr.switch_to(path, version_id, save_open=save_open, allow_unbacked=allow_unbacked)
 
         if not self._run_bg(_work, _after, "restore"):
@@ -6494,6 +6495,7 @@ class MainWindow(QMainWindow):
     def _version_failure_text(self, reason: str) -> str:
         from ..versioning import vault
         return {
+            "preview_busy": "预览还在收尾，原文件没有动。请过几秒再点一次",
             vault.REBUILD_ERR_LOCKED: "没换成：文件正被占用。请先关掉它（或结束放映、关掉弹出的对话框）再试，"
                                       "也可以「另开一份看」",
             vault.REBUILD_ERR_MISSING: "没换成：这一版的数据不完整。原文件没有改动，请换一版试试",

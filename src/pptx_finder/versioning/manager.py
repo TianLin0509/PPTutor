@@ -181,6 +181,8 @@ class VersionManager:
         self._preview_lock = threading.Lock()
         self._preview_deck: tuple[str, str] = ("", "")
         self._preview_idle: threading.Timer | None = None
+        self._preview_session = False        # 为历史预览用过 PowerPoint，还没还回去
+        self._preview_closing = False
         self._live_hash_cache: tuple[tuple, str] = ((), "")
         self._storage_estimate: int | None = None
         self._storage_cache_root = ""
@@ -986,10 +988,13 @@ class VersionManager:
             if not deck:
                 return None
             # 用户点着看的：PowerPoint 开着就借用它（和搜索页预览一样），刚失败过也立即重试
-            png = renderer.render_page(
-                deck, page, cache_key=key, long_edge=long_edge, hi_priority=True,
-                allow_borrowed_session=True, retry=True)
-            self._arm_preview_idle()
+            self._preview_session = True
+            try:
+                png = renderer.render_page(
+                    deck, page, cache_key=key, long_edge=long_edge, hi_priority=True,
+                    allow_borrowed_session=True, retry=True)
+            finally:
+                self._arm_preview_idle()
         return str(png) if png and os.path.exists(png) else None
 
     def _preview_deck_for(self, version_id: str) -> str | None:
@@ -1042,10 +1047,11 @@ class VersionManager:
             if self._preview_idle is not None:
                 self._preview_idle.cancel()
                 self._preview_idle = None
-            held = bool(self._preview_deck[1])
             self._drop_preview_deck()
-            if held:
-                renderer.release_session()
+            if self._preview_session:
+                self._preview_session = not renderer.release_session()
+                if self._preview_session and not self._preview_closing:
+                    self._arm_preview_idle()     # PowerPoint 正忙没放成：过一会儿再放
 
     # ---------- Restore / export ----------
     def last_restore_error(self) -> str:
@@ -1417,6 +1423,7 @@ class VersionManager:
     def start(self, *, watch: bool = True) -> None:
         # 启动时不盘点、不扫描：旧实现每次开机先逐份探测几千条路径，再把整个版本库数一遍
         self._sessions.resume()
+        self._preview_closing = False
         with self._lock:
             if not store.get_meta(self._conn, _EDITED_ONLY_SINCE, ""):
                 store.set_meta(self._conn, _EDITED_ONLY_SINCE, str(_now()))
@@ -1732,10 +1739,11 @@ class VersionManager:
             self._watcher = None
 
     def stop(self) -> None:
+        self._preview_closing = True
         self._sessions.stop()
         self._stop_watcher()
         self._stop_vault_maintenance()
-        if self._preview_deck[1]:
+        if self._preview_deck[1] or self._preview_session:
             self.release_previews()
 
     def diagnostic_lines(self) -> list[str]:

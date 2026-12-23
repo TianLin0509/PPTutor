@@ -454,3 +454,24 @@ def test_reopens_the_deck_when_switching_blows_up(manager, tmp_path, monkeypatch
     while not reopened and time.time() < deadline:
         time.sleep(0.01)
     assert not result["ok"] and result["reason"] and reopened == [2]
+
+
+def test_preview_session_is_returned_even_after_a_broken_version(manager, tmp_path, monkeypatch):
+    """看完一版再点到坏掉的一版：前一版借的 PowerPoint 照样要还；没还成就过会儿再还。"""
+    from pptx_finder.versioning import manager as module
+    path = deck(tmp_path / "稿.pptx", "一")
+    good = manager.snapshot_now(path)
+    png = tmp_path / "p.png"
+    png.write_bytes(b"png")
+    answers = [False, True]
+    released = []
+    monkeypatch.setattr(module.renderer, "find_cached_render", lambda *a, **k: None)
+    monkeypatch.setattr(module.renderer, "render_page", lambda *a, **k: png)
+    monkeypatch.setattr(module.renderer, "close_current_presentation", lambda: None)
+    monkeypatch.setattr(module.renderer, "release_session", lambda: released.append(1) or answers.pop(0))
+    assert manager.version_preview(good, 1)
+    assert manager.version_preview("missing", 1) is None
+    manager.release_previews()
+    assert len(released) == 1 and manager._preview_idle is not None
+    manager.release_previews()
+    assert len(released) == 2 and manager._preview_idle is None

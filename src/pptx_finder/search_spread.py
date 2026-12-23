@@ -76,6 +76,11 @@ class Deadline:
         return time.monotonic() >= self._end or bool(self._cancel is not None and self._cancel())
 
 
+def spans_separators(text: str) -> bool:
+    """四个字以上才允许跨过分隔符去对：短词会把「调节-能力」认成「节能」。"""
+    return len(text) >= 4 and not text.isascii()
+
+
 def is_short_word(unit: Unit) -> bool:
     return unit.is_ascii and len(unit.norm) <= 2
 
@@ -162,7 +167,7 @@ class Catalog:
     def __init__(self, conn: sqlite3.Connection, ext_values: tuple[str, ...]) -> None:
         self.ids: list[int] = []
         self.names: list[str] = []
-        self.tight_names: list[str] = []      # 去掉分隔符的名字，只给中文词用
+        self.tight_names: list[str] = []      # 去掉分隔符的名字，只给四字以上的中文用
         self.paths: list[str] = []
         self.mtimes: list[float] = []
         self.dirs: list[int] = []
@@ -240,6 +245,7 @@ def find(
     exts=None,
     scope: str | None = None,
     whole_word: bool = False,
+    across_separators: bool = True,
     min_cover: float = 1.0,
     skip: Callable[[int], bool] | None = None,
     deadline: Deadline,
@@ -273,7 +279,8 @@ def find(
             if pos is not None:
                 in_text[pos] = in_text.get(pos, 0) | flag
                 count += 1
-        for pos, name in enumerate(catalog.names if unit.is_ascii else catalog.tight_names):
+        tight = across_separators and spans_separators(unit.norm)
+        for pos, name in enumerate(catalog.tight_names if tight else catalog.names):
             if unit.norm in name and name_contains(name, unit, whole_word=whole_word):
                 if not in_text.get(pos, 0) & flag:
                     count += 1
