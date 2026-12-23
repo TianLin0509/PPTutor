@@ -42,6 +42,9 @@ PREVIEW_IDLE_SEC = 90.0
 _EDITED_ONLY_SINCE = "edited_only_since"
 _MIN_FREE_DISK_BYTES = 1024**3
 _RECLAIM_MIN_INTERVAL_SEC = 6 * 3600.0
+#: 清理时每批最多占锁多久、批间歇多久：用户存盘最多等一批
+_SWEEP_STEP_SEC = 0.15
+_SWEEP_PAUSE_SEC = 0.05
 _MAINTENANCE_START_DELAY_SEC = 600.0
 _DEFAULT_VAULT_HEAVY_MAINTENANCE_INTERVAL_SEC = 7 * 24 * 60 * 60
 _DEFAULT_GHOST_GRACE_SEC = 30 * 24 * 60 * 60
@@ -864,11 +867,24 @@ class VersionManager:
             rows = self._verified_unedited(include_missing=include_missing)
             with self._vault_location_lock, self._lock:
                 before = self._measure_storage()["saved_bytes"]
-                result = vault.drop_unedited_docs(self._conn, rows)
+            result = self._drop_unedited(rows)
+            with self._vault_location_lock, self._lock:
                 if result["docs"]:
                     result["db"] = vault.maintain_db(self._conn)
                 result["freed_bytes"] = max(0, before - self._measure_storage()["saved_bytes"])
                 return result
+
+    def _drop_unedited(self, rows: list[dict]) -> dict:
+        """删记录占锁一次做完；删文件分小批，批间放开锁，用户存盘随时插得进来。"""
+        with self._vault_location_lock, self._lock:
+            sweep = vault.GarbageSweep(self._conn)
+            result = vault.drop_unedited_docs(self._conn, rows, sweep=sweep)
+            self._storage_estimate = None
+        done = False
+        while not done and not self._vault_maintenance_stop.wait(_SWEEP_PAUSE_SEC):
+            with self._vault_location_lock, self._lock, vault._VAULT_MIGRATION_LOCK:
+                done = sweep.step(self._conn, _SWEEP_STEP_SEC)
+        return result
 
     def _verified_unedited(self, *, include_missing: bool = False, enough_bytes: int = 0) -> list[dict]:
         """逐份比过内容、确实和原件一样的旧留底。要读原文件，绝不持锁；读一会儿歇一会儿。"""
@@ -910,9 +926,7 @@ class VersionManager:
             return measured
         rows = self._verified_unedited(enough_bytes=max(1, over + limit // 20))
         if rows:
-            with self._vault_location_lock, self._lock:
-                vault.drop_unedited_docs(self._conn, rows)
-                self._storage_estimate = None
+            self._drop_unedited(rows)
             return None
         return measured
 

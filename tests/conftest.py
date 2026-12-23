@@ -45,3 +45,11 @@ def _never_adopt_the_real_powerpoint(monkeypatch):
     """测试不去看这台电脑上真的开着哪些稿子。"""
     from pptx_finder import actions
     monkeypatch.setattr(actions, "open_document_paths", lambda: [])
+
+
+@pytest.fixture(autouse=True)
+def _never_read_the_real_recent_list(monkeypatch):
+    """排序测试不受这台电脑上 PowerPoint 最近打开过什么影响。"""
+    from pptx_finder import opened_files
+    monkeypatch.setattr(opened_files, "_read_registry", dict)
+    monkeypatch.setattr(opened_files, "_cache", None)

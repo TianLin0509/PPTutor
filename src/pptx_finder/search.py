@@ -13,7 +13,7 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 from functools import lru_cache
 
-from . import cluster, namequery, search_relax, search_spread, search_terms
+from . import cluster, namequery, opened_files, search_relax, search_spread, search_terms
 from .models import FileResult, SearchHit
 from .ranking import (
     result_sort_key,
@@ -34,6 +34,7 @@ W_RECENCY = 0.25  # 修改时间（越新越高）
 RECENCY_HALF_LIFE_SEC = 180 * 86400.0
 W_NAME_RECENCY = 0.60   # 都在文件名里命中时，用户几乎总是要最近那份
 W_TITLE = 0.35          # 封面 / 页标题命中：说明这份稿子就是讲这个的
+W_OPENED = 0.35           # 最近在 PowerPoint 里打开过：同名同题的一堆里多半要这份
 W_SPREAD_PAGES = 0.15   # 命中页数（饱和）：通篇在讲，胜过顺带一提
 JUNK_NAME_PENALTY = 0.20
 NAME_BONUS = 0.50  # 文件名命中加分
@@ -655,6 +656,7 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
         return NAME_BONUS + 0.05 * min(1.0, len(q_stem) / max(1, len(nstem)))
 
     query_exact = _compact_normalized(query, case_sensitive=case_sensitive)
+    opened = opened_files.recent()
     results: list[FileResult] = []
     for row, hits, name_hit, best_rank, pages in raw_items:
         normalized_name = (
@@ -723,6 +725,7 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
                 + W_TITLE * _title_strength(pages, needles)
                 + W_SPREAD_PAGES * min(1.0, len(pages) / 8)
             )
+        score += W_OPENED * opened_files.strength(row["path"], opened)
         if _is_junk_name(row["name"]):
             score -= JUNK_NAME_PENALTY
         results.append(FileResult(
@@ -935,6 +938,7 @@ def _spread_result(record, hit, required, full, *, kind, newest, query, case_sen
         + W_TITLE * _title_strength(pages, [u.norm for u in required if u.norm not in hit.missing][:1])
         + W_SPREAD_PAGES * min(1.0, len(hit.pages) / 8)
         + 0.60 * (hit.covered - 1.0)
+        + W_OPENED * opened_files.strength(record["path"], opened_files.recent())
         - (JUNK_NAME_PENALTY if _is_junk_name(record["name"]) else 0.0)
     )
     result = FileResult(
