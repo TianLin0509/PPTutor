@@ -366,9 +366,10 @@ class VersionManager:
             return None
         self._reclaim_due = 0.0
         self._storage_checked_at = now
-        if self._measure_storage()['saved_bytes'] < limit:
+        state = self._measure_storage()
+        if state['saved_bytes'] < limit:
             return None
-        return self.apply_storage_limit()
+        return self.apply_storage_limit(state)
 
     def storage_status(self) -> dict:
         # UI always invokes this in a background task. Location serialization
@@ -380,18 +381,20 @@ class VersionManager:
                          last_error=self._storage_last_error)
             return state
 
-    def _apply_storage_limit_locked(self, preserve_version_ids=None):
+    def _apply_storage_limit_locked(self, preserve_version_ids=None, measured=None):
         with vault._VAULT_MIGRATION_LOCK:
-            return self._apply_storage_limit_serialized(preserve_version_ids)
+            return self._apply_storage_limit_serialized(preserve_version_ids, measured)
 
-    def _apply_storage_limit_serialized(self, preserve_version_ids=None):
+    def _apply_storage_limit_serialized(self, preserve_version_ids=None, measured=None):
         # Reclaim empty DB pages and checkpoint WAL before treating DB bytes
         # as fixed overhead. Otherwise a large but mostly empty DB would make
         # us delete healthy history that already fits after safe hygiene.
         # 只有已经到线时才先做（FTS optimize + 条件 VACUUM + checkpoint）：原来每次启动、
         # 每次改设置都无条件先跑一遍、收尾再跑一遍，库没超限时两遍都是白做
         # （2026-12-09 Antigravity 审计 Top3）。
-        state = self._measure_storage()
+        # 刚数过、之后也没新增的就直接用：真实库有几十万个小文件，多数一遍就是几十秒读盘
+        fresh = measured is not None and self._storage_estimate == measured['saved_bytes']
+        state = measured if fresh else self._measure_storage()
         limit = int(get_vault_max_mb()) * 1024**2
         hygiene_before = {}
         if limit and state['saved_bytes'] >= limit:
@@ -427,11 +430,11 @@ class VersionManager:
                      db_hygiene=hygiene, db_hygiene_before=hygiene_before)
         return state
 
-    def apply_storage_limit(self) -> dict:
+    def apply_storage_limit(self, measured: dict | None = None) -> dict:
         """Apply a changed limit now, independently of weekly maintenance."""
-        self._drop_duplicates_over_limit()
+        measured = self._drop_duplicates_over_limit(measured)
         with self._vault_location_lock, self._lock:
-            return self._apply_storage_limit_locked()
+            return self._apply_storage_limit_locked(measured=measured)
 
     def set_storage_limit(self, max_mb: int) -> dict:
         """Serialize config changes with captures; settings call this off UI."""
@@ -891,20 +894,27 @@ class VersionManager:
                 break
         return verified
 
-    def _drop_duplicates_over_limit(self) -> None:
-        """超出上限时先腾「和原件一模一样」的旧留底，真正的历史最后才动。"""
+    def _drop_duplicates_over_limit(self, measured: dict | None = None) -> dict | None:
+        """超出上限时先腾「和原件一模一样」的旧留底，真正的历史最后才动。
+
+        返回仍然有效的盘点结果，省得后面再数一遍；动过东西就返回 None。
+        """
         limit = int(get_vault_max_mb()) * 1024**2
         if not limit:
-            return
-        with self._vault_location_lock, self._lock:
-            over = self._measure_storage()["saved_bytes"] - limit
+            return measured
+        if measured is None:
+            with self._vault_location_lock, self._lock:
+                measured = self._measure_storage()
+        over = measured["saved_bytes"] - limit
         if over < 0:
-            return
+            return measured
         rows = self._verified_unedited(enough_bytes=max(1, over + limit // 20))
         if rows:
             with self._vault_location_lock, self._lock:
                 vault.drop_unedited_docs(self._conn, rows)
                 self._storage_estimate = None
+            return None
+        return measured
 
     def list_docs_details(self) -> list[dict]:
         with self._detail_connection() as conn:

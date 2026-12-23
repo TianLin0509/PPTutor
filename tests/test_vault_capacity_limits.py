@@ -200,7 +200,7 @@ def test_crossing_the_limit_wakes_the_background_once(tmp_path,monkeypatch):
         manager.snapshot_now(deck(tmp_path/'demo.pptx','big',2*1024*1024))
         assert manager._vault_maintenance_wake.is_set()
         calls=[]
-        monkeypatch.setattr(manager,'apply_storage_limit',lambda:calls.append(True) or {})
+        monkeypatch.setattr(manager,'apply_storage_limit',lambda *_a:calls.append(True) or {})
         manager._reclaim_if_over_limit()
         manager._reclaim_if_over_limit()                    # 腾不出来也不许连着重试
         assert calls==[True]
