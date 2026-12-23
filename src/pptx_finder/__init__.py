@@ -1,6 +1,6 @@
 """pptx-finder：本地 PPTX 内容搜索与预览助手。"""
 
-__version__ = "2.1.40"
+__version__ = "2.1.41"
 
 
 def main() -> int:

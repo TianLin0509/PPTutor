@@ -1,5 +1,6 @@
 """Read-only physical accounting; only short-lived _tmp is outside the limit."""
 import os
+import shutil
 from pathlib import Path
 
 from . import vault
@@ -13,6 +14,17 @@ def db_bytes(root: Path) -> int:
         except FileNotFoundError:
             pass
     return total
+
+
+def disk_free() -> int | None:
+    """版本库所在磁盘的剩余空间；问不到就返回 None（不能因为问不到而停止留版）。"""
+    root = vault._vault_dir_no_create()
+    for folder in (root, *root.parents):
+        try:
+            return shutil.disk_usage(folder).free
+        except OSError:
+            continue
+    return None
 
 
 def usage() -> dict:

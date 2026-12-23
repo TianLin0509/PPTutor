@@ -38,3 +38,10 @@ def _wait_background_tasks_at_exit():
     app = QApplication.instance()
     if app is not None:
         app.processEvents()
+
+
+@pytest.fixture(autouse=True)
+def _never_adopt_the_real_powerpoint(monkeypatch):
+    """测试不去看这台电脑上真的开着哪些稿子。"""
+    from pptx_finder import actions
+    monkeypatch.setattr(actions, "open_document_paths", lambda: [])

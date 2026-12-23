@@ -1,4 +1,4 @@
-"""Hard admission limits use isolated vaults, never the user's history."""
+"""容量上限是软的：到线了在后台腾地方，保存永远照样留版。用隔离版本库。"""
 import os
 import zipfile
 
@@ -23,23 +23,28 @@ def deck(path, text, media_bytes=0):
     return str(path)
 
 
-def test_oversized_new_snapshot_does_not_consume_space_or_replace_restore_point(tmp_path):
+def test_saving_over_the_limit_still_keeps_the_new_version(tmp_path):
+    """旧实现到线就拒收：真实机器上两个月一版都没留下。"""
     manager=VersionManager()
     try:
         path=deck(tmp_path/'demo.pptx', 'old recoverable content')
         old=manager.snapshot_now(path)
-        original_hash=store.get_version(manager._conn, old)['content_hash']
         config.set_vault_max_mb(1)
-        deck(tmp_path/'demo.pptx', 'new oversized content', 2*1024*1024)
-        with pytest.raises(OSError, match='容量'):
-            manager.snapshot_now(path)
-        versions=list(manager._conn.execute('SELECT version_id FROM versions'))
-        assert [r[0] for r in versions]==[old]
-        assert vault.vault_size_bytes() < 1024*1024
-        assert store.get_doc_by_path(manager._conn,path)['latest_version_id']==old
+        new=manager.snapshot_now(deck(tmp_path/'demo.pptx', 'new oversized content', 2*1024*1024))
+        assert new and store.get_doc_by_path(manager._conn,path)['latest_version_id']==new
         output=tmp_path/'recovered.pptx'
-        assert vault.rebuild_to(store.get_version(manager._conn,old)['doc_id'],old,str(output))
-        assert vault.file_hash(str(output))==original_hash
+        assert manager.export(path,old,str(output)) and output.stat().st_size
+    finally:manager.stop()
+
+
+def test_saving_never_counts_the_whole_vault(tmp_path, monkeypatch):
+    """保存路径上不许盘点：33 万个小文件数一遍要占满一个核十几秒。"""
+    manager=VersionManager()
+    try:
+        config.set_vault_max_mb(1)
+        monkeypatch.setattr(capacity,'usage',lambda *a,**k:pytest.fail('保存时盘点了整个版本库'))
+        for index in range(3):
+            assert manager.snapshot_now(deck(tmp_path/'demo.pptx',f'v{index}',1024*1024))
     finally:manager.stop()
 
 
@@ -71,10 +76,10 @@ def test_configuration_applies_immediately_and_preserves_latest_recovery_point(t
         path=deck(tmp_path/'demo.pptx','old-large',2*1024*1024)
         older=manager.snapshot_now(path)
         newest=manager.snapshot_now(deck(tmp_path/'demo.pptx','latest-small'))
-        state=manager.configure_storage('',1)
+        state=manager.set_storage_limit(1)
         assert config.get_vault_max_mb()==1
         assert state['saved_bytes']<1024*1024
-        assert not state['blocked']
+        assert not state['over_limit']
         assert store.get_version(manager._conn,older) is None
         assert store.get_version(manager._conn,newest) is not None
         output=tmp_path/'latest-export.pptx'
@@ -83,16 +88,30 @@ def test_configuration_applies_immediately_and_preserves_latest_recovery_point(t
     finally:manager.stop()
 
 
-def test_protected_floor_over_limit_is_explicit_and_does_not_delete_history(tmp_path):
+def test_last_copy_of_a_changed_deck_survives_the_limit(tmp_path):
     manager=VersionManager()
     try:
         path=deck(tmp_path/'demo.pptx','only-baseline',2*1024*1024)
         old=manager.snapshot_now(path)
-        state=manager.configure_storage('',1)
-        assert state['blocked'] and state['saved_bytes']>state['max_bytes']
-        assert '暂停' in state['last_error']
-        assert store.get_version(manager._conn,old)
+        deck(tmp_path/'demo.pptx','changed elsewhere')      # 原件已经不是那一版了
+        state=manager.set_storage_limit(1)
+        assert state['over_limit'] and state['evicted_versions']==0
         assert manager.export(path,old,str(tmp_path/'export.pptx'))
+    finally:manager.stop()
+
+
+def test_pure_duplicates_are_reclaimed_before_real_history(tmp_path):
+    """孤版 + 原件在旁边没动过 = 纯重复，先腾它；改过的稿子一版不动。"""
+    manager=VersionManager()
+    try:
+        config.set_vault_max_mb(0)
+        edited=tmp_path/'edited.pptx'
+        history=[manager.snapshot_now(deck(edited,f'v{i}',600*1024)) for i in range(2)]
+        received=[manager.snapshot_now(deck(tmp_path/f'received-{i}.pptx',f'mail {i}',1024*1024)) for i in range(3)]
+        state=manager.set_storage_limit(2)
+        assert not state['over_limit']
+        assert all(store.get_version(manager._conn,v) for v in history)
+        assert not all(store.get_version(manager._conn,v) for v in received)
     finally:manager.stop()
 
 
@@ -113,47 +132,46 @@ def test_quota_uses_physical_growth_instead_of_large_shared_source_size(tmp_path
     finally:manager.stop()
 
 
-def test_switch_to_new_location_uses_new_limit_and_keeps_previous_library(tmp_path):
+def test_switch_to_new_location_keeps_previous_library(tmp_path):
     manager=VersionManager()
     try:
-        old=manager.snapshot_now(deck(tmp_path/'old.pptx','previous-library',2*1024*1024))
+        old=manager.snapshot_now(deck(tmp_path/'old.pptx','previous-library'))
         source=vault.vault_dir()
         dest=tmp_path/'different-vault'
-        state=manager.configure_storage(str(dest),1,migrate=False)
-        assert not state['blocked'] and state['directory']==str(dest)
+        manager.switch_vault_dir(dest,config_value=str(dest))
+        assert manager.storage_status()['directory']==str(dest)
         assert store.get_version(manager._conn,old) is None
         assert (source/'versions.db').is_file()
         assert manager.snapshot_now(deck(tmp_path/'new.pptx','new-library'))
-        manager.configure_storage(str(source),3,migrate=False)
+        manager.switch_vault_dir(source,config_value=str(source))
         assert store.get_version(manager._conn,old) is not None
     finally:manager.stop()
 
 
-def test_migration_applies_limit_in_new_location_and_preserves_content_hash(tmp_path):
+def test_migration_preserves_content_hash(tmp_path):
     manager=VersionManager()
     try:
         path=deck(tmp_path/'demo.pptx','migrate-me')
         old=manager.snapshot_now(path)
         expected=vault.file_hash(path)
         dest=tmp_path/'moved-vault'
-        state=manager.configure_storage(str(dest),1)
+        manager.migrate_vault_dir(dest,config_value=str(dest))
         assert config.get_version_vault_dir()==str(dest)
-        assert config.get_vault_max_mb()==1
-        assert state['directory']==str(dest)
+        assert manager.storage_status()['directory']==str(dest)
         output=tmp_path/'recovered.pptx'
         assert manager.export(path,old,str(output))
         assert vault.file_hash(str(output))==expected
     finally:manager.stop()
 
 
-def test_full_vault_does_not_overwrite_current_file_without_pre_restore_copy(tmp_path,monkeypatch):
+def test_full_disk_does_not_overwrite_current_file_without_pre_restore_copy(tmp_path,monkeypatch):
     manager=VersionManager()
     try:
-        path=deck(tmp_path/'demo.pptx','recoverable-old',2*1024*1024)
+        path=deck(tmp_path/'demo.pptx','recoverable-old')
         old=manager.snapshot_now(path)
         deck(tmp_path/'demo.pptx','current-unsaved')
         before=(tmp_path/'demo.pptx').read_bytes()
-        config.set_vault_max_mb(1)
+        monkeypatch.setattr(capacity,'disk_free',lambda *a:1024)
         monkeypatch.setattr('pptx_finder.versioning.manager.actions.presentation_open_state',lambda *a:False)
         assert not manager.restore_to(path,old)
         assert '未覆盖' in manager.last_restore_error()
@@ -161,69 +179,31 @@ def test_full_vault_does_not_overwrite_current_file_without_pre_restore_copy(tmp
     finally:manager.stop()
 
 
-def test_rejected_capture_never_emits_saved_notification(tmp_path):
+def test_nearly_full_disk_is_the_only_reason_to_refuse(tmp_path,monkeypatch):
     notifications=[]
     manager=VersionManager(on_snapshot=lambda *a:notifications.append(a))
     try:
-        config.set_vault_max_mb(1)
-        with pytest.raises(vault.VaultCapacityError):
-            manager.snapshot_now(deck(tmp_path/'huge.pptx','oversize',2*1024*1024))
+        monkeypatch.setattr(capacity,'disk_free',lambda *a:200*1024*1024)
+        with pytest.raises(vault.VaultCapacityError,match='磁盘只剩'):
+            manager.snapshot_now(deck(tmp_path/'demo.pptx','text'))
         assert notifications==[]
+        monkeypatch.setattr(capacity,'disk_free',lambda *a:None)   # 问不出剩余空间就照常留
+        assert manager.snapshot_now(str(tmp_path/'demo.pptx'))
     finally:manager.stop()
 
 
-def test_other_manager_commits_invalidate_cached_capacity_before_admission(tmp_path):
-    config.set_vault_max_mb(3)
-    first,second=VersionManager(),VersionManager()
-    try:
-        first.storage_status()
-        second.storage_status()
-        assert first.snapshot_now(deck(tmp_path/'a.pptx','first',2*1024*1024))
-        with pytest.raises(vault.VaultCapacityError):
-            second.snapshot_now(deck(tmp_path/'b.pptx','second',2*1024*1024))
-        assert first.storage_status()['saved_bytes']<=3*1024*1024
-        assert len(list(first._conn.execute('SELECT version_id FROM versions')))==1
-    finally:
-        first.stop()
-        second.stop()
-
-
-def test_limit_changed_during_unlimited_capture_still_rejects_and_reclaims_candidate(tmp_path,monkeypatch):
-    config.set_vault_max_mb(0)
-    manager=VersionManager()
-    original=vault.snapshot
-    def tightened(*args,**kwargs):
-        config.set_vault_max_mb(1)
-        return original(*args,**kwargs)
-    monkeypatch.setattr(vault,'snapshot',tightened)
-    try:
-        with pytest.raises(vault.VaultCapacityError):
-            manager.snapshot_now(deck(tmp_path/'new.pptx','oversize',2*1024*1024))
-        assert list(manager._conn.execute('SELECT version_id FROM versions'))==[]
-        assert manager.storage_status()['saved_bytes']<=1024*1024
-    finally:manager.stop()
-
-
-def test_post_write_accounting_failure_discards_unaccepted_candidate_and_keeps_old(tmp_path,monkeypatch):
+def test_crossing_the_limit_wakes_the_background_once(tmp_path,monkeypatch):
     manager=VersionManager()
     try:
-        path=deck(tmp_path/'demo.pptx','old-safe')
-        old=manager.snapshot_now(path)
+        manager.storage_status()
         config.set_vault_max_mb(1)
-        manager._storage_data_bytes=None
-        original=manager._measure_storage
+        manager.snapshot_now(deck(tmp_path/'demo.pptx','big',2*1024*1024))
+        assert manager._vault_maintenance_wake.is_set()
         calls=[]
-        def fail_once():
-            calls.append(True)
-            if len(calls)==2:raise PermissionError('post-write-accounting-denied')
-            return original()
-        monkeypatch.setattr(manager,'_measure_storage',fail_once)
-        with pytest.raises(vault.VaultCapacityError,match='post-write-accounting-denied'):
-            manager.snapshot_now(deck(tmp_path/'demo.pptx','new-too-big',2*1024*1024))
-        assert [row[0] for row in manager._conn.execute('SELECT version_id FROM versions')]==[old]
-        assert store.get_doc_by_path(manager._conn,path)['latest_version_id']==old
-        assert manager.storage_status()['saved_bytes']<=1024*1024
-        assert manager.export(path,old,str(tmp_path/'recovered.pptx'))
+        monkeypatch.setattr(manager,'apply_storage_limit',lambda *_a:calls.append(True) or {})
+        manager._reclaim_if_over_limit()
+        manager._reclaim_if_over_limit()                    # 腾不出来也不许连着重试
+        assert calls==[True]
     finally:manager.stop()
 
 
@@ -240,7 +220,7 @@ def test_database_free_pages_are_reclaimed_before_evicting_recoverable_history(t
         manager._conn.commit()
         before=manager.storage_status()['saved_bytes']
         assert before>82*1024*1024
-        state=manager.configure_storage('',82)
+        state=manager.set_storage_limit(82)
         assert state['saved_bytes']<82*1024*1024
         assert all(store.get_version(manager._conn,version) is not None for version in versions)
         assert state['evicted_versions']==0
@@ -254,13 +234,13 @@ def test_failed_database_hygiene_does_not_sacrifice_healthy_history(tmp_path,mon
                   for index in range(3)]
         monkeypatch.setattr(vault,'maintain_db',lambda *a,**kw:{'error':'database busy'})
         state=manager.set_storage_limit(1)
-        assert state['blocked'] and 'database busy' in state['last_error']
+        assert state['over_limit'] and 'database busy' in state['last_error']
         assert state['evicted_versions']==0
         assert all(store.get_version(manager._conn,version) for version in versions)
     finally:manager.stop()
 
 
-def test_new_version_can_reclaim_eligible_old_history_without_losing_previous_latest(tmp_path):
+def test_reclaim_drops_oldest_history_and_keeps_newest(tmp_path):
     config.set_vault_max_mb(0)
     manager=VersionManager()
     try:
@@ -271,23 +251,9 @@ def test_new_version_can_reclaim_eligible_old_history_without_losing_previous_la
         config.set_vault_max_mb(2)
         new=manager.snapshot_now(deck(tmp_path/'rotation.pptx','new',900*1024))
         assert new
+        manager.apply_storage_limit()
         assert store.get_version(manager._conn,older[-1]) is not None
         assert store.get_version(manager._conn,new) is not None
         assert store.get_version(manager._conn,older[0]) is None
         assert manager.storage_status()['saved_bytes']<=2*1024*1024
-    finally:manager.stop()
-
-
-def test_existing_overflow_blocks_admission_before_creating_temporary_copy(tmp_path, monkeypatch):
-    manager=VersionManager()
-    try:
-        old=manager.snapshot_now(deck(tmp_path/'old.pptx', 'protected baseline', 2*1024*1024))
-        config.set_vault_max_mb(1)
-        path=deck(tmp_path/'new.pptx', 'new file')
-        def no_copy(*args,**kwargs):
-            pytest.fail('A full vault must reject before making its stable temporary copy')
-        monkeypatch.setattr(vault,'stable_snapshot_source',no_copy)
-        with pytest.raises(OSError, match='容量'):
-            manager.snapshot_now(path)
-        assert store.get_version(manager._conn,old) is not None
     finally:manager.stop()

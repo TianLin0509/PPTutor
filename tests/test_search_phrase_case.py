@@ -228,27 +228,3 @@ def test_case_sensitive_button_defaults_off_and_reruns_current_query(qtbot, tmp_
     win.case_sensitive_btn.setChecked(True)
     assert worker.requests[-1][1] == "AI SP"
     assert worker.requests[-1][-1] is True
-
-
-def test_case_sensitive_mode_suppresses_unverifiable_history_hint(qtbot, tmp_path):
-    class _HistoryManager:
-        def search_history_details(self, _query: str, limit: int = 200):
-            raise AssertionError("case-sensitive main search must not run case-folded history FTS")
-
-    conn = db.connect(tmp_path / "case-history.db")
-    db.init_db(conn)
-    win = MainWindow(
-        conn=conn,
-        render_worker=StubRender(),
-        version_mgr=_HistoryManager(),
-        do_index=False,
-    )
-    qtbot.addWidget(win)
-    blocked = win.case_sensitive_btn.blockSignals(True)
-    win.case_sensitive_btn.setChecked(True)
-    win.case_sensitive_btn.blockSignals(blocked)
-
-    win._kick_history_search("AI SP")
-
-    assert win._history_hint_pending_query == ""
-    assert not win._history_hint_timer.isActive()

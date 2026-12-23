@@ -34,7 +34,7 @@ def test_under_budget_maintenance_scans_vault_once_and_refreshes_db_bytes(manage
     assert calls[str(root/'_objects')] == 1
     assert result['saved_bytes'] == 5000+capacity.db_bytes(root)
     assert result['evicted_versions'] == 0
-    assert not result['blocked']
+    assert not result['over_limit']
 
 
 def test_partial_gc_failure_forces_fresh_physical_measurement(manager, monkeypatch):
@@ -56,14 +56,14 @@ def test_partial_gc_failure_forces_fresh_physical_measurement(manager, monkeypat
     result = manager.apply_storage_limit()
     assert len(measurements) == 2
     assert result['saved_bytes'] == 200+capacity.db_bytes(root)
-    assert manager._storage_data_bytes == 200
 
 
 @pytest.mark.parametrize('method,args', [
     ('summary_stats', ()), ('list_docs_details', ()),
     ('list_versions_details', ('C:/work/a.pptx',)),
     ('list_versions_by_doc_details', ('unknown-doc',)),
-    ('search_history_details', ('keyword',)),
+    ('history', ('C:/none.pptx',)),
+    ('recent_history', ()),
 ])
 def test_file_backed_details_do_not_wait_for_snapshot_write_lock(manager, method, args):
     done = threading.Event()
@@ -150,29 +150,3 @@ def test_failed_detail_query_releases_reader_before_relocation(manager, monkeypa
     # Opening/validation of the new vault calls the same summary method.
     monkeypatch.setattr(store, 'summary_stats', original)
     manager.switch_vault_dir(tmp_path/'after-failure')
-
-
-@pytest.mark.parametrize('limit', [1, 7, 200])
-def test_history_limit_keeps_newest_rows_ties_and_orphan_semantics(manager, limit):
-    conn = manager._conn
-    for i in range(2):
-        conn.execute('INSERT INTO managed_docs(doc_id,path) VALUES(?,?)',
-                     (f'd{i}',f'C:/work/{i}.pptx'))
-    for i in range(30):
-        conn.execute('INSERT INTO versions(version_id,doc_id,ts) VALUES(?,?,?)',
-                     (f'v{i}',f'd{i%3}',float(i//8)))
-        conn.execute('INSERT INTO version_pages_fts(content,doc_id,version_id,page_no) VALUES(?,?,?,?)',
-                     ('needle',f'd{i%3}',f'v{i}',i+1))
-    conn.commit()
-    old = conn.execute('''SELECT f.doc_id,f.version_id,f.page_no,d.path AS doc_path,
-        v.ts,v.health,v.health_error FROM version_pages_fts f
-        LEFT JOIN managed_docs d ON d.doc_id=f.doc_id
-        LEFT JOIN versions v ON v.version_id=f.version_id
-        WHERE version_pages_fts MATCH ? ORDER BY v.ts DESC,f.rowid DESC LIMIT ?''',
-        ('needle',limit)).fetchall()
-    expected=[dict(doc_id=r['doc_id'],version_id=r['version_id'],page_no=r['page_no'],
-        doc_path=r['doc_path'],ts=r['ts'] or 0,health=r['health'] or 'ok',
-        health_error=r['health_error'] or '') for r in old if r['doc_path']]
-    actual = manager.search_history_details('needle',limit=limit)
-    assert actual['total'] == 30
-    assert actual['rows'] == expected

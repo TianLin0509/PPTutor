@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import shutil
-import hashlib
 import sqlite3
 import stat
 import tempfile
@@ -680,27 +679,6 @@ def _part_bucket(name: str) -> str:
     return "other"
 
 
-def manifest_diff(doc_id: str, old_version_id: str | None, new_version_id: str) -> dict:
-    new_parts = dict(manifest_for(doc_id, new_version_id).get("parts") or {})
-    old_parts = dict(manifest_for(doc_id, old_version_id).get("parts") or {}) if old_version_id else {}
-    old_names = set(old_parts)
-    new_names = set(new_parts)
-    added = new_names - old_names
-    removed = old_names - new_names
-    changed = {name for name in (old_names & new_names) if old_parts.get(name) != new_parts.get(name)}
-    buckets: dict[str, dict[str, int]] = {}
-    for kind, names in (("added", added), ("removed", removed), ("changed", changed)):
-        for name in names:
-            row = buckets.setdefault(_part_bucket(name), {"added": 0, "removed": 0, "changed": 0})
-            row[kind] += 1
-    return {
-        "added_parts": len(added),
-        "removed_parts": len(removed),
-        "changed_parts": len(changed),
-        "buckets": buckets,
-    }
-
-
 def _raw_file_hash(path: str) -> str:
     h = xxhash.xxh64()
     with open(ext_path(path), "rb") as f:
@@ -829,7 +807,8 @@ def file_hash(path: str) -> str:
     branch detection survives harmless repackaging.
     """
     try:
-        with zipfile.ZipFile(ext_path(path)) as zf:
+        # 共享方式打开：读大稿子要几秒，这期间不能挡住 PowerPoint 存盘
+        with _open_source_shared(ext_path(path)) as source, zipfile.ZipFile(source) as zf:
             parts: dict[str, str] = {}
             for info in zf.infolist():
                 if info.is_dir():
@@ -895,22 +874,6 @@ def _open_source_shared(src: str):
         kernel32.CloseHandle(wintypes.HANDLE(handle))
         raise
     return os.fdopen(fd, "rb")
-
-
-def reconcile_digest(path: str) -> bytes | None:
-    """只用于补查重复文件。读不到、读取中换稿时都要回到稳定副本流程。"""
-    path = ext_path(path)
-    try:
-        with _open_source_shared(path) as source:
-            before = os.fstat(source.fileno())
-            digest = hashlib.file_digest(source, "sha256").digest()
-            after = os.stat(path)
-            if (os.path.samestat(before, after) and before.st_size == after.st_size
-                    and before.st_mtime_ns == after.st_mtime_ns):
-                return digest
-    except OSError:
-        pass
-    return None
 
 
 @contextmanager
@@ -1382,7 +1345,7 @@ def audit_repository(conn, *, deep: bool = False) -> dict:
                 if not full.is_file():
                     raise FileNotFoundError("missing full snapshot")
                 deck = parse_pptx(str(full))
-                if deck.status != "ok":
+                if deck.status not in ("ok", "encrypted"):
                     raise ValueError(
                         f"full snapshot is not parseable: {deck.status} "
                         f"({getattr(deck, 'error', '') or 'invalid PPTX'})"
@@ -1537,10 +1500,13 @@ def _change_summary(conn, latest_vid: str, new_pages: list, new_pc: int, old_pc:
     except Exception:  # noqa: BLE001
         old = {}
     new = {pno: txt for pno, txt in new_pages}
-    changed_pages = sum(1 for p in (set(old) & set(new)) if (old.get(p) or "") != (new.get(p) or ""))
+    changed_pages = [p for p in sorted(set(old) & set(new)) if (old.get(p) or "") != (new.get(p) or "")]
     parts = []
     if changed_pages:
-        parts.append(f"改 {changed_pages} 页")
+        # 直接说哪几页：比「改 3 页」有用，界面也靠它决定先给用户看哪一页
+        listed = "、".join(str(p) for p in changed_pages[:3])
+        parts.append(f"改了第 {listed} 页" if len(changed_pages) <= 3
+                     else f"改了第 {listed} 等 {len(changed_pages)} 页")
     d = new_pc - old_pc
     if d > 0:
         parts.append(f"+{d} 页")
@@ -1557,8 +1523,13 @@ def snapshot(
     base_version=None,
     content_hash: str | None = None,
     source_path: str | None = None,
+    ts: float | None = None,
+    note: str = "",
 ) -> str | None:
-    """Serialize vault mutation against a whole-repository location move."""
+    """Serialize vault mutation against a whole-repository location move.
+
+    ``ts`` / ``note``：补记「打开时的样子」时用稿子自己的修改时间和说明。
+    """
     with _VAULT_MIGRATION_LOCK:
         return _snapshot_locked(
             conn,
@@ -1568,6 +1539,8 @@ def snapshot(
             base_version=base_version,
             content_hash=content_hash,
             source_path=source_path,
+            ts=ts,
+            note=note,
         )
 
 
@@ -1579,6 +1552,8 @@ def _snapshot_locked(
     base_version=None,
     content_hash: str | None = None,
     source_path: str | None = None,
+    ts: float | None = None,
+    note: str = "",
 ) -> str | None:
     """对 path 当前内容拍快照（按页去重）；内容相对最新版未变则跳过（返回 None）。"""
     path = os.path.abspath(path)
@@ -1594,6 +1569,8 @@ def _snapshot_locked(
                 base_version=base_version,
                 content_hash=content_hash,
                 source_path=stable,
+                ts=ts,
+                note=note,
             )
 
     source_path = os.path.abspath(source_path)
@@ -1628,21 +1605,24 @@ def _snapshot_locked(
     # 内容没变时上面已经返回：解析只为真正要留的新版本付一次（2026-12-09 前每次保存都先
     # 整份解析，哪怕最后判定「没变」直接丢掉；复杂稿一次解析 0.2~0.5 s）。
     deck = parse_pptx(source_path)
-    if deck.status != "ok":
+    # 公司文档加密后的稿子拆不开、也读不出页数，但照样整份存得下、换得回来
+    whole_file = deck.status == "encrypted"
+    if deck.status != "ok" and not whole_file:
         error = getattr(deck, "error", "") or "invalid PPTX"
         raise InvalidSnapshotError(f"{path}: {deck.status} ({error})")
 
     vid = _new_vid()
     _doc_dir(did)
-    mode = "dedup"
+    mode = "full" if whole_file else "dedup"
     names: list[str] = []
     parts: dict[str, str] = {}
-    try:
-        names, parts = _dedup_store(did, source_path)
-        if not _verify(did, names, parts, expected_hash=chash):
+    if not whole_file:
+        try:
+            names, parts = _dedup_store(did, source_path)
+            if not _verify(did, names, parts, expected_hash=chash):
+                mode = "full"
+        except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
             mode = "full"
-    except Exception:  # noqa: BLE001 解压失败 → 完整拷贝兜底
-        mode = "full"
     if mode == "full":
         full_path = ext_path(str(version_file(did, vid)))
         shutil.copyfile(ext_path(source_path), full_path)
@@ -1691,10 +1671,18 @@ def _snapshot_locked(
         size = os.path.getsize(ext_path(source_path))
     except OSError:
         size = 0
-    changed = (_change_summary(conn, latest["version_id"], pages, deck.page_count, latest["page_count"] or 0)
-               if latest is not None else "")
+    if note:
+        changed = note
+    elif latest is None:
+        changed = ""
+    elif whole_file:
+        changed = "加密稿，整份保存"
+    else:
+        changed = _change_summary(
+            conn, latest["version_id"], pages, deck.page_count, latest["page_count"] or 0)
     store.upsert_doc(conn, did, path, now)
-    store.add_version(conn, vid, did, now, session_id, deck.page_count, size, chash, changed=changed)
+    store.add_version(conn, vid, did, now if ts is None else float(ts), session_id,
+                      deck.page_count, size, chash, changed=changed)
     store.index_pages(conn, did, vid, pages)
     store.set_latest(conn, did, vid)
     conn.commit()
@@ -1774,7 +1762,8 @@ def _rebuild_to_locked(
             if not src.exists():
                 return _fail(REBUILD_ERR_MISSING)
             shutil.copy2(src, ext_path(tmp))
-            if parse_pptx(tmp).status != "ok":
+            # 加密稿解析不了，靠下面的整份哈希核对；其余照旧必须能解析
+            if parse_pptx(tmp).status not in ("ok", "encrypted"):
                 return _fail(REBUILD_ERR_CORRUPT)
         elif mode == "dedup":
             _write_zip(ext_path(tmp), doc_id, m["names"], m["parts"])
@@ -2184,6 +2173,81 @@ def _tree_size_bytes(root: Path) -> int:
             except OSError:
                 continue
     return total
+
+
+def unedited_versions(conn, *, before: float = float("inf")) -> list[dict]:
+    """从没改过的旧留底（初筛）：整份稿子只有这一版，原件看着没变过，或原件已经不在了。
+
+    旧版给硬盘上出现过的每份 PPT 都整份留底，这些稿子占了版本库的绝大部分，却没有任何
+    「历史」可言。原件还在又没变 → 留底是纯粹的重复（大小和时间只是初筛，删之前必须用
+    ``still_unedited`` 比过内容）；原件不在（``missing``）→ 留底是
+    最后一份，只有用户明确要求才动。原件变过的不算：那一版真的能救急。
+    """
+    bases = _branch_base_ids(conn)
+    result = []
+    for row in conn.execute(
+        """SELECT v.version_id, v.doc_id, v.ts, v.size, v.content_hash, d.path
+           FROM versions AS v JOIN managed_docs AS d ON d.doc_id=v.doc_id
+           WHERE COALESCE(v.health,'ok')='ok'
+             AND NOT EXISTS(SELECT 1 FROM doc_branches AS b WHERE b.doc_id=v.doc_id)
+           GROUP BY v.doc_id HAVING COUNT(*)=1 AND (
+             SELECT COUNT(*) FROM versions AS a WHERE a.doc_id=v.doc_id)=1"""
+    ).fetchall():
+        if float(row["ts"] or 0) >= before or str(row["version_id"]) in bases:
+            continue
+        try:
+            info = os.stat(ext_path(str(row["path"])))
+        except FileNotFoundError:
+            if not os.path.isdir(ext_path(os.path.splitdrive(str(row["path"]))[0] + os.sep)):
+                continue   # 盘没挂上，说不清原件在不在
+            missing, mtime_ns = True, 0
+        except OSError:
+            continue
+        else:
+            missing, mtime_ns = False, info.st_mtime_ns
+            if info.st_size != int(row["size"] or 0) or info.st_mtime > float(row["ts"] or 0) + 2.0:
+                continue
+        result.append({"version_id": str(row["version_id"]), "doc_id": str(row["doc_id"]),
+                       "size": int(row["size"] or 0), "missing": missing, "mtime_ns": mtime_ns,
+                       "path": str(row["path"]), "content_hash": str(row["content_hash"] or "")})
+    return result
+
+
+def same_content(row: dict) -> bool:
+    """原件此刻的内容与这份留底逐部件一致（整份读一遍，不持锁时调用）。"""
+    return bool(row["content_hash"]) and file_hash(row["path"]) == row["content_hash"]
+
+
+def _unchanged_since_probe(row: dict) -> bool:
+    try:
+        info = os.stat(ext_path(row["path"]))
+    except FileNotFoundError:
+        return bool(row["missing"])
+    except OSError:
+        return False
+    return not row["missing"] and (info.st_size, info.st_mtime_ns) == (row["size"], row["mtime_ns"])
+
+
+def drop_unedited_docs(conn, rows: list[dict]) -> dict:
+    """删掉已核对过内容的 ``rows``，再回收对象。调用方持有库锁；删前逐份复核没有变化。"""
+    result = {"docs": 0, "gc": None, "aborted": False}
+    # 与容量回收同一道闸：先确认库结构没问题，再做第一笔删除
+    preflight = collect_garbage(conn, dry_run=True)
+    if preflight.get("aborted") or int(preflight.get("errors", 0) or 0):
+        return result | {"aborted": True, "gc": preflight}
+    alone = {row["version_id"] for row in unedited_versions(conn)}
+    doomed = [row["doc_id"] for row in rows
+              if row["version_id"] in alone and _unchanged_since_probe(row)]
+    if not doomed:
+        return result
+    for doc_id in doomed:
+        store.delete_doc(conn, doc_id)
+    conn.commit()   # 先提交再删文件：中途断电最多留下无主文件，不会留下找不到文件的版本
+    for doc_id in doomed:
+        shutil.rmtree(vault_dir() / doc_id, ignore_errors=True)
+    result["docs"] = len(doomed)
+    result["gc"] = collect_garbage(conn, dry_run=False)
+    return result
 
 
 def survivor_version_ids(conn, keep_per_active_doc: int = _SIZE_BUDGET_KEEP_PER_ACTIVE_DOC):

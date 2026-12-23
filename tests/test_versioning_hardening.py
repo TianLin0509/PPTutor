@@ -402,44 +402,7 @@ def test_cross_volume_legacy_object_migration_streams_in_bounded_memory(
     assert digest.hexdigest() == object_hash
 
 
-def test_reconcile_restart_does_not_revive_timed_out_old_thread(tmp_path, monkeypatch):
-    """stop/start 不能清掉旧线程的 stop Event，留下两个永久对账循环。"""
-    mgr = VersionManager(index_roots=[str(tmp_path)])
-    mgr._reconcile_interval_sec = 60.0
-    first_entered = __import__("threading").Event()
-    release_first = __import__("threading").Event()
-    calls: list[int] = []
-
-    def reconcile(*_args, **_kwargs):
-        ident = __import__("threading").get_ident()
-        calls.append(ident)
-        if not first_entered.is_set():
-            first_entered.set()
-            assert release_first.wait(5)
-        return {"checked": 0}
-
-    monkeypatch.setattr(mgr, "reconcile_known_docs", reconcile)
-    mgr._start_reconcile_loop()
-    assert first_entered.wait(2)
-    old_thread = mgr._reconcile_thread
-    assert old_thread is not None
-    monkeypatch.setattr(old_thread, "join", lambda timeout=None: None)
-
-    mgr._start_reconcile_loop()
-    deadline = __import__("time").time() + 2
-    while len(set(calls)) < 2 and __import__("time").time() < deadline:
-        __import__("time").sleep(0.01)
-    assert len(set(calls)) == 2
-
-    release_first.set()
-    deadline = __import__("time").time() + 2
-    while old_thread.is_alive() and __import__("time").time() < deadline:
-        __import__("time").sleep(0.01)
-    assert not old_thread.is_alive()
-    mgr.stop()
-
-
-def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatch):
+def test_manual_cleanup_waits_for_inflight_snapshot_commit(tmp_path, monkeypatch):
     """手动 GC 不能在“对象已写、DB 未提交”窗口把新对象当孤儿删除。"""
     ghost = _deck(tmp_path, name="gone.pptx", blob_kb=0)
     live = _deck(tmp_path, name="live.pptx", blob_kb=0)
@@ -469,7 +432,7 @@ def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatc
     )
     cleanup_result: list[dict] = []
     cleanup_thread = threading.Thread(
-        target=lambda: (cleanup_result.append(mgr.reap_ghost_docs_now()), cleanup_done.set())
+        target=lambda: (cleanup_result.append(mgr.cleanup_unedited(include_missing=True)), cleanup_done.set())
     )
     snapshot_thread.start()
     assert objects_written.wait(3)
@@ -482,7 +445,7 @@ def test_manual_ghost_gc_waits_for_inflight_snapshot_commit(tmp_path, monkeypatc
     cleanup_thread.join(5)
     assert not snapshot_thread.is_alive() and not cleanup_thread.is_alive()
     assert snapshot_result and snapshot_result[0]
-    assert cleanup_result and cleanup_result[0]["ghost_docs"] == 1
+    assert cleanup_result and cleanup_result[0]["docs"] == 1
     assert mgr.audit_repository(deep=True)["ok"] is True
     mgr.stop()
 

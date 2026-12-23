@@ -154,51 +154,10 @@ def _connect_tray_quit(app, win, tray, action) -> None:
     app.aboutToQuit.connect(tray.hide)
 
 
-def _open_version_window(owner, version_mgr, *, window_cls=None):
-    windows = getattr(owner, "_version_windows", None)
-    if windows is None:
-        windows = []
-        owner._version_windows = windows
-
-    for window in list(windows):
-        try:
-            if not _qt_is_valid(window) or getattr(window, "_closing", False) or not window.isVisible():
-                windows.remove(window)
-                continue
-            window.raise_()
-            window.activateWindow()
-            return window
-        except RuntimeError:
-            if window in windows:
-                windows.remove(window)
-
-    if window_cls is None:
-        prompt = getattr(owner, '_prompt_version_storage', None)
-        if callable(prompt):
-            prompt()
-        from .ui.version_window import VersionWindow
-        window_cls = VersionWindow
-    window = window_cls(version_mgr)
-    try:
-        window._closing_owner = owner
-    except Exception:  # noqa: BLE001
-        pass
-    bg_tasks = getattr(owner, "_bg_tasks", None)
-    if isinstance(bg_tasks, list):
-        try:
-            window._parent_bg_tasks = bg_tasks
-        except Exception:  # noqa: BLE001
-            pass
-    windows.append(window)
-    try:
-        window.destroyed.connect(
-            lambda _=None, w=window: windows.remove(w) if w in windows else None)
-    except AttributeError:
-        pass
-    window.show()
-    window.raise_()
-    window.activateWindow()
-    return window
+def _open_history_page(win) -> None:
+    """托盘「历史版本」：唤起主窗口并切到历史页。"""
+    _force_foreground(win)
+    win._open_version_window_for()
 
 
 def _open_imgtext_window(owner, *, window_cls=None):
@@ -372,6 +331,7 @@ class _FeatureRuntime:
                 on_name_deleted=self._on_name_deleted,
                 known_rows=self._known_rows,
                 on_gap=self._on_journal_gap,
+                on_opened=self._on_ppt_opened,
             )
             watcher.start()
         except Exception as exc:  # noqa: BLE001 optional live freshness must not crash app
@@ -419,12 +379,16 @@ class _FeatureRuntime:
         if callable(emit):
             emit(message)
 
+    def _on_ppt_opened(self, path: str) -> None:
+        if self.version_enabled and not self._stop_requested.is_set():
+            self._manager.document_opened(path)
+
     def _on_ppt_saved(self, path: str) -> None:
         if not self.version_enabled:
             self._bridge.emit_content_changed(path)
             return
         try:
-            version_id = self._manager.snapshot_now(path)
+            version_id = self._manager.document_saved(path)
         except VaultCapacityError as exc:
             message = str(exc)
             if message != self._capacity_notice:
@@ -1033,11 +997,9 @@ def main() -> int:
     act_show = QAction("显示主窗口", app)
     act_show.triggered.connect(lambda: _toggle_window(win))
 
-    win._version_windows = []  # 防 GC 已打开的版本窗口
-
     def _open_version_mgr() -> None:
         if feature_runtime.version_enabled:
-            _open_version_window(win, version_mgr)
+            _open_history_page(win)
 
     def _open_settings() -> None:
         _open_settings_dialog(win, version_mgr)
@@ -1045,7 +1007,7 @@ def main() -> int:
     def _open_imgtext() -> None:
         _open_imgtext_window(win)
 
-    act_versions = QAction("版本管理…", app)
+    act_versions = QAction("历史版本…", app)
     act_versions.triggered.connect(_open_version_mgr)
     act_versions.setEnabled(feature_runtime.version_enabled)
     act_imgtext = QAction("图片转可编辑文字…", app)
@@ -1073,9 +1035,6 @@ def main() -> int:
         if key == "version_management":
             feature_runtime.set_version_enabled(enabled)
             act_versions.setEnabled(enabled)
-            win._open_version_cb = (
-                (lambda: _open_version_window(win, version_mgr)) if enabled else None
-            )
             return
         if key == "document_search":
             feature_runtime.set_document_enabled(enabled)
@@ -1130,10 +1089,6 @@ def main() -> int:
 
     # 全局热键（可在设置里改；当前值持久化在 config.ui.json，默认 GLOBAL_HOTKEY）
     win._open_settings_cb = _open_settings          # 状态栏热键标签点击 → 打开设置
-    win._open_version_cb = (
-        (lambda: _open_version_window(win, version_mgr))
-        if feature_runtime.version_enabled else None
-    )  # 搜索结果 → 版本历史（D3/D6）
     win._apply_hotkey = lambda spec: _apply_global_hotkey(app, win, spec)  # 设置页热重绑
     _apply_global_hotkey(app, win, get_hotkey())
     from .ui.screenshot_shortcuts import install_screenshot_shortcuts

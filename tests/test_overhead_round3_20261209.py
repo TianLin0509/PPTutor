@@ -55,7 +55,7 @@ def test_storage_limit_skips_db_hygiene_when_under_limit(tmp_path, monkeypatch):
         mgr.snapshot_now(str(deck), notify=False)
         calls.clear()
         state = mgr.apply_storage_limit()
-        assert calls == [] and not state["blocked"]
+        assert calls == [] and not state["over_limit"]
     finally:
         mgr.stop()
 

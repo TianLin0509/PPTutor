@@ -4,7 +4,6 @@ import threading
 import time
 import sys
 from types import SimpleNamespace
-from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
@@ -39,12 +38,6 @@ def test_advanced_features_default_off_and_basic_exts(monkeypatch, tmp_path):
 
 def test_settings_feature_toggles_persist_and_notify(monkeypatch, qtbot, tmp_path):
     monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "cfg"))
-    from PySide6.QtWidgets import QDialog
-    from pptx_finder.ui import vault_storage_dialog
-    class AcceptedStorageChoice:
-        def __init__(self, *_args): pass
-        def exec(self): return QDialog.Accepted
-    monkeypatch.setattr(vault_storage_dialog, 'VaultStorageDialog', AcceptedStorageChoice)
     manager = VersionManager()
     calls = []
     dlg = SettingsDialog(
@@ -65,7 +58,7 @@ def test_settings_feature_toggles_persist_and_notify(monkeypatch, qtbot, tmp_pat
     assert config.get_version_management_enabled() is True
     assert config.get_document_search_enabled() is True
     assert config.get_smart_grouping_enabled() is True
-    assert dlg.retention.isEnabled()
+    assert dlg.vault_max.isEnabled()      # 点了就开，不再先弹容量与位置的选择
     manager.stop()
 
 
@@ -87,7 +80,6 @@ def test_settings_runtime_rollback_updates_checkbox_without_retriggering_toggle(
     dlg.apply_runtime_feature_state("version_management", False)
 
     assert not dlg.version_feature.isChecked()
-    assert not dlg.retention.isEnabled()
     assert calls == []
     dlg.close()
     qtbot.waitUntil(
@@ -450,12 +442,11 @@ def test_version_manager_can_start_without_own_watcher(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(mgr, "scan_deleted", lambda: calls.append("scan"))
     monkeypatch.setattr(mgr, "_start_watcher", lambda: calls.append("watch"))
-    monkeypatch.setattr(mgr, "_start_reconcile_loop", lambda: calls.append("reconcile"))
     monkeypatch.setattr(mgr, "_start_vault_maintenance", lambda: calls.append("maintenance"))
 
     mgr.start(watch=False)
 
-    assert calls == ["scan", "reconcile", "maintenance"]
+    assert calls == ["maintenance"]
     mgr.stop()
 
 
@@ -515,7 +506,7 @@ def test_feature_runtime_keeps_live_indexing_but_does_not_start_versions_by_defa
         def stop(self):
             self.stops += 1
 
-        def snapshot_now(self, path):
+        def document_saved(self, path):
             self.snapshots.append(path)
             return "v1"
 
@@ -616,7 +607,7 @@ def test_feature_runtime_snapshot_failure_reaches_watcher_retry(tmp_path):
     retries = []
 
     class _Manager:
-        def snapshot_now(self, _path):
+        def document_saved(self, _path):
             raise RuntimeError("file is still being replaced")
 
         def stop(self):

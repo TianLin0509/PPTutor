@@ -202,41 +202,18 @@ def list_docs(conn):
     return conn.execute("SELECT * FROM managed_docs ORDER BY updated_at DESC").fetchall()
 
 
-def list_active_docs_after(conn, cursor: str, limit: int):
-    """Return a deterministic round-robin batch ordered by doc_id."""
-    limit = max(1, int(limit))
-    rows = list(conn.execute(
-        """SELECT * FROM managed_docs
-           WHERE status='active' AND doc_id>?
-           ORDER BY doc_id LIMIT ?""",
-        (str(cursor or ""), limit),
-    ).fetchall())
-    if len(rows) < limit:
-        rows.extend(conn.execute(
-            """SELECT * FROM managed_docs
-               WHERE status='active' AND doc_id<=?
-               ORDER BY doc_id LIMIT ?""",
-            (str(cursor or ""), limit - len(rows)),
-        ).fetchall())
-    return rows
-
-
-def current_path_keys(conn) -> set[str]:
-    """Return current aliases that belong to actively managed documents.
-
-    Deleted-document aliases must stay eligible for offline recreation scans;
-    otherwise a file rebuilt at the same path while the app was closed is
-    mistaken for an already-covered active file forever.
-    """
-    return {
-        str(row["path_key"])
-        for row in conn.execute(
-            """SELECT p.path_key
-               FROM doc_paths AS p
-               JOIN managed_docs AS d ON d.doc_id=p.doc_id
-               WHERE p.status='current' AND d.status='active'"""
-        ).fetchall()
-    }
+def recent_history(conn, since: float, limit: int):
+    """有两个以上可恢复版本的稿子；``since`` 之后才留的单版本也算（刚开始编辑的稿子）。"""
+    return conn.execute(
+        """SELECT d.doc_id, d.path, d.status, COUNT(*) AS versions, MAX(v.ts) AS latest_ts,
+             EXISTS(SELECT 1 FROM doc_branches AS b WHERE b.doc_id=v.doc_id) AS branched
+           FROM versions AS v JOIN managed_docs AS d ON d.doc_id=v.doc_id
+           WHERE COALESCE(v.health,'ok')='ok'
+           GROUP BY v.doc_id
+           HAVING COUNT(*)>=2 OR MAX(v.ts)>=? OR branched
+           ORDER BY latest_ts DESC LIMIT ?""",
+        (float(since), int(limit)),
+    ).fetchall()
 
 
 def get_meta(conn, key: str, default: str = "") -> str:
@@ -397,17 +374,6 @@ def get_version(conn, version_id: str):
 def latest_version(conn, doc_id: str):
     return conn.execute(
         "SELECT * FROM versions WHERE doc_id=? ORDER BY ts DESC LIMIT 1", (doc_id,)
-    ).fetchone()
-
-
-def previous_version(conn, doc_id: str, ts: float, version_id: str):
-    return conn.execute(
-        """SELECT * FROM versions
-           WHERE doc_id=?
-             AND (ts < ? OR (ts = ? AND version_id < ?))
-           ORDER BY ts DESC, version_id DESC
-           LIMIT 1""",
-        (doc_id, ts, ts, version_id),
     ).fetchone()
 
 

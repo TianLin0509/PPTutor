@@ -14,6 +14,7 @@ from watchdog.observers.api import EventQueue
 from ..config import CONTENT_EXTS, PPTX_EXT, data_dir
 from ..path_policy import IndexPathPolicy, is_temporary_file
 from ..usn_journal import volume_root
+from .editing import document_of_lock, is_open_for_editing
 
 DEBOUNCE_SEC = 1.5
 SAVE_RETRY_DELAYS_SEC = (0.75, 2.0, 5.0)
@@ -21,6 +22,8 @@ log = logging.getLogger(__name__)
 
 DIRWATCH_QUEUE_LIMIT = 8192
 PENDING_SAVE_LIMIT = 8192
+#: 一次打开会连着产生几条占用标记事件，这段时间内只算一次
+OPENED_REPEAT_SEC = 10.0
 _GAP_WAKE = object()
 
 
@@ -156,8 +159,11 @@ class _Handler(FileSystemEventHandler):
         on_name_changed=None,
         on_gap=None,
         on_name_deleted=None,
+        on_opened=None,
     ):
         self._on_saved = on_saved
+        self._on_opened = on_opened
+        self._opened_at: dict[str, float] = {}
         self._on_moved = on_moved
         self._on_content_saved = on_content_saved
         self._on_removed = on_removed
@@ -184,12 +190,39 @@ class _Handler(FileSystemEventHandler):
 
     def _skip_path(self, path: str) -> bool:
         self._policy.refresh_vault()
+        document = document_of_lock(path) if self._on_opened is not None else ""
+        if document:
+            self._note_opened(document)
+            return True  # 占用标记本身从不进索引
         return self._policy.skip(path)
+
+    def _note_opened(self, document: str) -> None:
+        """Office / WPS 刚打开了一份稿子。备「打开时的样子」要拷文件，绝不占用事件线程。"""
+        if self._stopped or self._policy.skip(document) or not is_open_for_editing(document):
+            return
+        now = time.monotonic()
+        key = _norm_path(document)
+        with self._lock:
+            if now - self._opened_at.get(key, -OPENED_REPEAT_SEC) < OPENED_REPEAT_SEC:
+                return
+            if len(self._opened_at) >= 256:
+                self._opened_at.clear()
+            self._opened_at[key] = now
+        threading.Thread(target=self._run_opened, args=(document,),
+                         name="PptDoctor-DocumentOpened", daemon=True).start()
+
+    def _run_opened(self, document: str) -> None:
+        try:
+            self._on_opened(document)
+        except Exception:  # noqa: BLE001 备份原样是尽力而为，保存时仍会照常留版
+            log.warning("document-opened callback failed", exc_info=True)
 
     def skip_runtime_event(self, event) -> bool:
         """Emitter-side filtering is pure path work, with no stat or callbacks."""
         if self._policy.vault_changed():
             return False  # Let the consumer refresh its view before filtering again.
+        if self._on_opened is not None and document_of_lock(event.src_path):
+            return False  # 打开稿子的信号，很少见，交给消费侧判断
         return self._policy.skip(
             event.src_path, is_dir=event.is_directory, check_project=False,
         ) and (not event.dest_path or self._policy.skip(
@@ -482,11 +515,11 @@ class VaultWatcher:
 
     def __init__(self, roots, on_saved, on_moved=None, on_content_saved=None, on_removed=None,
                  allowed_exts=None, on_other_dir_changed=None, *, known_rows=None, on_gap=None,
-                 state_path=None, on_name_changed=None, on_name_deleted=None):
+                 state_path=None, on_name_changed=None, on_name_deleted=None, on_opened=None):
         self._obs = None
         handler = _Handler(on_saved, on_moved, roots, on_content_saved, on_removed,
                            allowed_exts, on_other_dir_changed, on_name_changed, on_gap,
-                           on_name_deleted)
+                           on_name_deleted, on_opened)
         self._handler = handler
         self._feed = None
         self._lock = threading.Lock()

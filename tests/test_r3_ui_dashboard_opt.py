@@ -13,12 +13,9 @@ import time
 import pytest
 
 import pptx_finder.ui.dashboard_view as dashboard_mod
-import pptx_finder.ui.version_window as version_window_mod
 from pptx_finder import db
 from pptx_finder.config import PPT_EXTS
 from pptx_finder.ui.dashboard_view import DashboardView
-from pptx_finder.ui.version_window import VersionWindow
-from test_version_window import FakeVersionManager
 
 
 class FakeWindow:
@@ -234,50 +231,3 @@ def test_recompute_matches_old_queries(qtbot, tmp_path, monkeypatch):
     conn.close()
 
 
-# ---------- 版本窗口：批量插入关重绘 ----------
-
-def test_version_list_fill_restores_updates_and_counts(qtbot, monkeypatch):
-    monkeypatch.setattr(version_window_mod.QTimer, "singleShot", lambda *_args: None)
-    win = VersionWindow(FakeVersionManager())
-    qtbot.addWidget(win)
-    win._cur_doc = ("doc1", "C:/deck-a.pptx", "active")
-    seen = []
-    orig = win.ver_list.setUpdatesEnabled
-
-    def spy(flag):
-        seen.append(bool(flag))
-        orig(flag)
-
-    monkeypatch.setattr(win.ver_list, "setUpdatesEnabled", spy)
-    versions = [{"version_id": f"v{i}", "ts": 1_700_000_000 - i * 60, "page_count": i}
-                for i in range(120)]
-    win._on_versions_loaded(win._versions_load_token, "doc1", versions)
-    assert win.ver_list.updatesEnabled() is True
-    assert win.ver_list.count() == 120
-    assert seen[:1] == [False] and seen[-1] is True
-    assert win.ver_list.currentRow() == 0
-
-    seen.clear()
-    hits = [{"doc_path": "C:/deck-a.pptx", "ts": 1_700_000_000, "page_no": i, "version_id": f"v{i}"}
-            for i in range(35)]
-    win._on_history_search_done(win._search_token, "旧内容", {"total": 35, "rows": hits})
-    assert win.ver_list.updatesEnabled() is True
-    assert win.ver_list.count() == 35
-    assert seen[:1] == [False] and seen[-1] is True
-    assert win.ver_list.currentRow() == 0
-    assert win.btn_restore.isEnabled()
-
-
-def test_version_list_fill_restores_updates_on_error(qtbot, monkeypatch):
-    monkeypatch.setattr(version_window_mod.QTimer, "singleShot", lambda *_args: None)
-    win = VersionWindow(FakeVersionManager())
-    qtbot.addWidget(win)
-    win._cur_doc = ("doc1", "C:/deck-a.pptx", "active")
-
-    def bad_item(*_a, **_k):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(win, "_make_version_item", bad_item)
-    with pytest.raises(RuntimeError):
-        win._on_versions_loaded(win._versions_load_token, "doc1", [{"version_id": "v1", "ts": 1}])
-    assert win.ver_list.updatesEnabled() is True

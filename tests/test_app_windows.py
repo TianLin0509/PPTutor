@@ -6,54 +6,6 @@ from pptx_finder import app as app_mod
 from pptx_finder import config
 
 
-def test_closed_version_window_not_kept_before_reopen(qtbot):
-    owner = QWidget()
-    qtbot.addWidget(owner)
-    owner._version_windows = []
-    created = []
-
-    class FakeVersionWindow(QWidget):
-        def __init__(self, _manager):
-            super().__init__()
-            self._closing = False
-            created.append(self)
-
-    manager = object()
-
-    app_mod._open_version_window(owner, manager, window_cls=FakeVersionWindow)
-
-    assert len(owner._version_windows) == 1
-    first = owner._version_windows[0]
-    qtbot.addWidget(first)
-
-    first.close()
-    qtbot.waitUntil(lambda: not first.isVisible(), timeout=1000)
-    app_mod._open_version_window(owner, manager, window_cls=FakeVersionWindow)
-
-    assert len(owner._version_windows) == 1
-    second = owner._version_windows[0]
-    qtbot.addWidget(second)
-    assert second is not first
-    assert second.isVisible()
-
-
-def test_open_version_window_hands_owner_bg_tasks_to_window(qtbot):
-    owner = QWidget()
-    qtbot.addWidget(owner)
-    owner._version_windows = []
-    owner._bg_tasks = []
-
-    class FakeVersionWindow(QWidget):
-        def __init__(self, _manager):
-            super().__init__()
-            self._closing = False
-
-    window = app_mod._open_version_window(owner, object(), window_cls=FakeVersionWindow)
-    qtbot.addWidget(window)
-
-    assert getattr(window, "_parent_bg_tasks", None) is owner._bg_tasks
-
-
 def test_settings_dialog_from_app_receives_rescan_callback(qtbot):
     owner = QWidget()
     qtbot.addWidget(owner)

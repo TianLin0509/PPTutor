@@ -92,5 +92,6 @@ class FileResult:
     # 查询放宽只负责补充召回。ranking.relevance_components 把所有 relaxed 结果
     # 硬压在任意严格结果之后，不能靠分数或文件名来源反超。
     relaxed: bool = False
-    relaxed_kind: str = ""       # alias | fuzzy
+    relaxed_kind: str = ""       # alias | fuzzy | split | pages | loose
     relaxed_query: str = ""      # 实际命中的扩展词，供 UI 解释“为什么会出现”
+    relaxed_missing: str = ""    # 「只找到其中几个词」时，没找到的是哪些

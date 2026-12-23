@@ -295,6 +295,139 @@ def presentation_open_state(path: str) -> bool | None:
                 pass
 
 
+def free_to_replace(path: str) -> bool:
+    """没有任何程序占着这个文件：Office / WPS 打开稿子期间都不放开句柄。
+
+    PowerPoint 冷启动后没登记到 ROT、或只有我们自己的预览实例在跑时，
+    ``presentation_open_state`` 只能回答「说不清」；这里直接问系统，不再把用户挡在门外。
+    """
+    if not os.path.exists(path):
+        return True
+    if os.name != "nt":
+        return True
+    try:
+        import win32con  # type: ignore
+        import win32file  # type: ignore
+
+        handle = win32file.CreateFile(
+            path, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
+            win32con.OPEN_EXISTING, 0, None)
+        handle.Close()
+        return True
+    except Exception:  # noqa: BLE001 打不开就当被占用
+        return False
+
+
+def document_in_use(path: str) -> bool:
+    """覆盖前的最后一问：PowerPoint 开着它，或 WPS 等别的程序占着它。"""
+    return bool(presentation_open_state(path)) or not free_to_replace(path)
+
+
+def open_document_paths() -> list[str]:
+    """用户此刻在 PowerPoint 里开着的稿子（只读查询，没开 PowerPoint 就是空）。"""
+    if os.name != "nt":
+        return []
+    pythoncom = None
+    initialized = False
+    paths: list[str] = []
+    try:
+        import pythoncom as _pythoncom  # type: ignore
+
+        pythoncom = _pythoncom
+        pythoncom.CoInitialize()
+        initialized = True
+        for window in _document_windows_via_accessibility(None):
+            full = str(window.Presentation.FullName)
+            if os.path.isfile(full) and full not in paths:
+                paths.append(full)
+    except Exception:  # noqa: BLE001 问不到就算了，保存时仍会照常留版
+        log.debug("open documents unavailable", exc_info=True)
+    finally:
+        window = None
+        if initialized and pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass
+    return paths
+
+
+def release_document(path: str, *, save: bool = False, timeout_sec: float = 8.0) -> dict:
+    """为「换成历史版本」关掉用户正开着的这一份，记下正看到第几页。
+
+    返回 ``state``：not_open 没开着 / closed 已关掉 / unsaved 有没保存的改动（什么都没动）/
+    busy 关不掉（WPS、放映中、有对话框、只读且改过）。只碰这一份稿子，绝不退出 PowerPoint。
+    """
+    result = {"state": "not_open", "page": 1}
+    if os.name != "nt" or not os.path.exists(path):
+        return result
+    target = _normalized_path(path)
+    pythoncom = None
+    initialized = False
+    pres = window = app = None
+    try:
+        import pythoncom as _pythoncom  # type: ignore
+        import win32com.client  # type: ignore
+
+        pythoncom = _pythoncom
+        pythoncom.CoInitialize()
+        initialized = True
+        for window in _document_windows_via_accessibility(target):
+            pres = window.Presentation
+            break
+        if pres is None:
+            try:
+                app = win32com.client.GetActiveObject("PowerPoint.Application")
+                presentations = app.Presentations
+                for index in range(1, int(presentations.Count) + 1):
+                    candidate = _com_item(presentations, index)
+                    if _normalized_path(getattr(candidate, "FullName", "")) == target:
+                        pres = candidate
+                        window = _com_item(pres.Windows, 1) if int(pres.Windows.Count) else None
+                        break
+            except Exception:  # noqa: BLE001 没有登记的 PowerPoint
+                log.debug("no registered PowerPoint to release", exc_info=True)
+        if pres is None:
+            result["state"] = "not_open" if free_to_replace(path) else "busy"
+            return result
+        try:
+            result["page"] = int(window.View.Slide.SlideIndex)
+        except Exception:  # noqa: BLE001 母版 / 浏览视图没有当前页
+            pass
+        if not bool(pres.Saved):
+            if bool(pres.ReadOnly):
+                result["state"] = "busy"
+                return result
+            if not save:
+                result["state"] = "unsaved"
+                return result
+            pres.Save()
+            if not bool(pres.Saved) or _normalized_path(pres.FullName) != target:
+                result["state"] = "busy"      # 插件或对话框把保存拦下了：不关，改动还在窗口里
+                return result
+        pres.Close()
+        pres = window = app = None
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while not free_to_replace(path):
+            if time.monotonic() >= deadline:
+                result["state"] = "busy"
+                return result
+            time.sleep(0.1)
+        result["state"] = "closed"
+        return result
+    except Exception as exc:  # noqa: BLE001 有对话框 / 正在放映时 COM 会拒绝
+        log.warning("cannot release open presentation: %s", exc)
+        result["state"] = "busy"
+        return result
+    finally:
+        pres = window = app = None
+        if initialized and pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _document_windows_via_accessibility(target: str | None):
     """逐个给出匹配 target 的 DocumentWindow（target=None 时给出全部）。"""
     for _frame, window in _document_windows_with_frame(target):

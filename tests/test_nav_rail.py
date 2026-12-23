@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QWidget
 from pptx_finder import db
 from pptx_finder.ui.health_window import HealthWindow
 from pptx_finder.ui.main_window import MainWindow
-from pptx_finder.ui.version_window import VersionWindow
+from pptx_finder.ui.history_view import HistoryPage
 
 
 class StubRender(QObject):
@@ -103,11 +103,9 @@ def test_version_and_health_pages_lazy_load(qtbot, tmp_path):
     assert win._version_page_win is None
     assert win._health_page_win is None
 
-    # 首次切到版本页才构造嵌入 VersionWindow，且文档加载跑完
+    # 首次切到历史页才构造
     win._switch_page("version")
-    assert isinstance(win._version_page_win, VersionWindow)
-    assert win._version_page_win._embedded is True
-    qtbot.waitUntil(lambda: "list_docs_details" in mgr.calls, timeout=4000)
+    assert isinstance(win._version_page_win, HistoryPage)
 
     # 首次切到健康页才构造嵌入 HealthWindow，且首次体检完成（内容就绪）
     win._switch_page("health")

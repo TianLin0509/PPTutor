@@ -92,15 +92,28 @@ def exercise(src: Path, sandbox: Path) -> dict:
             raise RuntimeError("冒烟稿两页预览意外相同")
         win._wheel_page(120)
         _wait(app, lambda: loaded(1), "回翻首页", 30)
-        panel = win.detail_panel
-        panel.tabs.setCurrentIndex(panel.version_tab_index())
-        _wait(app, lambda: bool(panel._version_nodes), "版本列表", 15)
-        rows = versions.list_versions(path)
-        restored = sandbox / "recovered.pptx"
-        if not rows or not versions.restore_to(path, rows[0]["version_id"], dest=str(restored)):
-            raise RuntimeError("恢复版本到副本失败 " + versions.last_restore_error())
-        if _parts(src) != _parts(restored):
-            raise RuntimeError("恢复文件的内容与初稿不符")
+        timeline = win.detail_panel.timeline
+        win.detail_panel.tabs.setCurrentIndex(win.detail_panel.version_tab_index())
+        _wait(app, lambda: bool(timeline.selected_id()), "历史版本列表", 15)
+        first = timeline.selected_id()
+        with zipfile.ZipFile(deck, "a") as package:      # 当作用户又改了一次并保存
+            package.writestr("docProps/smoke-edit.txt", "edited")
+        second = _parts(deck)
+        versions.snapshot_now(path, notify=False)
+        timeline.show_document(path)
+        _wait(app, lambda: timeline.selected_id() not in ("", first), "第二版出现", 15)
+        rows = [timeline.list.item(i) for i in range(timeline.list.count())]
+        timeline.list.setCurrentItem(
+            next(row for row in rows if (row.data(Qt.UserRole) or {}).get("vid") == first))
+        _wait(app, lambda: timeline._shown is not None and timeline._shown[0] == first, "历史预览", 60)
+        timeline.switch_btn.click()
+        _wait(app, lambda: not timeline._busy and "已换好" in timeline.notice.text(), "恢复成第一版", 40)
+        if _parts(src) != _parts(deck):
+            raise RuntimeError("恢复后的内容与初稿不符")
+        _wait(app, lambda: win._active_heavy_op is None, "恢复收尾", 10)
+        timeline.notice_btn.click()
+        _wait(app, lambda: win._active_heavy_op is None and "已换好" in timeline.notice.text()
+              and _parts(deck) == second, "撤销恢复", 40)
         return {"scenario": "workflow", "ok": True, "new_file_sec": found,
                 "pages": [1, 2, 1], "tray_resumed": True, "recovered": True}
     finally:

@@ -163,23 +163,6 @@ def test_parse_error_preserves_last_known_good_search_content(tmp_path):
     assert row["content_hash"] == "sha256:" + "1" * 64
 
 
-def test_version_reconcile_runs_immediately_before_first_interval(tmp_path):
-    mgr = VersionManager(store.connect(tmp_path / "versions.db"))
-    events: list[str] = []
-
-    class StopAfterFirstWait:
-        def wait(self, _seconds: float) -> bool:
-            events.append("wait")
-            return True
-
-    mgr._reconcile_stop = StopAfterFirstWait()
-    mgr.reconcile_known_docs = lambda: events.append("reconcile") or 0
-
-    mgr._reconcile_loop()
-
-    assert events == ["reconcile", "wait"]
-
-
 def test_global_object_pool_deduplicates_identical_parts_across_documents(tmp_path, monkeypatch):
     monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "appdata"))
     p1 = tmp_path / "first.pptx"

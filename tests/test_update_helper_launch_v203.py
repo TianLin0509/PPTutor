@@ -161,30 +161,3 @@ def test_settings_pages_never_need_horizontal_scrolling(qtbot, tmp_path, monkeyp
             inner = page.widget()
             assert inner.minimumSizeHint().width() <= page.viewport().width() + 1, \
                 f"「{dlg.tabs.tabText(i)}」页内容比可视区宽，会被截掉"
-
-
-def test_vault_storage_prompt_is_asked_once_across_restarts(tmp_path, monkeypatch):
-    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "d"))
-    from types import SimpleNamespace
-    from PySide6.QtWidgets import QDialog
-    import pptx_finder.ui.vault_storage_dialog as module
-    from pptx_finder import config
-    from pptx_finder.ui.main_window import MainWindow
-    opened = []
-
-    class Dialog:
-        def __init__(self, manager, parent):
-            opened.append(1)
-
-        def exec(self):
-            return QDialog.Rejected       # 用户点「暂不调整」
-
-    class Mgr:
-        def configure_storage(self, *a, **k):
-            pass
-
-    monkeypatch.setattr(module, "VaultStorageDialog", Dialog)
-    MainWindow._prompt_version_storage(SimpleNamespace(_version_mgr=Mgr()))
-    MainWindow._prompt_version_storage(SimpleNamespace(_version_mgr=Mgr()))   # 模拟重启后的新窗口
-    assert opened == [1]
-    assert not config.get_vault_storage_confirmed()

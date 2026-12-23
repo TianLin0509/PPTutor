@@ -7,11 +7,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QWidget
 
-import pptx_finder.ui.version_window as vw
 from pptx_finder.ui import owner_actions
 
 
@@ -71,113 +70,6 @@ def test_owner_actions_prefer_main_window_and_fall_back_to_background(qtbot, mon
     qtbot.addWidget(lonely)
     owner_actions.open_folder(lonely, "C:/b.pptx")
     qtbot.waitUntil(lambda: calls == ["C:/b.pptx"], timeout=2000)
-
-
-# ---------------------------------------------------------------- 版本页
-class _Mgr:
-    def __init__(self, docs):
-        self.docs = docs
-        self.previews = []
-
-    def list_docs_details(self):
-        return list(self.docs)
-
-    def list_docs(self):
-        return list(self.docs)
-
-    def list_versions_by_doc_details(self, doc_id, limit=None):
-        return [{"version_id": f"{doc_id}-v1", "ts": 1_700_000_000, "page_count": 3}]
-
-    def list_versions_by_doc(self, doc_id):
-        return self.list_versions_by_doc_details(doc_id)
-
-    def ensure_version_preview(self, vid):
-        self.previews.append(vid)
-        return None
-
-
-def _version_window(qtbot, docs):
-    owner = FakeOwner()
-    qtbot.addWidget(owner)
-    owner.resize(900, 600)
-    win = vw.VersionWindow(_Mgr(docs), owner, embedded=True)
-    qtbot.addWidget(win)
-    win.resize(900, 600)
-    owner.show()
-    qtbot.waitExposed(owner)
-    # 先出现的是「正在加载版本文档…」占位行；等真正的文档行铺上来
-    qtbot.waitUntil(lambda: win._docs_inflight_token is None and win.doc_list.count() >= 1
-                    and win.doc_list.item(0).data(Qt.UserRole) is not None, timeout=4000)
-    return owner, win
-
-
-DOCS = [{"doc_id": "d1", "path": "C:/work/季度汇报.pptx", "status": "active"},
-        {"doc_id": "d2", "path": "C:/work/旧稿.pptx", "status": "deleted"}]
-
-
-def test_version_doc_list_double_click_opens_and_context_menu(qtbot, monkeypatch):
-    owner, win = _version_window(qtbot, DOCS)
-    item = win.doc_list.item(0)
-    rect = win.doc_list.visualItemRect(item)
-    _real_double_click(qtbot, win.doc_list.viewport(), rect.center())
-    assert owner.opened == ["C:/work/季度汇报.pptx"]
-
-    _no_menu_exec(monkeypatch)
-    win._doc_context_menu(rect.center())
-    menu = win._last_menu
-    _action(menu, "在搜索页预览").trigger()
-    _action(menu, "打开所在文件夹").trigger()
-    assert owner.previews == ["C:/work/季度汇报.pptx"]
-    assert owner.folders == ["C:/work/季度汇报.pptx"]
-
-    # 已删除的文档：双击不去打开一个不存在的文件，而是提示可以找回
-    deleted = win.doc_list.item(1)
-    win._on_doc_double_clicked(deleted)
-    assert owner.opened == ["C:/work/季度汇报.pptx"]
-    assert any("找回" in t for t in owner.toasts)
-
-
-def test_version_timeline_double_click_previews_and_menu(qtbot, monkeypatch):
-    _owner, win = _version_window(qtbot, DOCS)
-    win.doc_list.setCurrentRow(0)
-    qtbot.waitUntil(lambda: win.ver_list.count() >= 1 and bool(win.ver_list.item(0).data(Qt.UserRole)),
-                    timeout=4000)
-    called = []
-    monkeypatch.setattr(win, "_preview_selected_version", lambda: called.append("preview"))
-    item = win.ver_list.item(0)
-    _real_double_click(qtbot, win.ver_list.viewport(), win.ver_list.visualItemRect(item).center())
-    assert called == ["preview"]
-    _no_menu_exec(monkeypatch)
-    win._version_context_menu(win.ver_list.visualItemRect(item).center())
-    texts = [a.text() for a in win._last_menu.actions()]
-    assert "生成预览" in texts and any(t.startswith("恢复此版本") for t in texts)
-
-
-def test_version_focus_doc_clears_filter_and_reports_missing(qtbot):
-    owner, win = _version_window(qtbot, DOCS)
-    win.doc_filter.setText("不存在的词")
-    win._apply_doc_filter()
-    assert win.right_title.text() == "没有匹配的文档"
-    assert not win.btn_clear_filter.isHidden()
-
-    win.focus_doc("C:/work/季度汇报.pptx")
-    qtbot.waitUntil(lambda: win._cur_doc is not None and win._cur_doc[1] == "C:/work/季度汇报.pptx",
-                    timeout=4000)
-    assert win.doc_filter.text() == ""
-
-    win.focus_doc("C:/work/从没留过版.pptx")
-    qtbot.waitUntil(lambda: any("还没有历史版本" in t for t in owner.toasts), timeout=4000)
-    assert "还没有历史版本" in win.right_title.text()
-
-
-def test_version_clear_filter_button_restores_list(qtbot):
-    _owner, win = _version_window(qtbot, DOCS)
-    win.doc_filter.setText("zzz")
-    win._apply_doc_filter()
-    qtbot.mouseClick(win.btn_clear_filter, Qt.LeftButton)
-    assert win.doc_filter.text() == ""
-    assert win.doc_list.count() == 2
-    assert win.btn_clear_filter.isHidden()
 
 
 # ---------------------------------------------------------------- 截图：保存原图可覆盖
@@ -363,27 +255,20 @@ def _file_result(path="C:/work/a.pptx"):
                       page_count=3, status="ok", score=1, name_hit=False)
 
 
-def test_detail_path_buttons_and_clickable_thumbnail(qtbot):
+def test_detail_path_buttons(qtbot):
     from pptx_finder.ui import theme
     from pptx_finder.ui.detail_panel import DetailPanel
     dp = DetailPanel(theme.tok("atelier"))
     qtbot.addWidget(dp)
-    copied, folders, previews = [], [], []
+    copied, folders = [], []
     dp.copy_path_requested.connect(copied.append)
     dp.open_folder_requested.connect(folders.append)
-    dp.preview_requested.connect(previews.append)
-    versions = [{"version_id": "v2", "ts": 1_700_000_100, "page_count": 3},
-                {"version_id": "v1", "ts": 1_700_000_000, "page_count": 3}]
-    dp.update_for(_file_result(), versions=versions)
+    dp.update_for(_file_result(), 2)
     assert not dp._path_ops.isHidden()
     dp._copy_path_btn.click()
     dp._open_folder_btn.click()
     assert copied == ["C:/work/a.pptx"] and folders == ["C:/work/a.pptx"]
-    thumb = dp._version_preview_labels["v1"]
-    qtbot.mouseClick(thumb, Qt.LeftButton)
-    assert previews == ["v1"]
-    restore_btns = [b for b in dp.findChildren(type(dp._copy_path_btn)) if b.text() == "恢复"]
-    assert restore_btns and all(b.objectName() == "verBtn" for b in restore_btns)
+    assert dp.tabs.tabText(dp.version_tab_index()) == "历史 2"
     dp.clear_selection()
     assert dp._path_ops.isHidden()
 
@@ -410,30 +295,3 @@ def test_slim_window_offers_output_folder_after_success(qtbot, tmp_path, monkeyp
     monkeypatch.setattr(owner_actions, "open_folder", lambda w, p: opened.append(p))
     win._open_out_btn.click()
     assert opened == [str(out)]
-
-
-def test_version_export_offers_folder_button(qtbot, monkeypatch, tmp_path):
-    _owner, win = _version_window(qtbot, DOCS)
-    monkeypatch.setattr(vw.QMessageBox, "information", lambda *a, **k: None)
-    assert win.btn_open_export.isHidden()
-    dest = str(tmp_path / "导出.pptx")
-    tasks = []
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.done = SimpleNamespace(connect=lambda cb: tasks.append(cb))
-            self.finished = SimpleNamespace(connect=lambda cb: None)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(vw, "BackgroundTask", FakeTask)
-    win._run_file_op("version-export", lambda: True, "导出", "正在导出…", "已导出", "导出失败",
-                     ok_folder=dest)
-    tasks[-1](True)
-    assert not win.btn_open_export.isHidden()
-    opened = []
-    monkeypatch.setattr(owner_actions, "open_folder", lambda w, p: opened.append(p))
-    win.btn_open_export.click()
-    assert opened == [dest]
