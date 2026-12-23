@@ -2027,6 +2027,7 @@ def reap_ghost_docs(
     min_missing_sec: float = 0.0,
     fixed_roots: list[str] | None = None,
     ghosts=None,
+    doc_dirs: list[str] | None = None,
 ) -> dict:
     """清理幽灵文档：删除其版本、磁盘目录与 DB 记录，再做对象级 GC（collect_garbage）。
 
@@ -2036,6 +2037,8 @@ def reap_ghost_docs(
     ghosts 可传入已探测好的候选（省掉重复的上千次 os.path.exists，见
     mark_ghost_docs_seen 的说明）。此时仍会在真正删除前逐个复核「所有登记路径
     确实都不存在」——探测与删除之间文件可能被恢复，宁可白探一次也不能误删。
+
+    给了 ``doc_dirs`` 就只删记录，目录登记进去，由调用方随后分批删（见 GarbageSweep）。
     """
     if ghosts is None:
         ghosts = list_ghost_docs(
@@ -2070,6 +2073,9 @@ def reap_ghost_docs(
     # touching artifacts: a crash can then leave only harmless orphans for GC,
     # never live rows whose manifests have already disappeared.
     conn.commit()
+    if doc_dirs is not None:
+        doc_dirs.extend(doc_id for doc_id, _doc_dir in doomed)
+        return result
     for _doc_id, d in doomed:
         if d.is_dir():
             shutil.rmtree(d, ignore_errors=True)

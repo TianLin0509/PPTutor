@@ -568,7 +568,7 @@ def test_vault_maintenance_throttles_heavy_migration_and_gc(monkeypatch):
     monkeypatch.setattr(
         vault,
         "collect_garbage",
-        lambda _conn, dry_run=True: calls.append("gc") or {
+        lambda _conn, dry_run=True, **_k: calls.append("gc") or {
             "aborted": False,
             "errors": 0,
         },
