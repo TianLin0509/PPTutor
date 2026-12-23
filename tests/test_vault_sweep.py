@@ -271,3 +271,17 @@ def test_limit_change_waits_for_other_maintenance(manager):
         assert not done.wait(0.5)
     assert done.wait(10)
     worker.join()
+
+
+def test_weekly_cleanup_cut_short_by_exit_is_done_again_next_time(manager, tmp_path):
+    """清到一半退出程序：不能记成「这周做过了」，否则剩下的要多占一周地方。"""
+    manager.snapshot_now(deck(tmp_path / "稿.pptx", "甲"))
+    orphan = vault._global_objects_dir() / ("b" * 16)
+    orphan.write_bytes(b"x")
+    manager._vault_maintenance_stop.set()
+    manager.run_vault_maintenance()
+    key = "vault_heavy_maintenance_last_success"
+    assert orphan.is_file() and store.get_meta(manager._conn, key, "0") == "0"
+    manager._vault_maintenance_stop.clear()
+    manager.run_vault_maintenance()
+    assert not orphan.exists() and float(store.get_meta(manager._conn, key, "0")) > 0
