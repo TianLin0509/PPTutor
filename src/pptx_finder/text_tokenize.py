@@ -170,6 +170,20 @@ def exact_word_pattern(needle: str) -> re.Pattern[str]:
     return re.compile(left + re.escape(needle) + right)
 
 
+@lru_cache(maxsize=256)
+def short_word_pattern(needle: str) -> re.Pattern[str]:
+    """两个字符以内的英文词：同类字符相连才算词没断开。
+
+    AI 不命中 main、5G 不命中 15G；但「2026Q3」里的 Q3、「AI2.0」里的 AI 是完整的词。
+    """
+    def kind(ch: str) -> str:
+        return "0-9" if ch.isdigit() else "A-Za-z"
+
+    left = rf"(?<![{kind(needle[0])}])" if needle[:1] in _ASCII_ALNUM else ""
+    right = rf"(?![{kind(needle[-1])}])" if needle[-1:] in _ASCII_ALNUM else ""
+    return re.compile(left + re.escape(needle) + right)
+
+
 def has_word_edge(needle: str) -> bool:
     """针的首或尾是英文字母/数字 → 整词规则才有约束；否则退化为普通子串。"""
     return needle[:1] in _ASCII_ALNUM or needle[-1:] in _ASCII_ALNUM

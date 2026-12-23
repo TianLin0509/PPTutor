@@ -3063,6 +3063,8 @@ class MainWindow(QMainWindow):
         if key == "material":
             self._ensure_material_page()
         stack.setCurrentWidget(page)
+        if getattr(self, "_detail_timeline_showing", False) != (key == "search"):
+            self._sync_detail_timeline()
         self._sync_title_for_page(key)
         for k, btn in getattr(self, "_rail_page_btns", {}).items():
             btn.setChecked(k == key)
@@ -3594,6 +3596,7 @@ class MainWindow(QMainWindow):
         self._tray_standby = True
         self._standby_entered_at = time.monotonic()
         self._standby_stats["entered"] += 1
+        self._sync_detail_timeline()     # 隐藏期间存盘不该再生成历史预览
         # 隐藏期间不再自动拉起 PowerPoint。只取消队列和界面回包，不中断正在执行的 COM。
         if self._auto_preview_timer.isActive() or self._inflight_preview_key is not None:
             self._cancel_auto_preview()
@@ -3634,6 +3637,7 @@ class MainWindow(QMainWindow):
         if not self._tray_standby:
             return
         self._tray_standby = False
+        self._sync_detail_timeline()
         # 托盘唤起也让变更流水账马上追平一轮（以前只有热键 / Ctrl+L 才追）：
         # 待机期间流水账可以放慢读，唤起这一刻把刚存的文件立刻收进来。
         self._wake_change_feed()
@@ -6181,7 +6185,9 @@ class MainWindow(QMainWindow):
     def _sync_detail_timeline(self) -> None:
         """「历史」Tab 只有摊开着才取数和生成预览；切走就放手。"""
         timeline = self.detail_panel.timeline
-        showing = self.detail_panel.tabs.currentIndex() == self.detail_panel.version_tab_index()
+        showing = (self.detail_panel.tabs.currentIndex() == self.detail_panel.version_tab_index()
+                   and self._current_page_key() == "search"
+                   and not getattr(self, "_tray_standby", False))
         was_showing, self._detail_timeline_showing = getattr(self, "_detail_timeline_showing", False), showing
         timeline.set_active(showing)
         if showing and self._version_mgr is not None and self._cur is not None:
@@ -6463,9 +6469,16 @@ class MainWindow(QMainWindow):
             else:
                 timeline.show_notice(self._version_failure_text(reason))
 
-        if not self._run_bg(
-                lambda: mgr.switch_to(path, version_id, save_open=save_open, allow_unbacked=allow_unbacked),
-                _after, "restore"):
+        def _work():
+            # 先放掉预览用的隐藏 PowerPoint，否则换完重新打开时会开到那个看不见的里面去
+            mgr.release_previews()
+            try:
+                self._release_preview_session_before_open(path)
+            except renderer_mod.PowerPointHandoffBusy:
+                _log.info("preview session still exiting before switch")
+            return mgr.switch_to(path, version_id, save_open=save_open, allow_unbacked=allow_unbacked)
+
+        if not self._run_bg(_work, _after, "restore"):
             self._end_version_op(timeline, "")
 
     def _begin_version_op(self, timeline, text: str) -> None:
@@ -6497,7 +6510,11 @@ class MainWindow(QMainWindow):
 
         def _work():
             copy = mgr.open_copy(path, version_id)
-            return bool(copy) and actions.open_at_page(copy, page)[0]
+            if not copy:
+                return False
+            mgr.release_previews()
+            opened = self._open_at_page_after_preview_release(copy, page)
+            return isinstance(opened, tuple) and bool(opened[0])
 
         def _after(ok):
             self._end_version_op(timeline, "")

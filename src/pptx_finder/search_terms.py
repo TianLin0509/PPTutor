@@ -25,14 +25,19 @@ FILLER_WORDS = frozenset({
     "关于", "有关", "相关", "那个", "这个", "那份", "这份", "一份", "一下", "最新", "最新版",
 })
 
-#: 数字之间的连字符属于这个数（「3-7」「2026-12」），拆开会把「7-3」也当成命中。
-_RUN_RE = re.compile(rf"[0-9a-z]+(?:(?:[._+]|(?<=[0-9])-(?=[0-9]))[0-9a-z]+)*|[{CJK_RANGES}]+|[^\W_]+", re.IGNORECASE)
+#: 英文数字之间的连字符、结尾的加号都是词的一部分（「5G-A」「3-7」「C++」）：拆开来找，
+#: 会把所有带 5G 又带 a 的名字、「7-3」都当成命中。
+_RUN_RE = re.compile(rf"[0-9a-z]+(?:[._+-][0-9a-z]+)*\+*|[{CJK_RANGES}]+|[^\W_]+", re.IGNORECASE)
 _CJK_RE = re.compile(rf"[{CJK_RANGES}]")
 #: 中文长串里几乎不可能是词内成分的虚字，直接当分隔。
 _HARD_SPLIT_RE = re.compile(r"[的和与及]")
 
+#: 结果太少时再把「wi-fi」拆成 wi + fi；两边都是数字的（日期、编号）始终不拆。
+_HYPHEN_RE = re.compile(r"(?<![0-9])-|-(?![0-9])")
+
 MAX_UNITS = 8
 _MAX_PIECE = 4
+_RARE_PIECE_HITS = 5
 _MAX_SEGMENT_RUN = 16
 
 
@@ -122,7 +127,11 @@ def segment_cjk(run: str, count: Callable[[str], int], *, total: int) -> list[st
                 cost = single_cost
             else:
                 hits = count(run[end - size:end])
-                cost = (math.log(hits) if hits else -1.5) - log_total
+                # 三字以上的片段只出现过几次，多半是两个词碰巧挨着（《【高级灰】文献汇报》
+                # 里的「高级灰文」）。这种按长度加价，否则它会因为段数少反而赢过真词；
+                # 真是个词也不怕拆，拆开照样要求都找到
+                known = hits > (_RARE_PIECE_HITS if size > 2 else 0)
+                cost = math.log(hits) - log_total if known else (-1.5 - log_total) * size / 2
             if prev + cost > best[end][0]:
                 best[end] = (prev + cost, size)
     pieces: list[str] = []
@@ -149,6 +158,9 @@ def segmented_units(units: list[Unit], count: Callable[[str], int], *, total: in
             for chunk in _HARD_SPLIT_RE.split(unit.norm):
                 if chunk:
                     pieces.extend(segment_cjk(chunk, count, total=total))
+            changed = changed or pieces != [unit.norm]
+        elif unit.is_ascii and "-" in unit.norm:
+            pieces = [p for p in _HYPHEN_RE.split(unit.norm) if p]
             changed = changed or pieces != [unit.norm]
         for piece in pieces:
             if piece in seen:

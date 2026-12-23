@@ -41,7 +41,9 @@ def exercise(src: Path, sandbox: Path, *, idle_seconds: float = 15.0) -> dict:
             raise RuntimeError(what)
 
     pythoncom.CoInitialize()
-    running_before = set(_powerpoint_process_ids() or ())
+    pids = _powerpoint_process_ids()
+    need(pids is not None, "cannot list PowerPoint processes")
+    running_before = set(pids)
     folder = Path(os.path.realpath(sandbox)) / "history"
     folder.mkdir()
     deck, viewed, received = (folder / name for name in ("edit.pptx", "view.pptx", "received.pptx"))

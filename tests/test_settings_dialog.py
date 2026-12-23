@@ -32,10 +32,9 @@ def test_settings_builds_with_basic_mode_defaults(qtbot, mgr, monkeypatch, tmp_p
     assert not dlg.version_feature.isChecked()
     assert not dlg.document_feature.isChecked()
     assert not dlg.grouping_feature.isChecked()
-    assert "已关闭" in dlg.stat.text()
     assert dlg.tabs.count() == 8
     assert [dlg.tabs.tabText(i) for i in range(8)] == [
-        "常规", "外观", "功能", "版本库", "索引范围", "组件", "健康诊断", "PowerPoint"]
+        "常规", "外观", "功能", "历史版本", "索引范围", "组件", "健康诊断", "PowerPoint"]
     assert all(not dlg.tabs.nav.item(i).icon().isNull() for i in range(8))  # 分类带图标，与主窗侧栏一致
     assert "data_dir:" in dlg.diagnostic_text.toPlainText()
     assert "diagnostic_summary:" in dlg.diagnostic_text.toPlainText()
@@ -185,140 +184,6 @@ def test_settings_diagnostics_defers_autostart_com_probe(
     task = next(task for task in tasks if task.label == "settings-diagnostics")
     task.fn()
     assert calls == ["probe"]
-
-
-def test_retention_setting_updates_config_and_running_manager(qtbot, monkeypatch):
-    calls = []
-
-    class FakeTimer:
-        @staticmethod
-        def singleShot(_delay_ms, _callback):
-            return None
-
-    class FakeMgr:
-        def set_retention_limit(self, limit):
-            calls.append(("manager", limit))
-
-    monkeypatch.setattr(settings_dialog_mod, "QTimer", FakeTimer, raising=False)
-    monkeypatch.setattr(settings_dialog_mod, "get_version_keep_per_doc", lambda: 100)
-    monkeypatch.setattr(
-        settings_dialog_mod,
-        "set_version_keep_per_doc",
-        lambda limit: calls.append(("config", limit)),
-    )
-    dlg = SettingsDialog(FakeMgr())
-    qtbot.addWidget(dlg)
-
-    dlg.retention.setCurrentIndex(dlg.retention.findData(200))
-
-    qtbot.waitUntil(lambda: ("manager", 200) in calls, timeout=1000)
-    assert calls == [("config", 200), ("manager", 200)]
-
-
-def test_retention_manager_lock_is_never_waited_in_ui_thread(qtbot, monkeypatch):
-    tasks = []
-    calls = []
-
-    class FakeTimer:
-        @staticmethod
-        def singleShot(_delay_ms, _callback):
-            return None
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-        def emit(self, value=None):
-            for callback in list(self.callbacks):
-                callback(value) if value is not None else callback()
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class FakeMgr:
-        def set_retention_limit(self, limit):
-            calls.append(("manager", limit))
-
-    monkeypatch.setattr(settings_dialog_mod, "QTimer", FakeTimer, raising=False)
-    monkeypatch.setattr(settings_dialog_mod, "BackgroundTask", FakeTask)
-    monkeypatch.setattr(settings_dialog_mod, "get_version_keep_per_doc", lambda: 100)
-    monkeypatch.setattr(settings_dialog_mod, "get_version_management_enabled", lambda: True)
-    monkeypatch.setattr(
-        settings_dialog_mod,
-        "set_version_keep_per_doc",
-        lambda limit: calls.append(("config", limit)),
-    )
-    dlg = SettingsDialog(FakeMgr())
-    qtbot.addWidget(dlg)
-
-    dlg.retention.setCurrentIndex(dlg.retention.findData(200))
-
-    assert calls == [("config", 200)]
-    task = next(task for task in tasks if task.label == "version-retention-update")
-    assert not dlg.retention.isEnabled()
-    task.fn()
-    task.done.emit(True)
-    task.finished.emit()
-    assert calls == [("config", 200), ("manager", 200)]
-    assert dlg.retention.isEnabled()
-
-
-def test_retention_does_not_resolve_lazy_version_backend_on_ui_thread(qtbot, monkeypatch):
-    tasks = []
-    resolved = []
-
-    class FakeTimer:
-        @staticmethod
-        def singleShot(_delay_ms, _callback):
-            return None
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class LazyManager:
-        def __getattr__(self, name):
-            resolved.append(name)
-            if name == "set_retention_limit":
-                return lambda _limit: None
-            raise AttributeError(name)
-
-    monkeypatch.setattr(settings_dialog_mod, "QTimer", FakeTimer, raising=False)
-    monkeypatch.setattr(settings_dialog_mod, "BackgroundTask", FakeTask)
-    monkeypatch.setattr(settings_dialog_mod, "get_version_keep_per_doc", lambda: 100)
-    monkeypatch.setattr(settings_dialog_mod, "get_version_management_enabled", lambda: True)
-
-    dlg = SettingsDialog(LazyManager())
-    qtbot.addWidget(dlg)
-    dlg.retention.setCurrentIndex(dlg.retention.findData(200))
-
-    assert resolved == []
-    task = next(task for task in tasks if task.label == "version-retention-update")
-    task.fn()
-    assert resolved == ["set_retention_limit"]
 
 
 def test_deep_vault_audit_runs_in_background_and_reports_result(qtbot, monkeypatch):

@@ -390,3 +390,67 @@ def test_two_same_named_decks_get_separate_view_copies(manager, tmp_path):
         vid = edited(manager, folder / "汇报.pptx", f"内容 {i}")[0]
         copies.append(manager.open_copy(str(folder / "汇报.pptx"), vid))
     assert copies[0] != copies[1] and vault.file_hash(copies[0]) != vault.file_hash(copies[1])
+
+
+def test_preview_works_while_powerpoint_is_open_and_lets_go(manager, tmp_path, monkeypatch):
+    """用户多半正开着 PowerPoint 看历史：必须借用它来出图，离开后要放手。"""
+    from pptx_finder.versioning import manager as module
+    path = deck(tmp_path / "稿.pptx", "一")
+    vid = manager.snapshot_now(path)
+    png = tmp_path / "p.png"
+    png.write_bytes(b"png")
+    flags, released = [], []
+    monkeypatch.setattr(module.renderer, "find_cached_render", lambda *a, **k: None)
+    monkeypatch.setattr(module.renderer, "render_page", lambda *a, **k: flags.append(k) or png)
+    monkeypatch.setattr(module.renderer, "close_current_presentation", lambda: None)
+    monkeypatch.setattr(module.renderer, "release_session", lambda: released.append(1) or True)
+    assert manager.version_preview(vid, 1)
+    assert flags[0]["allow_borrowed_session"] and flags[0]["retry"]
+    assert manager._preview_idle is not None
+    manager.release_previews()
+    assert released == [1] and manager._preview_idle is None
+    manager.release_previews()
+    assert released == [1]                     # 没预览过就不去惊动 PowerPoint
+
+
+def test_original_is_kept_even_if_the_saved_file_is_briefly_locked(manager, tmp_path, monkeypatch):
+    path = deck(tmp_path / "稿.pptx", "原来")
+    opened(path)
+    manager.document_opened(path)
+    deck(path, "改过")
+    real = vault.file_hash
+
+    def flaky(target):
+        if os.path.normcase(str(target)) == os.path.normcase(path):
+            raise PermissionError(13, "busy", str(target))
+        return real(target)
+    monkeypatch.setattr(vault, "file_hash", flaky)
+    baseline = manager._sessions.take_baseline(path)
+    manager._record_baseline(path, baseline)
+    assert len(manager.list_versions_details(path)) == 1
+    assert manager.history(path)["versions"]   # 正被占用时照样列得出时间线
+
+
+def test_deck_open_before_we_started_keeps_its_last_save(manager, tmp_path):
+    """比如 WPS 先开着：最后一次「保存并关闭」时占用标记先消失，也还得认得它。"""
+    path = deck(tmp_path / "稿.pptx", "一")
+    lock = opened(path)
+    assert manager.document_saved(path)
+    deck(path, "二")
+    os.unlink(lock)
+    assert manager.document_saved(path)
+
+
+def test_reopens_the_deck_when_switching_blows_up(manager, tmp_path, monkeypatch):
+    from pptx_finder.versioning import manager as module
+    path = deck(tmp_path / "稿.pptx", "一")
+    vid = manager.snapshot_now(path)
+    reopened = []
+    monkeypatch.setattr(module.actions, "release_document", lambda p, save=False: {"state": "closed", "page": 2})
+    monkeypatch.setattr(module.actions, "open_at_page", lambda p, page: reopened.append(page))
+    monkeypatch.setattr(manager, "restore_to", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    result = manager.switch_to(path, vid)
+    deadline = time.time() + 3
+    while not reopened and time.time() < deadline:
+        time.sleep(0.01)
+    assert not result["ok"] and result["reason"] and reopened == [2]

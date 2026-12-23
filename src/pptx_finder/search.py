@@ -582,7 +582,8 @@ def _search_strict(conn: sqlite3.Connection, query: str, scope: str | None = Non
                     else (r["name_norm"] or normalize(r["name"]))
                 )
                 if all(
-                    contains_exact_word(nm, t) if exact_match else t in nm
+                    contains_exact_word(nm, t) if exact_match
+                    else t in nm or (not t.isascii() and t in search_spread.squeeze(nm))
                     for t in nterms
                 ):
                     name_hits.add(r["id"])
@@ -873,11 +874,14 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
         return strict
     marked = search_terms.mark_fillers(units)
     # 只打了一个词（或没加空格）而结果已经够多时，说明原样就搜得到，不必再花时间
-    if len(query.split()) > 1 or total() < _RELAX_TRIGGER_MAX_STRICT:
+    if len(units) == 1 and search_spread.is_short_word(units[0]):
+        # 单搜「Q3」：全文索引按整串切词，认不出「2026Q3-…」，从名字里补上
+        stage(units, kind="cross", keep=lambda hit, _n: bool(hit.in_name))
+    elif len(query.split()) > 1 or total() < _RELAX_TRIGGER_MAX_STRICT:
         # 「AI人才」这种连写：正文同一页里分开出现也算，用户自己分开的词同页命中严格层已给全
         stage(units, kind="cross", keep=None if joined else anchored)
     # 引号 = 逐字连续；精确匹配 = 先严格，只有一条都没有时才放宽
-    quoted = '"' in query
+    quoted = bool(parse_query(query)[1])     # 中文引号、书名号也算
     widen_below = _SCARCE_TRIGGER if exact_match else _SEGMENT_TRIGGER
     if (any(u.optional for u in marked) and not quoted and not deadline.hit()
             and (not exact_match or total() < widen_below)):
@@ -950,6 +954,9 @@ def _spread_result(record, hit, required, full, *, kind, newest, query, case_sen
         if hit.missing:
             result.relaxed_missing = " ".join(hit.missing)
         result.name_hit = all_in_name
+        # 「仅正文」模式要的是正文里就找得齐的，靠名字、文件夹凑上的不算
+        by_name = (hit.in_name | hit.in_dir) & ~hit.in_text
+        result._text_only = hit.text_page if kind == "split" else not by_name
     return result
 
 
@@ -1199,6 +1206,12 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
     ):
         return strict
 
+    # 「缺了某个词」的结果不算找到了：它不该挡住错字纠正，也不能排在全中的别名结果前面
+    partial = [r for r in strict if r.relaxed_kind == "loose"]
+    partial_ids = set(_member_ids(partial))
+    if partial:
+        strict = [r for r in strict if r.relaxed_kind != "loose"]
+
     # 三条打分路径（建议库 / PPT 名字 / PPT 正文）共用一份预算，
     # 免得各自限一次、合起来还是超。
     budget = search_relax.RelaxBudget(cancel=cancel)
@@ -1258,7 +1271,7 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
         name_only=name_only,
         budget=budget,
     )):
-        if row.file_id in seen:
+        if row.file_id in seen or row.file_id in partial_ids:   # 「缺哪个词」比「可能相似」说得清楚
             continue
         if row.name_hit and remaining_name_slots <= 0:
             continue
@@ -1267,6 +1280,8 @@ def search(conn: sqlite3.Connection, query: str, scope: str | None = None,
         if row.name_hit:
             remaining_name_slots -= 1
 
+    if partial:
+        relaxed.extend(r for r in partial if r.file_id not in seen)
     if not relaxed:
         return strict
     relaxed = _collapse_exact_duplicates(_core_sort_results(

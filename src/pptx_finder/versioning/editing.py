@@ -132,10 +132,21 @@ class EditSessions:
         return True
 
     def is_editing(self, path: str) -> bool:
+        key = self._key(path)
         with self._lock:
-            if self._key(path) in self._sessions:
+            if key in self._sessions:
                 return True
-        return is_open_for_editing(path)
+        if not is_open_for_editing(path):
+            return False
+        # 程序启动前就开着、当时没登记上的（比如 WPS）：现在记下来，最后那次
+        # 「保存并关闭」时占用标记先没了，也还认得它
+        session = _Session(os.path.abspath(path), self._clock(), _lock_identity(path))
+        session.ready.set()
+        with self._lock:
+            if not self._stopped and len(self._sessions) < _MAX_TRACKED:
+                self._sessions.setdefault(key, session)
+                self._arm_locked()
+        return True
 
     def take_baseline(self, path: str) -> Baseline | None:
         """第一次保存时取走；调用方用完负责 discard。"""

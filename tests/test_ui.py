@@ -271,8 +271,8 @@ def test_detail_tabs_live_in_preview_card(qtbot, tmp_path):
 
     tabs = win.detail_panel.tabs
     assert tabs.objectName() == "detailTabs"
-    # 四 Tab 顺序固定：预览/大纲/版本/详情；整个详情区嵌在预览卡里
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["预览", "大纲", "版本", "详情"]
+    # 四 Tab 顺序固定：预览/大纲/历史/详情；整个详情区嵌在预览卡里
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["预览", "大纲", "历史", "详情"]
     panel = win.findChild(QWidget, "previewPanel")
     assert panel is not None and panel.findChild(QTabWidget, "detailTabs") is tabs
     assert tabs.widget(0).findChild(QLabel, "previewImage") is win.image_label
@@ -2076,7 +2076,7 @@ def test_shutdown_treats_version_file_ops_as_heavy_background_tasks(qtbot, tmp_p
             self._label = label
 
     for label in (
-        "version-restore", "version-export", "version-recover",
+        "open", "restore", "export",
         "ppt-slim-analyze", "ppt-slim-create",
     ):
         assert win._bg_task_shutdown_wait_ms(FakeTask(label)) == win._BG_HEAVY_SHUTDOWN_WAIT_MS
@@ -2415,177 +2415,6 @@ def test_detail_update_uses_restartable_timer(qtbot, monkeypatch, tmp_path):
     assert calls == [win._detail_update_token]
 
 
-def test_detail_dot_refresh_is_debounced_during_fast_selection(qtbot, monkeypatch, tmp_path):
-    monkeypatch.setattr(MainWindow, "_DETAIL_DOT_DELAY_MS", 20, raising=False)
-
-    class CountingVersions:
-        def __init__(self):
-            self.paths: list[str] = []
-
-        def list_versions(self, path):
-            self.paths.append(path)
-            return [{"version_id": "v1"}]
-
-    vm = CountingVersions()
-    conn = _index(tmp_path)
-    win = MainWindow(conn=conn, render_worker=StubRender(), version_mgr=vm, do_index=False)
-    qtbot.addWidget(win)
-    # The detail panel independently reads versions after its own timer. Count
-    # only the dot check here, regardless of which timer the event loop runs first.
-    monkeypatch.setattr(win, "_update_detail", lambda: None)
-
-    results = _fake_results(3)
-    win._showing_recent = False
-    win._results = results
-    win._results_raw = results
-    win._render_results(results)
-    vm.paths.clear()
-
-    win.result_list.setCurrentRow(0)
-    win.result_list.setCurrentRow(1)
-    win.result_list.setCurrentRow(2)
-
-    assert vm.paths == []
-    qtbot.waitUntil(lambda: vm.paths == ["C:/deck-2.pptx"], timeout=1000)
-
-
-def test_detail_dot_refresh_uses_restartable_timer(qtbot, monkeypatch, tmp_path):
-    monkeypatch.setattr(MainWindow, "_DETAIL_DOT_DELAY_MS", 20, raising=False)
-    conn = _index(tmp_path)
-    win = MainWindow(conn=conn, render_worker=StubRender(), do_index=False)
-    qtbot.addWidget(win)
-    calls: list[int] = []
-    monkeypatch.setattr(win, "_run_detail_dot_refresh", lambda token: calls.append(token))
-
-    win._schedule_detail_dot_refresh()
-    win._schedule_detail_dot_refresh()
-    win._schedule_detail_dot_refresh()
-
-    qtbot.waitUntil(lambda: bool(calls), timeout=1000)
-    qtbot.wait(80)
-
-    assert calls == [win._detail_dot_token]
-
-
-def test_detail_dot_refresh_checks_versions_in_background(qtbot, monkeypatch, tmp_path):
-    tasks = []
-    calls = []
-
-    class FakeSignal:
-        def __init__(self):
-            self.callbacks = []
-
-        def connect(self, callback):
-            self.callbacks.append(callback)
-
-        def emit(self, value=None):
-            for callback in list(self.callbacks):
-                if value is None:
-                    callback()
-                else:
-                    callback(value)
-
-    class FakeTask:
-        def __init__(self, fn, label="", parent=None):
-            self.fn = fn
-            self.label = label
-            self.done = FakeSignal()
-            self.finished = FakeSignal()
-
-        def start(self):
-            tasks.append(self)
-
-    class CountingVersions:
-        def list_versions(self, path):
-            calls.append(path)
-            return [{"version_id": "v1"}]
-
-    monkeypatch.setattr(main_window_mod, "BackgroundTask", FakeTask, raising=False)
-    conn = _index(tmp_path)
-    win = MainWindow(conn=conn, render_worker=StubRender(), version_mgr=CountingVersions(), do_index=False)
-    qtbot.addWidget(win)
-    win._cur = FileResult(file_id=1, path="C:/deck-a.pptx", name="deck-a.pptx", ext=".pptx",
-                          mtime=0, size=1, page_count=1, status="ok", score=1, name_hit=False)
-
-    win._refresh_detail_dot()
-
-    assert calls == []
-    assert tasks and tasks[-1].label == "detail-dot-check"
-
-    result = tasks[-1].fn()
-    tasks[-1].done.emit(result)
-    tasks[-1].finished.emit()
-
-    assert calls == ["C:/deck-a.pptx"]
-    assert not win._detail_dot.isHidden()
-
-
-def test_detail_dot_refresh_reuses_inflight_check(qtbot, monkeypatch, tmp_path):
-    tasks = _install_fake_background_task(monkeypatch)
-    calls = []
-
-    class CountingVersions:
-        def list_versions(self, path):
-            calls.append(path)
-            return [{"version_id": "v1"}]
-
-    conn = _index(tmp_path)
-    win = MainWindow(conn=conn, render_worker=StubRender(), version_mgr=CountingVersions(), do_index=False)
-    qtbot.addWidget(win)
-    win._cur = FileResult(file_id=1, path="C:/deck-a.pptx", name="deck-a.pptx", ext=".pptx",
-                          mtime=0, size=1, page_count=1, status="ok", score=1, name_hit=False)
-    tasks.clear()
-
-    win._refresh_detail_dot()
-    first_task = tasks[-1]
-    win._refresh_detail_dot()
-    win._refresh_detail_dot()
-
-    dot_tasks = [task for task in tasks if task.label == "detail-dot-check"]
-    assert dot_tasks == [first_task]
-    assert calls == []
-
-    _finish_fake_task(first_task)
-
-    assert calls == ["C:/deck-a.pptx"]
-    assert not win._detail_dot.isHidden()
-
-
-def test_detail_dot_refresh_new_token_allows_new_check(qtbot, monkeypatch, tmp_path):
-    tasks = _install_fake_background_task(monkeypatch)
-    calls = []
-
-    class CountingVersions:
-        def list_versions(self, path):
-            calls.append(path)
-            if path.endswith("deck-b.pptx"):
-                return [{"version_id": "v1"}]
-            return []
-
-    conn = _index(tmp_path)
-    win = MainWindow(conn=conn, render_worker=StubRender(), version_mgr=CountingVersions(), do_index=False)
-    qtbot.addWidget(win)
-    win._cur = FileResult(file_id=1, path="C:/deck-a.pptx", name="deck-a.pptx", ext=".pptx",
-                          mtime=0, size=1, page_count=1, status="ok", score=1, name_hit=False)
-
-    win._refresh_detail_dot()
-    old_task = tasks[-1]
-    win._detail_dot_token += 1
-    win._cur = FileResult(file_id=2, path="C:/deck-b.pptx", name="deck-b.pptx", ext=".pptx",
-                          mtime=0, size=1, page_count=1, status="ok", score=1, name_hit=False)
-    win._refresh_detail_dot()
-    new_task = tasks[-1]
-
-    assert new_task is not old_task
-
-    _finish_fake_task(new_task)
-    assert not win._detail_dot.isHidden()
-
-    _finish_fake_task(old_task)
-    assert not win._detail_dot.isHidden()
-    assert calls == ["C:/deck-b.pptx", "C:/deck-a.pptx"]
-
-
 def test_late_detail_payload_does_not_override_newer_payload(qtbot, monkeypatch, tmp_path):
     tasks = []
 
@@ -2624,7 +2453,7 @@ def test_late_detail_payload_does_not_override_newer_payload(qtbot, monkeypatch,
     monkeypatch.setattr(
         win.detail_panel,
         "update_for",
-        lambda _result, versions, **_kwargs: updates.append(versions[0]["version_id"]),
+        lambda _result, versions, **_kwargs: updates.append(versions),
     )
     monkeypatch.setattr(win.detail_panel, "set_outline", lambda _titles: None)
 
@@ -2633,10 +2462,10 @@ def test_late_detail_payload_does_not_override_newer_payload(qtbot, monkeypatch,
     win._update_detail(force=True)
     new_task = tasks[-1]
 
-    new_task.done.emit({"result": result, "versions": [{"version_id": "new"}], "titles": []})
-    old_task.done.emit({"result": result, "versions": [{"version_id": "old"}], "titles": []})
+    new_task.done.emit({"result": result, "versions": 7, "titles": []})
+    old_task.done.emit({"result": result, "versions": 3, "titles": []})
 
-    assert updates == ["new"]
+    assert updates == [7]
 
 
 def test_context_menu_copy_path_shows_feedback(qtbot, monkeypatch, tmp_path):

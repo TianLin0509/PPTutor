@@ -20,7 +20,13 @@ from dataclasses import dataclass, field
 
 from .config import CONTENT_EXTS, PPT_EXT
 from .search_terms import Unit
-from .text_tokenize import SEPARATOR_CLASS, contains_exact_word, exact_word_pattern, normalize
+from .text_tokenize import (
+    SEPARATOR_CLASS,
+    contains_exact_word,
+    exact_word_pattern,
+    normalize,
+    short_word_pattern,
+)
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +61,7 @@ class SpreadHit:
     mtime: float = 0.0
     missing: tuple[str, ...] = ()
     one_page: bool = False             # 名字里没有的词，在正文同一页里找齐了
+    text_page: bool = False            # 不靠名字，正文同一页就找齐了
     pages: list = field(default_factory=list)   # [(page_no, 命中词数, raw, raw_norm)]
 
 
@@ -67,10 +74,21 @@ class Deadline:
         return time.monotonic() >= self._end or bool(self._cancel is not None and self._cancel())
 
 
+def is_short_word(unit: Unit) -> bool:
+    return unit.is_ascii and len(unit.norm) <= 2
+
+
+def squeeze(text: str) -> str:
+    """去掉分隔符：「【高级灰】文献」「红色系-国家」连着打也要能对上。"""
+    return _SEP_RE.sub("", text)
+
+
 def name_contains(haystack: str, unit: Unit, *, whole_word: bool) -> bool:
-    if whole_word or (unit.is_ascii and len(unit.norm) <= 2):
-        # 两个字母以内的英文按整词认：AI 不能命中 main，和字级索引的口径一致
+    if whole_word:
         return contains_exact_word(haystack, unit.norm)
+    if is_short_word(unit):
+        # 两个字母以内的英文按词认：AI 不能命中 main，但「2026Q3」里的 Q3 要认得出来
+        return short_word_pattern(unit.norm).search(haystack) is not None
     return unit.norm in haystack
 
 
@@ -137,11 +155,12 @@ class Catalog:
     几千份稿子只占几 MB；库一有改动（PRAGMA data_version 变化）就重读，连接换了也重读。
     """
 
-    __slots__ = ("ids", "names", "dirs", "mtimes", "paths", "dir_texts", "index")
+    __slots__ = ("ids", "names", "tight_names", "dirs", "mtimes", "paths", "dir_texts", "index")
 
     def __init__(self, conn: sqlite3.Connection, ext_values: tuple[str, ...]) -> None:
         self.ids: list[int] = []
         self.names: list[str] = []
+        self.tight_names: list[str] = []      # 去掉分隔符的名字，只给中文词用
         self.paths: list[str] = []
         self.mtimes: list[float] = []
         self.dirs: list[int] = []
@@ -159,6 +178,7 @@ class Catalog:
                 self.dir_texts.append(meaningful_dirs(folder))
             self.ids.append(fid)
             self.names.append(name_norm or normalize(name))
+            self.tight_names.append(squeeze(self.names[-1]))
             self.paths.append(path)
             self.mtimes.append(float(mtime or 0.0))
             self.dirs.append(slot)
@@ -251,7 +271,7 @@ def find(
             if pos is not None:
                 in_text[pos] = in_text.get(pos, 0) | flag
                 count += 1
-        for pos, name in enumerate(catalog.names):
+        for pos, name in enumerate(catalog.names if unit.is_ascii else catalog.tight_names):
             if unit.norm in name and name_contains(name, unit, whole_word=whole_word):
                 if not in_text.get(pos, 0) & flag:
                     count += 1
@@ -311,7 +331,11 @@ def attach_pages(
 ) -> list[SpreadHit]:
     """给排在前面的文件找出最相关的几页，并用原文核验掉字级召回的假命中。"""
     required = [u for u in units if not u.optional]
-    patterns = [exact_word_pattern(u.norm) if whole_word else None for u in required]
+    patterns = [
+        exact_word_pattern(u.norm) if whole_word
+        else short_word_pattern(u.norm) if is_short_word(u) else None
+        for u in required
+    ]
     full = (1 << len(required)) - 1
     kept: list[SpreadHit] = []
     opened = 0
@@ -342,13 +366,14 @@ def attach_pages(
                         ok = unit.norm in text
                         if not ok and not unit.is_ascii:
                             if squeezed is None:
-                                squeezed = _SEP_RE.sub("", text)
+                                squeezed = squeeze(text)
                             ok = unit.norm in squeezed
                     if ok:
                         mask |= 1 << bit
                 if mask:
                     found |= mask
                     hit.one_page = hit.one_page or (mask | outside) == full
+                    hit.text_page = hit.text_page or mask == full
                     pages.append((row["page_no"], mask.bit_count(), raw, text))
         real = hit.in_name | hit.in_dir | found
         claimed = hit.in_name | hit.in_dir | hit.in_text

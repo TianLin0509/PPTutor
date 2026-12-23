@@ -807,7 +807,8 @@ def file_hash(path: str) -> str:
     branch detection survives harmless repackaging.
     """
     try:
-        with zipfile.ZipFile(ext_path(path)) as zf:
+        # 共享方式打开：读大稿子要几秒，这期间不能挡住 PowerPoint 存盘
+        with _open_source_shared(ext_path(path)) as source, zipfile.ZipFile(source) as zf:
             parts: dict[str, str] = {}
             for info in zf.infolist():
                 if info.is_dir():

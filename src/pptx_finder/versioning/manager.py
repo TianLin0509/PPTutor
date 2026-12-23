@@ -37,6 +37,7 @@ KEEP_PER_DOC = 100
 WHOLE_FILE_KEEP = 10
 BASELINE_NOTE = "打开时的样子"
 PREVIEW_EDGE = 1600
+PREVIEW_IDLE_SEC = 90.0
 #: 记下「从哪一刻起只给编辑过的稿子留版」。更早的单版本稿子是旧版整盘留底攒下的
 _EDITED_ONLY_SINCE = "edited_only_since"
 _MIN_FREE_DISK_BYTES = 1024**3
@@ -179,6 +180,8 @@ class VersionManager:
         self._replaced_version_id = ""
         self._preview_lock = threading.Lock()
         self._preview_deck: tuple[str, str] = ("", "")
+        self._preview_idle: threading.Timer | None = None
+        self._live_hash_cache: tuple[tuple, str] = ((), "")
         self._storage_estimate: int | None = None
         self._storage_cache_root = ""
         self._storage_last_error = ""
@@ -304,8 +307,11 @@ class VersionManager:
             with self._vault_location_lock:
                 self._check_disk_space(baseline.size)
                 content_hash = vault.file_hash(baseline.copy)
-                if content_hash == vault.file_hash(path):
-                    return   # 只是点了保存、内容没变：正常流程会留这一版
+                try:
+                    if content_hash == vault.file_hash(path):
+                        return   # 只是点了保存、内容没变：正常流程会留这一版
+                except OSError:
+                    pass         # 刚存完还被占着：比不了就照留，最多多一版一样的
                 with self._lock, vault._VAULT_MIGRATION_LOCK:
                     if self._latest_for_path(path) is None:
                         self._commit_snapshot(
@@ -814,9 +820,20 @@ class VersionManager:
         except OSError:
             result["exists"] = False
             return result
-        if latest and info.st_size == latest["size"] and vault.file_hash(path) == latest["content_hash"]:
-            result["current_id"] = latest["version_id"]
+        if latest and info.st_size == latest["size"]:
+            if self._live_hash(path, info) == latest["content_hash"]:
+                result["current_id"] = latest["version_id"]
         return result
+
+    def _live_hash(self, path: str, info) -> str:
+        """磁盘上那份的内容指纹；没变过就不重读，正被占用时返回空串。"""
+        key = (os.path.normcase(os.path.abspath(path)), info.st_size, info.st_mtime_ns)
+        if self._live_hash_cache[0] != key:
+            try:
+                self._live_hash_cache = (key, vault.file_hash(path))
+            except OSError:
+                return ""
+        return self._live_hash_cache[1]
 
     @staticmethod
     def _edited_only_since(conn) -> float:
@@ -968,8 +985,11 @@ class VersionManager:
             deck = self._preview_deck_for(version_id)
             if not deck:
                 return None
+            # 用户点着看的：PowerPoint 开着就借用它（和搜索页预览一样），刚失败过也立即重试
             png = renderer.render_page(
-                deck, page, cache_key=key, long_edge=long_edge, hi_priority=True)
+                deck, page, cache_key=key, long_edge=long_edge, hi_priority=True,
+                allow_borrowed_session=True, retry=True)
+            self._arm_preview_idle()
         return str(png) if png and os.path.exists(png) else None
 
     def _preview_deck_for(self, version_id: str) -> str | None:
@@ -997,6 +1017,15 @@ class VersionManager:
         self._preview_deck = (version_id, tmp)
         return tmp
 
+    def _arm_preview_idle(self) -> None:
+        """停在历史页不动时也要放手，不能一直挂着一个看不见的 PowerPoint。"""
+        if self._preview_idle is not None:
+            self._preview_idle.cancel()
+        timer = threading.Timer(PREVIEW_IDLE_SEC, self.release_previews)
+        timer.daemon = True
+        self._preview_idle = timer
+        timer.start()
+
     def _drop_preview_deck(self) -> None:
         _held_id, held = self._preview_deck
         self._preview_deck = ("", "")
@@ -1010,7 +1039,13 @@ class VersionManager:
     def release_previews(self) -> None:
         """历史页关掉后调用：不留临时文件，也不占着 PowerPoint。"""
         with self._preview_lock:
+            if self._preview_idle is not None:
+                self._preview_idle.cancel()
+                self._preview_idle = None
+            held = bool(self._preview_deck[1])
             self._drop_preview_deck()
+            if held:
+                renderer.release_session()
 
     # ---------- Restore / export ----------
     def last_restore_error(self) -> str:
@@ -1034,7 +1069,11 @@ class VersionManager:
             return {"ok": False, "reason": "unsaved", "undo": "", "reopened": False}
         if opened["state"] == "busy":
             return {"ok": False, "reason": vault.REBUILD_ERR_LOCKED, "undo": "", "reopened": False}
-        ok = self.restore_to(path, version_id, allow_unbacked=allow_unbacked)
+        try:
+            ok = self.restore_to(path, version_id, allow_unbacked=allow_unbacked)
+        except Exception:  # noqa: BLE001 稿子已经替用户关了，出什么错都得给他开回去
+            logging.getLogger(__name__).warning("switch version failed", exc_info=True)
+            ok, self._restore_last_error = False, self._restore_last_error or vault.REBUILD_ERR_MISSING
         reopened = opened["state"] == "closed"
         if reopened:
             # 跳页要等 PowerPoint 起来，不拖住「已换好」的反馈；换失败也照样把原来的开回去

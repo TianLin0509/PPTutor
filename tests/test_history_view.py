@@ -273,3 +273,21 @@ def test_turning_the_feature_off_clears_both_places(qtbot, window):
     window.set_version_manager(None)
     assert window._version_page_win.timeline.path() == ""
     assert "设置" in window.detail_panel.timeline.empty.text()
+
+
+def test_detail_history_goes_quiet_in_tray_and_on_other_pages(qtbot, manager, window):
+    window._switch_page("search")
+    window.search_box.setText("调度")
+    window._do_search()
+    qtbot.waitUntil(lambda: window.result_list.count() > 0, timeout=5000)
+    window.result_list.setCurrentRow(0)
+    panel = window.detail_panel
+    panel.tabs.setCurrentIndex(panel.version_tab_index())
+    qtbot.waitUntil(lambda: panel.timeline.path() != "", timeout=5000)
+    assert window._detail_timeline_showing
+    window._enter_tray_standby()
+    assert not window._detail_timeline_showing
+    window._exit_tray_standby()
+    assert window._detail_timeline_showing
+    window._switch_page("dashboard")
+    assert not window._detail_timeline_showing

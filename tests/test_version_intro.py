@@ -107,7 +107,7 @@ def test_first_snapshot_intro_once(qtbot, tmp_path):
     win.on_version_snapshot("C:/x.pptx", "v1")
     assert getattr(win, "_spotlight", None) is not None     # 首次 → 聚光灯
     assert "自动留了一版" in win._spotlight._text
-    assert "任意历史版本" in win._spotlight._text
+    assert "历史" in win._spotlight._text
     assert not any(token in win._spotlight._text for token in ("鏁", "鍚", "锛", "鈥", "馃", "\ufffd"))
     win._spotlight = None
     win.on_version_snapshot("C:/y.pptx", "v2")

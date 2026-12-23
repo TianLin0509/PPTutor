@@ -270,4 +270,68 @@ def test_numbers_joined_by_hyphen_stay_together():
     assert norms("report 3-7") == ["report", "3-7"]
     assert norms("1-6月经营") == ["1-6", "月经营"]
     assert norms("AI-人才") == ["ai", "人才"]
-    assert norms("5g-6g") == ["5g", "6g"]
+    assert norms("5G-A") == ["5g-a"] and norms("C++ 规范") == ["c++", "规范"]
+
+
+# ---------- 第二轮审查 + 换种子压测发现的 ----------
+
+def test_name_with_brackets_or_dashes_matches_when_typed_without_them(conn):
+    """压测真例：连着打「高级灰文献汇报」「红色系国家自然」都是 0 条。"""
+    _add(conn, r"D:\a\【高级灰】文献汇报.pptx", ["封面"])
+    _add(conn, r"D:\a\6红色系-国家自然科学项目申请.pptx", ["封面"])
+    (row,) = search.search(conn, "高级灰文献汇报")
+    assert row.name_hit and not row.relaxed
+    assert _names(search.search(conn, "红色系国家自然")) == ["6红色系-国家自然科学项目申请.pptx"]
+
+
+def test_segment_ignores_pieces_that_only_touch_by_accident():
+    seen = {"高级灰文": 1, "献汇报": 3, "高级灰": 1, "高级": 170, "文献": 236, "汇报": 598}
+    pieces = search_terms.segment_cjk("高级灰文献汇报", lambda s: seen.get(s, 0), total=380_000)
+    assert pieces == ["高级灰", "文献", "汇报"]
+
+
+def test_quarter_inside_a_longer_token_is_found(conn):
+    """「2026Q3」在索引里是一整串，单打 Q3 要认得出来；main 里的 ai 不算。"""
+    _add(conn, r"D:\a\2026Q3-算法进展.pptx", ["目录 总体情况"])
+    _add(conn, r"D:\a\main plan.pptx", ["目录"])
+    assert _names(search.search(conn, "Q3")) == ["2026Q3-算法进展.pptx"]
+    assert _names(search.search(conn, "Q3 目录")) == ["2026Q3-算法进展.pptx"]
+    assert not [r for r in search.search(conn, "ai 目录") if not r.relaxed]
+
+
+def test_hyphenated_and_plus_terms_do_not_match_by_single_letters(conn):
+    _add(conn, r"D:\a\5G_plan a.pptx", ["正文"])
+    _add(conn, r"D:\a\5G-A 演进.pptx", ["正文"])
+    _add(conn, r"D:\a\c 盘清理.pptx", ["正文"])
+    strict = [r for r in search.search(conn, "5G-A") if not r.relaxed]
+    assert _names(strict) == ["5G-A 演进.pptx"]
+    assert not [r for r in search.search(conn, "C++") if r.name_hit and not r.relaxed]
+
+
+def test_short_word_inside_another_word_does_not_make_one_page(conn):
+    _add(conn, r"D:\a\散.pptx", ["main 调度", "AI 简介"])
+    _add(conn, r"D:\a\齐.pptx", ["AI 调度"])
+    assert _names([r for r in search.search(conn, "AI 调度") if not r.relaxed]) == ["齐.pptx"]
+
+
+def test_partial_hits_do_not_hide_typo_correction(conn):
+    """「缺了某个词」不算找到：错字纠正照常跑，而且排在它前面。"""
+    _add(conn, r"D:\a\无线智算报告.pptx", ["正文"])
+    for i in range(6):
+        _add(conn, rf"D:\b{i}\无线智算平台{i}.pptx", [f"内容 {i}"])
+    rows = search.search(conn, "无线智算 报搞")
+    assert rows and rows[0].name == "无线智算报告.pptx"
+    kinds = [r.relaxed_kind for r in rows]
+    assert "loose" not in kinds[:1]
+
+
+def test_content_mode_ignores_words_borrowed_from_the_name(conn):
+    _add(conn, r"D:\a\节能汇报.pptx", ["基站 方案"])
+    rows = search.search(conn, "节能基站")
+    assert rows
+    assert SearchWorker._apply_mode(rows, "content") == []
+
+
+def test_chinese_quotes_keep_the_phrase_together(conn):
+    _add(conn, r"D:\a\节能.pptx", ["关于 其他 材料"])
+    assert not [r for r in search.search(conn, "“关于节能的材料”", exact_match=True)]

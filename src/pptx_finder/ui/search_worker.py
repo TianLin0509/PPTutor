@@ -379,7 +379,8 @@ class SearchWorker(QThread):
             return [r for r in results if r.name_hit]
         if mode_key == "content":
             # 靠文件名 / 文件夹名凑齐的不算「内容命中」
-            return [r for r in results if r.hits and not r.match_kind.startswith("cross_")]
+            return [r for r in results if r.hits and not r.match_kind.startswith("cross_")
+                    and getattr(r, "_text_only", True)]
         return results
 
     def diagnostics(self) -> dict:
