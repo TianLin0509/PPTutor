@@ -1796,7 +1796,7 @@ def _rebuild_to_locked(
             except Exception:  # noqa: BLE001 uncertainty must not widen overwrite authority
                 return _fail(REBUILD_ERR_LOCKED)
         try:
-            os.replace(ext_path(tmp), ext_path(dest))
+            _replace_with_retry(ext_path(tmp), ext_path(dest))
         except PermissionError:
             # Windows 上目标被别的进程以拒绝共享方式打开时就是这个错误。
             return _fail(REBUILD_ERR_LOCKED)
