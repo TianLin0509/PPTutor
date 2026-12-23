@@ -43,3 +43,11 @@ def test_all_files_scope_also_prefers_recently_opened(monkeypatch, tmp_path):
         assert first() == "节能汇报0.pptx"
         monkeypatch.setattr(opened_files, "recent", lambda: {"d:\\a4\\节能汇报4.pptx": time.time()})
         assert first() == "节能汇报4.pptx"
+
+
+def test_list_shrinking_while_being_read_keeps_what_was_read():
+    def read(_handle, i):
+        if i >= 2:
+            raise OSError("条目没了")
+        return i
+    assert opened_files._listed(read, None, 5) == [0, 1]

@@ -33,6 +33,17 @@ def parse_item(value: str) -> tuple[str, float] | None:
     return (os.path.normcase(os.path.normpath(match.group(2))), stamp) if stamp > 0 else None
 
 
+def _listed(read, handle, count: int) -> list:
+    """逐项读；PowerPoint 正好在改列表、条目变少时，留下已经读到的。"""
+    items = []
+    for i in range(count):
+        try:
+            items.append(read(handle, i))
+        except OSError:
+            break
+    return items
+
+
 def _read_registry() -> dict[str, float]:
     if os.name != "nt":
         return {}
@@ -41,7 +52,7 @@ def _read_registry() -> dict[str, float]:
     def subkeys(key: str) -> list[str]:
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
-                return [winreg.EnumKey(handle, i) for i in range(winreg.QueryInfoKey(handle)[0])]
+                return _listed(winreg.EnumKey, handle, winreg.QueryInfoKey(handle)[0])
         except OSError:
             return []
 
@@ -56,7 +67,7 @@ def _read_registry() -> dict[str, float]:
         for key in lists:
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
-                    values = [winreg.EnumValue(handle, i) for i in range(winreg.QueryInfoKey(handle)[1])]
+                    values = _listed(winreg.EnumValue, handle, winreg.QueryInfoKey(handle)[1])
             except OSError:
                 continue
             for name, value, _kind in values:

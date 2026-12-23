@@ -922,18 +922,21 @@ class VersionManager:
                 break
         return sweep, found
 
-    def _run_sweep(self, sweep) -> None:
+    def _run_sweep(self, sweep) -> bool:
+        """返回名单是否全处理完；退出程序或情况不对时会提前停。"""
         done = False
         while not done and not self._vault_maintenance_stop.wait(_SWEEP_PAUSE_SEC):
             with self._vault_location_lock, self._lock, vault._VAULT_MIGRATION_LOCK:
                 done = sweep.step(self._conn, _SWEEP_STEP_SEC)
+        return not (sweep.items or sweep.doc_dirs)
 
     def _sweep_garbage(self, doc_dirs: list[str]) -> dict:
         """回收没人用的文件：分析不占锁，删分小批。"""
         sweep, result = self._plan_sweep()
         if not result["aborted"]:
             sweep.doc_dirs.extend(doc_dirs)
-            self._run_sweep(sweep)
+            if not self._run_sweep(sweep):
+                result["aborted"] = True       # 没做完就不算这周做过，下次启动接着做
             result["objects_removed"], result["errors"] = sweep.removed, sweep.errors
         return result
 
