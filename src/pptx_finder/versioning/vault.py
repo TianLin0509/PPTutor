@@ -1194,7 +1194,7 @@ class GarbageSweep:
             try:
                 # 分析时它正写到一半的话，连它自己的清单都可能在名单上
                 self.keep_version(str(row[1]), version_id)
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 return True                           # 说不清新版本用了什么：宁可不删
             self.known.add(version_id)
         until = time.monotonic() + seconds
@@ -2360,14 +2360,9 @@ def _unchanged_since_probe(row: dict) -> bool:
 
 def _parts_of(root: Path, doc_id: str, version_id: str) -> set[str]:
     manifest = json.loads((root / doc_id / "versions" / f"{version_id}.json").read_text(encoding="utf-8"))
-    return {str(value) for value in (manifest.get("parts") or {}).values()}
-
-
-def plan_unedited_sweep(conn, rows: list[dict]) -> GarbageSweep | None:
-    """假设 ``rows`` 都删了，算出哪些文件就没人用了。只读，不需要库锁；库结构有问题返回 None。"""
-    sweep = GarbageSweep(conn)
-    found = collect_garbage(conn, dry_run=False, sweep=sweep, without={row["version_id"] for row in rows})
-    return None if found["aborted"] else sweep
+    if manifest.get("mode") == "full":
+        return set()
+    return {str(value) for value in manifest["parts"].values()}   # 缺了就报错，不能当成「什么都没用」
 
 
 def drop_unedited_docs(conn, rows: list[dict], sweep: GarbageSweep) -> int:

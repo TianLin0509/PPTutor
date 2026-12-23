@@ -5,7 +5,7 @@ import time
 import fixtures_gen as fx
 import pytest
 
-from pptx_finder.versioning import vault
+from pptx_finder.versioning import store, vault
 from pptx_finder.versioning.manager import VersionManager
 
 
@@ -30,7 +30,7 @@ def _sweep_for(manager, path):
     """把这份稿子的留底删掉，返回待删名单（还没真正删文件）。"""
     rows = [r for r in vault.unedited_versions(manager._conn) if r["path"] == path]
     assert len(rows) == 1
-    sweep = vault.plan_unedited_sweep(manager._conn, rows)
+    sweep = manager._plan_sweep({r["version_id"] for r in rows})[0]
     with manager._lock:
         assert vault.drop_unedited_docs(manager._conn, rows, sweep) == 1
     return sweep
@@ -53,7 +53,8 @@ def test_parts_reused_by_a_save_between_batches_survive(manager, tmp_path):
     assert vault.file_hash(str(out)) == vault.file_hash(str(twin))
 
 
-def test_unreadable_new_version_stops_the_sweep(manager, tmp_path):
+@pytest.mark.parametrize("broken", ["坏", "{}", '{"mode": "dedup", "parts": null}'])
+def test_unreadable_new_version_stops_the_sweep(manager, tmp_path, broken):
     old = deck(tmp_path / "旧.pptx", "甲")
     manager.snapshot_now(old)
     sweep = _sweep_for(manager, old)
@@ -61,7 +62,7 @@ def test_unreadable_new_version_stops_the_sweep(manager, tmp_path):
     other = deck(tmp_path / "别的.pptx", "乙")
     vid = manager.snapshot_now(other)
     doc_id = manager.get_version(vid)["doc_id"]
-    (vault.vault_dir() / doc_id / "versions" / f"{vid}.json").write_text("坏", encoding="utf-8")
+    (vault.vault_dir() / doc_id / "versions" / f"{vid}.json").write_text(broken, encoding="utf-8")
     with manager._lock:
         assert sweep.step(manager._conn, 30.0)            # 说不清就收手
     assert before <= objects()
@@ -92,7 +93,7 @@ def test_deck_edited_after_the_analysis_is_left_alone(manager, tmp_path):
     path = deck(tmp_path / "稿.pptx", "甲", "乙")
     first = manager.snapshot_now(path)
     rows = vault.unedited_versions(manager._conn)
-    sweep = vault.plan_unedited_sweep(manager._conn, rows)
+    sweep = manager._plan_sweep({r["version_id"] for r in rows})[0]
     assert sweep.items
     deck(path, "甲", "改过")
     second = manager.snapshot_now(path)
@@ -152,7 +153,7 @@ def test_original_found_again_under_a_new_name_is_not_dropped(manager, tmp_path)
     path.rename(hidden)
     rows = vault.unedited_versions(manager._conn)
     assert rows and rows[0]["missing"]
-    sweep = vault.plan_unedited_sweep(manager._conn, rows)
+    sweep = manager._plan_sweep({r["version_id"] for r in rows})[0]
     renamed = tmp_path / "新名.pptx"
     hidden.rename(renamed)
     manager.move_path(str(path), str(renamed))
@@ -233,3 +234,40 @@ def test_files_of_another_vault_are_never_listed(manager, tmp_path, monkeypatch,
         vault.collect_garbage(manager._conn, dry_run=False, sweep=sweep)
         assert sweep is None or sweep.step(manager._conn, 30.0)
     assert theirs.is_file()
+
+
+def test_version_evicted_in_the_middle_of_the_analysis_is_not_corruption(manager, tmp_path, monkeypatch):
+    """分析途中别的稿子正常腾掉一个旧版：清理照常做完，不报「备份对不上」。"""
+    old = deck(tmp_path / "旧.pptx", "旧内容")
+    manager.snapshot_now(old)
+    busy = deck(tmp_path / "常改.pptx", "一")
+    first = manager.snapshot_now(busy)
+    deck(busy, "二")
+    manager.snapshot_now(busy)
+    rows = [r for r in vault.unedited_versions(manager._conn) if r["path"] == old]
+    scan, evicted = vault._scan_global_objects, []
+
+    def scan_after_an_eviction():
+        if not evicted:
+            evicted.append(first)
+            with manager._lock:
+                doc_id = manager.get_version(first)["doc_id"]
+                store.delete_version(manager._conn, first)
+                manager._conn.commit()
+                vault.delete_version_artifacts(doc_id, first)
+        return scan()
+    monkeypatch.setattr(vault, "_scan_global_objects", scan_after_an_eviction)
+    result = manager._drop_unedited(rows)
+    assert evicted and result == {"docs": 1, "aborted": False}
+    assert vault.collect_garbage(manager._conn)["errors"] == 0
+
+
+def test_limit_change_waits_for_other_maintenance(manager):
+    """改上限会触发清理：别的维护还在跑、或正在切换存放位置时要排队。"""
+    done = threading.Event()
+    worker = threading.Thread(target=lambda: (manager.apply_storage_limit(), done.set()))
+    with manager._vault_maintenance_lock:
+        worker.start()
+        assert not done.wait(0.5)
+    assert done.wait(10)
+    worker.join()

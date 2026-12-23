@@ -447,9 +447,11 @@ class VersionManager:
 
     def apply_storage_limit(self, measured: dict | None = None) -> dict:
         """Apply a changed limit now, independently of weekly maintenance."""
-        measured = self._drop_duplicates_over_limit(measured)
-        with self._vault_location_lock, self._lock:
-            return self._apply_storage_limit_locked(measured=measured)
+        # 和手动清理、每周维护、切换存放位置排队：分析在锁外，同时跑会拿着甲库的名单去动乙库
+        with self._vault_maintenance_lock:
+            measured = self._drop_duplicates_over_limit(measured)
+            with self._vault_location_lock, self._lock:
+                return self._apply_storage_limit_locked(measured=measured)
 
     def set_storage_limit(self, max_mb: int) -> dict:
         """Serialize config changes with captures; settings call this off UI."""
@@ -889,13 +891,8 @@ class VersionManager:
     def _drop_unedited(self, rows: list[dict]) -> dict:
         """分析在锁外做，删记录占锁一小会儿，删文件分小批——用户存盘随时插得进来。"""
         result = {"docs": 0, "aborted": False}
-        with self._detail_connection() as conn:
-            conn.execute("BEGIN")          # 版本清单和零件清单看的是同一时刻的库
-            try:
-                sweep = vault.plan_unedited_sweep(conn, rows)
-            finally:
-                conn.rollback()
-        if sweep is None:
+        sweep, found = self._plan_sweep({row["version_id"] for row in rows})
+        if found["aborted"]:
             return result | {"aborted": True}
         with self._vault_location_lock, self._lock:
             if vault.vault_dir() != sweep.root:
@@ -907,6 +904,24 @@ class VersionManager:
         self._run_sweep(sweep)
         return result
 
+    def _plan_sweep(self, without: set[str] = frozenset()):
+        """锁外找出没人用的文件，返回（待删名单，分析结果）。
+
+        分析途中正好有稿子满额腾掉一个旧版，它的清单就读不到了，看着像库坏了：
+        换个时刻重看一遍，还是对不上才算真的坏。
+        """
+        for _attempt in range(2):
+            with self._detail_connection() as conn:
+                conn.execute("BEGIN")          # 版本清单和零件清单看的是同一时刻的库
+                try:
+                    sweep = vault.GarbageSweep(conn)
+                    found = vault.collect_garbage(conn, dry_run=False, sweep=sweep, without=without)
+                finally:
+                    conn.rollback()
+            if not found["aborted"]:
+                break
+        return sweep, found
+
     def _run_sweep(self, sweep) -> None:
         done = False
         while not done and not self._vault_maintenance_stop.wait(_SWEEP_PAUSE_SEC):
@@ -915,13 +930,7 @@ class VersionManager:
 
     def _sweep_garbage(self, doc_dirs: list[str]) -> dict:
         """回收没人用的文件：分析不占锁，删分小批。"""
-        with self._detail_connection() as conn:
-            conn.execute("BEGIN")
-            try:
-                sweep = vault.GarbageSweep(conn)
-                result = vault.collect_garbage(conn, dry_run=False, sweep=sweep)
-            finally:
-                conn.rollback()
+        sweep, result = self._plan_sweep()
         if not result["aborted"]:
             sweep.doc_dirs.extend(doc_dirs)
             self._run_sweep(sweep)
