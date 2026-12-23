@@ -824,7 +824,8 @@ def _with_spread(conn, query, strict, *, scope, limit, exts, case_sensitive, gro
          所以只在结果很少时补，且排在最后）；
       4. 还是很少：只找到其中大部分词的，标明缺了哪个。
     """
-    deadline = search_spread.Deadline(search_spread.TIME_BUDGET_SEC, cancel)
+    deadline = search_spread.Deadline(
+        search_spread.TIME_BUDGET_SEC if strict else search_spread.EMPTY_BUDGET_SEC, cancel)
     units, joined = search_terms.literal_units(query)
     if not units or len(units) > search_terms.MAX_UNITS:
         return strict

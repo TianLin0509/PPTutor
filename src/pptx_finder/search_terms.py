@@ -130,8 +130,12 @@ def segment_cjk(run: str, count: Callable[[str], int], *, total: int) -> list[st
                 # 三字以上的片段只出现过几次，多半是两个词碰巧挨着（《【高级灰】文献汇报》
                 # 里的「高级灰文」）。这种按长度加价，否则它会因为段数少反而赢过真词；
                 # 真是个词也不怕拆，拆开照样要求都找到
-                known = hits > (_RARE_PIECE_HITS if size > 2 else 0)
-                cost = math.log(hits) - log_total if known else (-1.5 - log_total) * size / 2
+                if hits > (_RARE_PIECE_HITS if size > 2 else 0):
+                    cost = math.log(hits) - log_total
+                elif hits:
+                    cost = (-1.5 - log_total) * size / 2
+                else:            # 从没出现过（「风风格」）：连成一个词必然搜不到，不如拆开
+                    cost = (-1.5 - log_total) * ((size + 1) // 2) - (0.6 if size > 2 else 0.0)
             if prev + cost > best[end][0]:
                 best[end] = (prev + cost, size)
     pieces: list[str] = []

@@ -288,6 +288,17 @@ def test_segment_ignores_pieces_that_only_touch_by_accident():
     seen = {"高级灰文": 1, "献汇报": 3, "高级灰": 1, "高级": 170, "文献": 236, "汇报": 598}
     pieces = search_terms.segment_cjk("高级灰文献汇报", lambda s: seen.get(s, 0), total=380_000)
     assert pieces == ["高级灰", "文献", "汇报"]
+    seen = {"团队": 2020, "汇报": 598, "汇报风": 4, "报风": 5, "风格": 66}
+    pieces = search_terms.segment_cjk("团队汇报风风格", lambda s: seen.get(s, 0), total=380_000)
+    assert pieces == ["团队", "汇报", "风", "风格"]
+
+
+def test_busy_machine_does_not_turn_into_no_results(conn, monkeypatch):
+    """电脑正忙时第一步就超过 0.4 秒：一条严格结果都没有的查询要继续找完。"""
+    _add(conn, r"D:\a\季度汇报.pptx", ["MSG 空频外推"])
+    clock = [0.0]
+    monkeypatch.setattr(search_spread.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.05) or clock[0])
+    assert _names(search.search(conn, "MSG 汇报")) == ["季度汇报.pptx"]
 
 
 def test_quarter_inside_a_longer_token_is_found(conn):

@@ -34,6 +34,8 @@ log = logging.getLogger(__name__)
 COUNT_CAP = 2000
 #: 这一层的墙钟预算。严格结果已经拿到手，这里宁可少补也不能让用户多等。
 TIME_BUDGET_SEC = 0.4
+#: 严格匹配一条都没有时多等一会儿：电脑正忙的时候，宁可慢一点也不能谎报「没有」。
+EMPTY_BUDGET_SEC = 2.5
 _MAX_CANDIDATE_ROWS = 60_000
 _MAX_DETAILED = 40
 _MAX_LISTED = 400
