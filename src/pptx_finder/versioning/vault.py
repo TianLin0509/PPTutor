@@ -1149,13 +1149,13 @@ def delete_version_artifacts(doc_id: str, version_id: str) -> None:
             pass
 
 
-def _db_belongs_here(conn) -> bool:
+def _db_belongs_here(conn, home: Path | None = None) -> bool:
     """连着的数据库就是这个目录里的那一份。两边对不上时，活着的文件会全被看成没人用。"""
     file = next((str(row[2] or "") for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
     if not file:
         return True                                   # 内存库，只有测试会用
     folder = os.path.dirname(os.path.realpath(file))
-    return os.path.normcase(folder) == os.path.normcase(os.path.realpath(vault_dir()))
+    return os.path.normcase(folder) == os.path.normcase(os.path.realpath(home or vault_dir()))
 
 
 class GarbageSweep:
@@ -1239,7 +1239,8 @@ def collect_garbage(conn, *, dry_run: bool = True,
         "temp_objects_removed": 0,
         "bytes_reclaimed": 0,
     }
-    if not _db_belongs_here(conn):
+    home = vault_dir()
+    if not _db_belongs_here(conn, home):
         log.error("vault database and directory do not match; nothing collected")
         return result | {"aborted": True, "errors": 1}
     # 崩溃残留的 .object-* 暂存永远不会被任何 manifest 引用：超过 1 小时直接清扫。
@@ -1345,7 +1346,11 @@ def collect_garbage(conn, *, dry_run: bool = True,
         for path in paths
     ]
 
+    # 设置文件短暂读不出时，上面某一步可能扫到了默认位置的另一个库：那边的文件一个都不碰
+    inside = str(home) + os.sep
+
     def remove(paths: list[Path], counter: str) -> None:
+        paths = [path for path in paths if str(path).startswith(inside)]
         if sweep is not None and not dry_run:
             sweep.items.extend((counter, path) for path in paths)
             return

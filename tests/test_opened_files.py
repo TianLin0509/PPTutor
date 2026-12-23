@@ -1,7 +1,7 @@
 """最近在 PowerPoint 里打开过的稿子排得更前。"""
 import time
 
-from pptx_finder import opened_files, search
+from pptx_finder import namestore, opened_files, search
 from test_search_spread import _add, _names, conn  # noqa: F401
 
 
@@ -30,3 +30,16 @@ def test_unreadable_list_never_breaks_search(conn, monkeypatch):  # noqa: F811
     monkeypatch.setattr(opened_files, "_read_registry", broken)
     _add(conn, r"D:\\a\\节能.pptx", ["正文"])
     assert _names(search.search(conn, "节能")) == ["节能.pptx"]
+
+
+def test_all_files_scope_also_prefers_recently_opened(monkeypatch, tmp_path):
+    monkeypatch.setenv("PPTX_FINDER_DATA_DIR", str(tmp_path / "appdata"))
+    builder = namestore.NameStoreBuilder()
+    for i in range(6):
+        builder.add(rf"D:\a{i}\节能汇报{i}.pptx", 1000, time.time() - i * 86400)
+    with namestore.NameStore(builder.write()) as store:
+        def first():
+            return search.search_names(store, "节能", exists=lambda p: True)[0].name
+        assert first() == "节能汇报0.pptx"
+        monkeypatch.setattr(opened_files, "recent", lambda: {"d:\\a4\\节能汇报4.pptx": time.time()})
+        assert first() == "节能汇报4.pptx"

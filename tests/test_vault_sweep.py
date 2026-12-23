@@ -210,3 +210,26 @@ def test_parent_deck_is_kept_while_a_copy_still_leans_on_it(manager, tmp_path):
     assert ghosts == []
     child.unlink()                                       # 两份都不在了才轮到清
     assert len(vault.list_ghost_docs(manager._conn, fixed_roots=drive)) == 2
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_files_of_another_vault_are_never_listed(manager, tmp_path, monkeypatch, batched):
+    """扫描途中设置短暂读不出、退回默认位置：那边的零件按本库看全是没人用的，但不能删。"""
+    other = tmp_path / "另一个库"
+    theirs = other / "_objects" / ("a" * 16)
+    theirs.parent.mkdir(parents=True)
+    theirs.write_bytes(b"x")
+    here, scan = vault.vault_dir, vault._scan_global_objects
+
+    def flicker():
+        with monkeypatch.context() as patch:
+            patch.setattr(vault, "vault_dir", lambda: other)
+            return scan()
+
+    monkeypatch.setattr(vault, "_scan_global_objects", flicker)
+    assert ("a" * 16) in flicker()[0] and vault.vault_dir is here
+    with manager._lock:
+        sweep = vault.GarbageSweep(manager._conn) if batched else None
+        vault.collect_garbage(manager._conn, dry_run=False, sweep=sweep)
+        assert sweep is None or sweep.step(manager._conn, 30.0)
+    assert theirs.is_file()
