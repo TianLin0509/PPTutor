@@ -103,3 +103,23 @@ def test_deck_edited_after_the_analysis_is_left_alone(manager, tmp_path):
         out = tmp_path / f"{vid}.pptx"
         assert manager.export(path, vid, str(out))
         assert vault.file_hash(str(out)) == manager.get_version(vid)["content_hash"]
+
+
+def test_version_saved_in_the_middle_of_the_analysis_survives(manager, tmp_path, monkeypatch):
+    """压测抓到的：分析读完版本清单、还没列目录时存进来一版，它的清单文件会被当成无主文件。"""
+    old = deck(tmp_path / "旧.pptx", "旧内容")
+    manager.snapshot_now(old)
+    live = deck(tmp_path / "正在改.pptx", "新内容")
+    rows = vault.unedited_versions(manager._conn)
+    scan, saved = vault._scan_global_objects, []
+
+    def scan_after_a_save():
+        if not saved:
+            saved.append(manager.snapshot_now(live))
+        return scan()
+    monkeypatch.setattr(vault, "_scan_global_objects", scan_after_a_save)
+    assert manager._drop_unedited(rows)["docs"] == 1
+    assert saved[0]
+    out = tmp_path / "还原.pptx"
+    assert manager.export(live, saved[0], str(out))
+    assert vault.collect_garbage(manager._conn)["errors"] == 0

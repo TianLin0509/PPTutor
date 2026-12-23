@@ -1160,7 +1160,7 @@ class GarbageSweep:
         self.removed = 0
 
     def keep_version(self, doc_id: str, version_id: str) -> None:
-        """原打算删的一版改主意留下：它用到的零件和它自己的文件都不能动。"""
+        """这一版要留：它用到的零件和它自己的文件都不能动。"""
         versions = self.root / doc_id / "versions"
         self.keep_files.update((versions / f"{version_id}.json", versions / f"{version_id}.pptx"))
         self.keep |= _parts_of(self.root, doc_id, version_id)
@@ -1174,7 +1174,8 @@ class GarbageSweep:
             if version_id in self.known:
                 continue
             try:
-                self.keep |= _parts_of(self.root, str(row[1]), version_id)
+                # 分析时它正写到一半的话，连它自己的清单都可能在名单上
+                self.keep_version(str(row[1]), version_id)
             except (OSError, ValueError, TypeError, AttributeError):
                 return True                           # 说不清新版本用了什么：宁可不删
             self.known.add(version_id)
